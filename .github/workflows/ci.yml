@@ -141,12 +141,17 @@ jobs:
                   CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o ../bin/hotspotd-x86_64 .
                   ls -lh ../bin
 
-            - uses: android-actions/setup-android@v3
-
-            - name: 安装 SDK 组件
+            - name: 检查 Android SDK（直接用 runner 预装的）
               run: |
-                  yes | sdkmanager --licenses > /dev/null || true
-                  sdkmanager --install "platforms;android-33" "build-tools;33.0.2"
+                  ROOT="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
+                  echo "SDK=$ROOT"
+                  ls "$ROOT/build-tools" || true
+                  ls "$ROOT/platforms" || true
+                  if [ ! -d "$ROOT/build-tools" ]; then
+                      echo "runner 没带 Android SDK"
+                      exit 1
+                  fi
+                  echo "ANDROID_SDK_ROOT=$ROOT" >> "$GITHUB_ENV"
 
             - name: 构建并签名 APK
               run: |

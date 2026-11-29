@@ -1,6 +1,6 @@
 id=hotspot_panel
 name=热点管理面板
-version=v1.2.1
-versionCode=121
+version=v1.2.2
+versionCode=122
 author=hotspotd
 description=手机热点管理面板：像路由器后台一样接管热点，限速/封禁/定时关闭/诊断，无需 App。

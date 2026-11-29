@@ -14,8 +14,16 @@ ROOT=$(dirname "$APP")
 SDK=${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/android-sdk}}
 BUILD_TOOLS=${BUILD_TOOLS_VERSION:-33.0.2}
 PLATFORM=${PLATFORM_VERSION:-33}
+
 BT="$SDK/build-tools/$BUILD_TOOLS"
+if [[ ! -x "$BT/aapt2" ]]; then
+    # runner 只预装某个版本时，自动挑最高的那套
+    BT=$(ls -d "$SDK/build-tools"/* 2>/dev/null | sort -V | tail -1)
+fi
 JAR="$SDK/platforms/android-$PLATFORM/android.jar"
+if [[ ! -f "$JAR" ]]; then
+    JAR=$(ls -d "$SDK/platforms"/* 2>/dev/null | sort -V | tail -1)/android.jar
+fi
 OUT="$APP/build"
 DIST="$ROOT/dist"
 VER_NAME=$(grep -o 'android:versionName="[^"]*"' AndroidManifest.xml | head -1 | cut -d'"' -f2)

@@ -255,8 +255,8 @@ func (s *Service) applyQoS(ipByMAC map[string]string) []string {
 		}
 		for _, plan := range downPlans {
 			cmd := fmt.Sprintf(
-				"tc filter add dev %s protocol ip parent 1:0 prio 1 u32 match ip dst %s/32 police rate %dkbit burst 32k drop",
-				iface, plan.IP, plan.DownKbps,
+				"tc filter add dev %s protocol ip parent 1:0 prio 1 u32 match ip dst %s/32 police rate %dkbit burst %s drop",
+				iface, plan.IP, plan.DownKbps, policeBurst(plan.DownKbps),
 			)
 			if res := runCmd(cmd, 10*time.Second); res.Code != 0 {
 				errs = append(errs, fmt.Sprintf("%s ↓: %s", plan.MAC, firstLine(res.Text())))
@@ -278,8 +278,8 @@ func (s *Service) applyQoS(ipByMAC map[string]string) []string {
 		}
 		for _, plan := range upPlans {
 			cmd := fmt.Sprintf(
-				"tc filter add dev %s parent ffff: protocol ip flower src_mac %s action police rate %dkbit burst 32k drop",
-				iface, plan.MAC, plan.UpKbps,
+				"tc filter add dev %s parent ffff: protocol ip flower src_mac %s action police rate %dkbit burst %s drop",
+				iface, plan.MAC, plan.UpKbps, policeBurst(plan.UpKbps),
 			)
 			if res := runCmd(cmd, 10*time.Second); res.Code != 0 {
 				errs = append(errs, fmt.Sprintf("%s ↑: %s", plan.MAC, firstLine(res.Text())))
@@ -287,4 +287,23 @@ func (s *Service) applyQoS(ipByMAC map[string]string) []string {
 		}
 	}
 	return errs
+}
+
+// policeBurst 把限速值换算成 tc 的 burst 参数。
+// 原来固定写 32k（32KB）：一个 RTT 就能把桶抽空，police 连续丢包后 TCP 反复进
+// 拥塞恢复，实测带宽只有设定值的 1/6（8Mbit 设定只跑出 164KB/s）。改成按
+// "50ms 的流量量"给桶，既限得住均值，又不会把单条 TCP 流打残。
+// 下限 32k（更小在慢速链路上会抖），上限 512k（防止突发放行过多）。
+func policeBurst(kbps int) string {
+	if kbps <= 0 {
+		return "32k"
+	}
+	bytes := kbps * 1000 / 8 / 20
+	if bytes < 32*1024 {
+		bytes = 32 * 1024
+	}
+	if bytes > 512*1024 {
+		bytes = 512 * 1024
+	}
+	return fmt.Sprintf("%dk", bytes/1024)
 }

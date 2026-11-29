@@ -183,3 +183,22 @@ func TestNewClientMarking(t *testing.T) {
 		t.Error("超过 10 分钟仍在标新")
 	}
 }
+
+// TestPoliceBurst burst 随速率增长，并夹在 32k~512k 之间。
+func TestPoliceBurst(t *testing.T) {
+	cases := []struct {
+		kbps int
+		want string
+	}{
+		{0, "32k"},
+		{-1, "32k"},
+		{100, "32k"},     // 100kbit 的 50ms 只有 625B，落到下限
+		{8000, "48k"},    // 8Mbit ≈ 1000KB/s，50ms ≈ 50KB
+		{100000, "512k"}, // 封顶，避免突发放行
+	}
+	for _, c := range cases {
+		if got := policeBurst(c.kbps); got != c.want {
+			t.Errorf("policeBurst(%d) = %q，期望 %q", c.kbps, got, c.want)
+		}
+	}
+}
