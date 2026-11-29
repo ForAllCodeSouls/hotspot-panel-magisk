@@ -1,0 +1,240 @@
+name: CI
+
+on:
+    push:
+        branches: [main, master]
+    pull_request:
+    workflow_dispatch:
+
+concurrency:
+    group: ${{ github.workflow }}-${{ github.ref }}
+    cancel-in-progress: true
+
+env:
+    GO_VERSION: "1.23.x"
+
+jobs:
+    build-test:
+        name: 构建与单元测试
+        runs-on: ubuntu-latest
+        defaults:
+            run:
+                working-directory: src
+        steps:
+            - uses: actions/checkout@v4
+
+            - uses: actions/setup-go@v5
+              with:
+                  go-version: ${{ env.GO_VERSION }}
+                  cache: true
+
+            - name: 格式与静态检查
+              run: |
+                  unformatted=$(gofmt -l .)
+                  if [ -n "$unformatted" ]; then
+                      echo "这些文件没有 gofmt："
+                      echo "$unformatted"
+                      exit 1
+                  fi
+                  go vet ./...
+
+            - name: 单元测试（含竞态检测）
+              run: go test -race -count=1 ./...
+
+            - name: 交叉编译三架构
+              run: |
+                  mkdir -p ../bin
+                  CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o ../bin/hotspotd-arm64 .
+                  CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags="-s -w" -o ../bin/hotspotd-armv7 .
+                  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o ../bin/hotspotd-amd64 .
+                  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o ../bin/hotspotd-x86_64 .
+                  ls -lh ../bin
+
+            - name: 校验静态链接与 16KB 页对齐
+              run: |
+                  set -e
+                  for f in ../bin/hotspotd-arm64 ../bin/hotspotd-armv7; do
+                      file "$f" | grep -q "statically linked" || { echo "$f 不是静态链接"; exit 1; }
+                      aligns=$(readelf -l "$f" | awk '/LOAD/ {print $NF}' | sort -u)
+                      if [ "$aligns" != "0x10000" ]; then
+                          echo "$f 的 LOAD 对齐是 [$aligns]，不是 0x10000，16KB page 内核会拒绝启动"
+                          exit 1
+                      fi
+                      echo "$f OK（静态，LOAD Align 0x10000）"
+                  done
+
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: hotspotd-bin
+                  path: bin/
+                  retention-days: 7
+
+    e2e-panel:
+        name: 面板端到端（mock，无需手机）
+        runs-on: ubuntu-latest
+        needs: build-test
+        steps:
+            - uses: actions/checkout@v4
+
+            - uses: actions/setup-go@v5
+              with:
+                  go-version: ${{ env.GO_VERSION }}
+                  cache: true
+
+            - name: 编译 amd64
+              run: |
+                  cd src
+                  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o ../bin/hotspotd-amd64 .
+
+            - name: 接口断言
+              run: |
+                  chmod +x scripts/e2e-mock.sh
+                  ./scripts/e2e-mock.sh ./bin/hotspotd-amd64
+
+    netns-rules:
+        name: 限速与封禁规则实测（netns，无需手机）
+        runs-on: ubuntu-latest
+        needs: build-test
+        steps:
+            - uses: actions/checkout@v4
+
+            - name: 安装 tc / iptables / iproute2
+              run: |
+                  sudo apt-get update
+                  sudo apt-get install -y iproute2 iptables curl python3
+
+            - name: 加载内核模块
+              run: |
+                  for m in sch_htb sch_ingress cls_u32 cls_flower xt_mac; do
+                      sudo modprobe "$m" || echo "模块 $m 加载失败（后面脚本会自己跳过）"
+                  done
+
+            - name: 规则实测
+              run: |
+                  chmod +x scripts/netns-rules.sh
+                  sudo ./scripts/netns-rules.sh
+
+    build-apk:
+        name: 打包 App（APK）
+        runs-on: ubuntu-latest
+        needs: build-test
+        steps:
+            - uses: actions/checkout@v4
+
+            - uses: actions/setup-go@v5
+              with:
+                  go-version: ${{ env.GO_VERSION }}
+                  cache: true
+
+            - uses: actions/setup-java@v4
+              with:
+                  distribution: temurin
+                  java-version: "17"
+
+            - name: 编译要内嵌的 arm 二进制
+              run: |
+                  cd src
+                  mkdir -p ../bin
+                  CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o ../bin/hotspotd-arm64 .
+                  CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags="-s -w" -o ../bin/hotspotd-armv7 .
+                  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o ../bin/hotspotd-x86_64 .
+                  ls -lh ../bin
+
+            - uses: android-actions/setup-android@v3
+
+            - name: 安装 SDK 组件
+              run: |
+                  yes | sdkmanager --licenses > /dev/null || true
+                  sdkmanager --install "platforms;android-33" "build-tools;33.0.2"
+
+            - name: 构建并签名 APK
+              run: |
+                  chmod +x app/build-apk.sh
+                  ./app/build-apk.sh
+
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: hotspot-panel-app
+                  path: dist/*.apk
+                  retention-days: 14
+
+    package-module:
+        name: 打包 Magisk 模块 zip
+        runs-on: ubuntu-latest
+        needs: build-test
+        steps:
+            - uses: actions/checkout@v4
+
+            - uses: actions/setup-go@v5
+              with:
+                  go-version: ${{ env.GO_VERSION }}
+                  cache: true
+
+            - name: 编译 arm 二进制
+              run: |
+                  cd src
+                  mkdir -p ../bin
+                  CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o ../bin/hotspotd-arm64 .
+                  CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags="-s -w" -o ../bin/hotspotd-armv7 .
+
+            - name: 打 zip
+              run: |
+                  mkdir -p dist
+                  VER=$(grep '^version=' module.prop | cut -d= -f2)
+                  zip -r "dist/hotspot-panel-magisk-${VER}.zip" . \
+                      -x ".git/*" "dist/*" "app/build/*" "*.apk" \
+                      -x "bin/hotspotd-amd64" "bin/hotspotd-x86_64"
+                  unzip -l "dist/hotspot-panel-magisk-${VER}.zip" | tail -3
+
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: hotspot-panel-magisk
+                  path: dist/*.zip
+                  retention-days: 14
+
+    android-smoke:
+        name: Android 模拟器冒烟（可选，可能不稳）
+        runs-on: ubuntu-latest
+        needs: build-test
+        continue-on-error: true
+        timeout-minutes: 40
+        steps:
+            - uses: actions/checkout@v4
+
+            - uses: actions/setup-go@v5
+              with:
+                  go-version: ${{ env.GO_VERSION }}
+                  cache: true
+
+            - name: 编译 x86_64（模拟器架构）
+              run: |
+                  cd src
+                  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o ../bin/hotspotd-x86_64 .
+
+            - name: 打开 KVM
+              run: |
+                  echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+                      | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+                  sudo udevadm control --reload-rules
+                  sudo udevadm trigger --name-match=kvm
+                  ls -l /dev/kvm
+
+            - name: 起模拟器并冒烟
+              uses: reactivecircus/android-emulator-runner@v2
+              with:
+                  api-level: 30
+                  target: google_atd
+                  arch: x86_64
+                  disable-animations: true
+                  emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect
+                  script: |
+                      chmod +x scripts/android-smoke.sh
+                      ./scripts/android-smoke.sh ./bin/hotspotd-x86_64
+
+            - uses: actions/upload-artifact@v4
+              if: always()
+              with:
+                  name: diag-android
+                  path: diag-android.txt
+                  retention-days: 7
+                  if-no-files-found: ignore

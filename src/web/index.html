@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#070a0e">
+<title>热点控制台 · Magisk</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<div class="login-wrap" id="login-view">
+    <div class="login-box">
+        <h1>热点控制台</h1>
+        <p>输入模块口令（Magisk 模块操作按钮里可查看）</p>
+        <input id="login-input" type="password" inputmode="text" autocomplete="current-password"
+               placeholder="登录口令" spellcheck="false">
+        <button id="login-btn">进入面板</button>
+        <div class="login-error" id="login-error"></div>
+    </div>
+</div>
+
+<div class="wrap hidden" id="app-view">
+
+    <header class="topbar">
+        <div class="brand">
+            <div class="pulse" id="pulse"></div>
+            <span class="brand-name">热点控制台</span>
+            <span class="chip" id="chip-device">—</span>
+            <span class="chip" id="chip-backend">—</span>
+        </div>
+        <div class="topbar-right">
+            <span class="live" id="live-tag"><i></i>实时</span>
+            <button class="icon-btn" id="btn-restart-svc" title="重启后台进程">重启服务</button>
+            <button class="icon-btn" id="btn-logout">退出</button>
+        </div>
+    </header>
+
+    <section class="card hero">
+        <div>
+            <div class="hero-kicker">当前热点</div>
+            <h1>
+                <span id="hero-ssid">—</span>
+                <span class="state-badge unknown" id="hero-state">读取中</span>
+            </h1>
+            <div class="hero-meta" id="hero-meta">正在读取设备状态…</div>
+            <div class="hero-auto hidden" id="hero-autostop"></div>
+        </div>
+        <div class="hero-side">
+            <div class="hero-stat"><b id="stat-clients">0</b><span>在线设备</span></div>
+            <div class="hero-stat"><b id="stat-down">—</b><span>下行</span></div>
+            <div class="hero-stat"><b id="stat-up">—</b><span>上行</span></div>
+            <label class="switch" title="开关热点">
+                <input type="checkbox" id="hotspot-toggle">
+                <span></span>
+            </label>
+        </div>
+    </section>
+
+    <div class="grid">
+
+        <article class="card span-7">
+            <div class="card-head">
+                <div class="card-title">热点配置</div>
+                <span class="card-note" id="cfg-note">修改会重建热点，连接会短暂中断</span>
+            </div>
+
+            <div class="field">
+                <label for="in-ssid">热点名称 SSID</label>
+                <input id="in-ssid" maxlength="32" placeholder="AndroidAP" spellcheck="false">
+            </div>
+
+            <div class="row-2">
+                <div class="field">
+                    <label for="in-security">加密方式</label>
+                    <select id="in-security">
+                        <option value="wpa2">WPA2</option>
+                        <option value="wpa3">WPA3</option>
+                        <option value="open">开放（无密码）</option>
+                    </select>
+                </div>
+                <div class="field" id="pass-field">
+                    <label for="in-password">密码</label>
+                    <input id="in-password" maxlength="63" placeholder="留空则沿用上次" spellcheck="false">
+                </div>
+            </div>
+
+            <div class="field">
+                <label>频段</label>
+                <div class="seg" id="band-seg">
+                    <button data-band="2" class="on">2.4 GHz</button>
+                    <button data-band="5">5 GHz</button>
+                    <button data-band="any">自动</button>
+                </div>
+            </div>
+
+            <div class="btn-row">
+                <button class="btn btn-primary" id="btn-apply">保存并重启热点</button>
+                <button class="btn" id="btn-restart">仅重启</button>
+                <button class="btn btn-danger" id="btn-stop">关闭热点</button>
+            </div>
+
+            <div class="quick">
+                <div class="field">
+                    <label for="gl-down">全部设备统一限速（kbps，全部填 0 即取消）</label>
+                    <div class="limit-row">
+                        <input id="gl-down" type="number" min="0" step="100" placeholder="下行">
+                        <span class="dim">↓</span>
+                        <input id="gl-up" type="number" min="0" step="100" placeholder="上行">
+                        <span class="dim">↑</span>
+                        <button class="btn" id="btn-global-limit">应用到全部</button>
+                    </div>
+                </div>
+                <div class="field">
+                    <label for="autostop-min">定时关闭热点</label>
+                    <div class="limit-row">
+                        <input id="autostop-min" type="number" min="0" max="720" step="5" placeholder="分钟">
+                        <button class="btn" id="btn-autostop">设定</button>
+                        <button class="btn" id="btn-autostop-cancel">取消</button>
+                        <span class="dim" id="autostop-note">未设定</span>
+                    </div>
+                </div>
+            </div>
+        </article>
+
+        <article class="card span-5">
+            <div class="card-head">
+                <div class="card-title">上行网络</div>
+                <span class="card-note" id="upstream-note">—</span>
+            </div>
+            <div class="upstream-main">
+                <div class="upstream-icon" id="upstream-icon">
+                    <svg viewBox="0 0 24 24">
+                        <path d="M3 9a15 15 0 0 1 18 0M6 12.5a10 10 0 0 1 12 0M9.5 16a5 5 0 0 1 5 0M12 19.5h.01"/>
+                    </svg>
+                </div>
+                <div class="upstream-text">
+                    <b id="upstream-title">—</b>
+                    <span id="upstream-sub">—</span>
+                </div>
+            </div>
+            <div class="kv" id="upstream-kv"></div>
+        </article>
+
+        <article class="card span-12">
+            <div class="chart-head">
+                <div class="card-title" style="margin:0">实时流量</div>
+                <div class="chart-values">
+                    <div class="chart-value down"><span>下行</span><b id="chart-down">—</b></div>
+                    <div class="chart-value up"><span>上行</span><b id="chart-up">—</b></div>
+                    <div class="chart-value"><span>累计</span><b id="chart-total">—</b></div>
+                </div>
+            </div>
+            <canvas id="chart"></canvas>
+        </article>
+
+        <article class="card span-5">
+            <div class="card-head">
+                <div class="card-title">手机状态</div>
+                <span class="card-note" id="device-note">—</span>
+            </div>
+
+            <div class="device-top">
+                <div class="battery-ring" id="battery-ring" style="--p:0">
+                    <div class="val"><span id="battery-val">—</span><small>%</small></div>
+                </div>
+                <div class="device-meta">
+                    <b id="device-model">—</b>
+                    <span id="device-android">—</span>
+                    <span id="device-temp">—</span>
+                </div>
+            </div>
+
+            <div class="bar">
+                <div class="bar-head"><span>内存</span><b id="mem-text">—</b></div>
+                <div class="bar-track"><div class="bar-fill" id="mem-bar" style="width:0"></div></div>
+            </div>
+
+            <div class="bar">
+                <div class="bar-head"><span>存储 /data</span><b id="storage-text">—</b></div>
+                <div class="bar-track"><div class="bar-fill" id="storage-bar" style="width:0"></div></div>
+            </div>
+
+            <div class="bar-head"><span>CPU 核心频率</span><b id="cpu-text">—</b></div>
+            <div class="cpu-bars" id="cpu-bars"></div>
+
+            <div class="mini-stats">
+                <div class="mini"><span>负载 1m</span><b id="load">—</b></div>
+                <div class="mini"><span>温度</span><b id="thermal">—</b></div>
+                <div class="mini"><span>运行时长</span><b id="uptime">—</b></div>
+                <div class="mini"><span>热点时长</span><b id="hotspot-uptime">—</b></div>
+            </div>
+        </article>
+
+        <article class="card span-7">
+            <div class="card-head">
+                <div class="card-title">已连接设备</div>
+                <span class="card-note" id="clients-note">—</span>
+            </div>
+            <div id="client-list"><div class="empty">暂无设备连接</div></div>
+        </article>
+
+        <article class="card span-6">
+            <div class="card-head">
+                <div class="card-title">模块与面板</div>
+                <span class="card-note" id="module-note">—</span>
+            </div>
+
+            <div class="kv" id="module-kv"></div>
+
+            <div class="field" style="margin-top:14px">
+                <label for="in-panel-password">面板口令</label>
+                <div class="limit-row">
+                    <input id="in-panel-password" type="text" readonly spellcheck="false">
+                    <button class="btn" id="btn-copy-password">复制</button>
+                </div>
+            </div>
+
+            <div class="row-2">
+                <div class="field">
+                    <label>开机自启热点</label>
+                    <div class="seg" id="auto-seg">
+                        <button data-auto="1">开启</button>
+                        <button data-auto="0">关闭</button>
+                    </div>
+                </div>
+                <div class="field">
+                    <label for="in-poll">采样间隔</label>
+                    <select id="in-poll">
+                        <option value="1">1 秒</option>
+                        <option value="2">2 秒</option>
+                        <option value="3">3 秒</option>
+                        <option value="5">5 秒</option>
+                    </select>
+                </div>
+            </div>
+
+            <div class="btn-row">
+                <button class="btn" id="btn-view-log">查看日志</button>
+                <button class="btn" id="btn-diag">导出诊断</button>
+                <button class="btn" id="btn-csv">导出设备 CSV</button>
+                <button class="btn" id="btn-restart-panel">重启面板进程</button>
+            </div>
+        </article>
+
+        <article class="card span-6">
+            <div class="card-head">
+                <div class="card-title">权限与能力</div>
+                <span class="card-note" id="caps-note">—</span>
+            </div>
+            <div class="caps" id="caps-list"></div>
+            <div class="cap-notes" id="cap-notes"></div>
+        </article>
+
+    </div>
+</div>
+
+<div class="modal hidden" id="modal">
+    <div class="modal-box">
+        <div class="modal-head">
+            <div>
+                <h3 id="m-title">设备</h3>
+                <p id="m-sub">—</p>
+            </div>
+            <button class="modal-close" id="m-close">×</button>
+        </div>
+
+        <div class="kv" id="m-info"></div>
+
+        <div class="field" style="margin-top:16px">
+            <label for="m-name">备注名（只在面板显示，方便认设备）</label>
+            <div class="limit-row">
+                <input id="m-name" maxlength="24" placeholder="例如 客厅电视 / 我的手机" spellcheck="false">
+                <button class="btn" id="m-name-save">保存</button>
+            </div>
+        </div>
+
+        <div style="margin-top:18px">
+            <label style="display:block;font-size:12px;color:var(--muted);margin-bottom:6px">
+                限速（kbps，0 = 取消）
+            </label>
+            <div class="limit-row" style="margin-top:8px">
+                <input id="m-limit-down" type="number" min="0" step="100" placeholder="下行 kbps" title="下行限速，如 2000">
+                <input id="m-limit-up" type="number" min="0" step="100" placeholder="上行 kbps" title="上行限速，如 500">
+            </div>
+            <div class="limit-row" style="margin-top:8px; justify-content:flex-end">
+                <button class="btn" id="m-limit-apply">应用限速</button>
+            </div>
+        </div>
+
+        <div class="btn-row">
+            <button class="btn btn-danger" id="m-kick">断开一次</button>
+            <button class="btn" id="m-block">封禁设备</button>
+        </div>
+    </div>
+</div>
+
+<div class="modal hidden" id="log-modal">
+    <div class="modal-box">
+        <div class="modal-head">
+            <div>
+                <h3>后台日志</h3>
+                <p id="log-sub">hotspotd.log</p>
+            </div>
+            <button class="modal-close" id="log-close">×</button>
+        </div>
+        <pre class="logbox" id="log-box">加载中…</pre>
+    </div>
+</div>
+
+<div class="toast-wrap" id="toasts"></div>
+
+<script src="/app.js"></script>
+</body>
+</html>

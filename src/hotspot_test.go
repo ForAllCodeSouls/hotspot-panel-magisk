@@ -1,0 +1,185 @@
+package main
+
+import (
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// 这些测试对应 v1.2 修复过的缺陷，跑 `go test -race ./...` 可复现。
+
+func TestCSVSafeBlocksFormula(t *testing.T) {
+	cases := map[string]string{
+		"=cmd|'/c calc'!A1": "'=cmd|'/c calc'!A1",
+		"+1+1":              "'+1+1",
+		"-1+1":              "'-1+1",
+		"@SUM(A1)":          "'@SUM(A1)",
+		"客厅电视":              "客厅电视",
+		"":                  "",
+		"192.168.43.101":    "192.168.43.101",
+	}
+	for in, want := range cases {
+		if got := csvSafe(in); got != want {
+			t.Errorf("csvSafe(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestMaskPasswordHandlesCJK(t *testing.T) {
+	if got := maskPassword(""); got != "（未设置）" {
+		t.Errorf("空密码 = %q", got)
+	}
+	if got := maskPassword("ab"); got != "**" {
+		t.Errorf("两字符 = %q", got)
+	}
+	if got := maskPassword("密码abc"); got != "密***c" {
+		t.Errorf("中文密码被切坏：%q", got)
+	}
+}
+
+func TestValidMAC(t *testing.T) {
+	ok := []string{"3c:5a:b4:11:22:33", "34:CE:00:AA:BB:CC"}
+	for _, mac := range ok {
+		if !validMAC(mac) {
+			t.Errorf("合法 MAC 被判非法：%s", mac)
+		}
+	}
+	bad := []string{"3c5ab4112233", "3c:5a:b4:11:22", "zz:zz:zz:zz:zz:zz", ""}
+	for _, mac := range bad {
+		if validMAC(mac) {
+			t.Errorf("非法 MAC 被判合法：%s", mac)
+		}
+	}
+}
+
+func TestNormalizeHotspot(t *testing.T) {
+	if _, err := normalizeHotspot(HotspotConfig{SSID: "", Security: "wpa2", Band: "2"}); err == nil {
+		t.Error("空 SSID 应该报错")
+	}
+	if _, err := normalizeHotspot(HotspotConfig{SSID: "MyAP", Security: "wpa2", Password: "123", Band: "2"}); err == nil {
+		t.Error("WPA2 短密码应该报错")
+	}
+	hc, err := normalizeHotspot(HotspotConfig{SSID: "MyAP", Security: "open", Password: "whatever", Band: "5"})
+	if err != nil {
+		t.Fatalf("开放热点不该校验密码：%v", err)
+	}
+	// 密码保留在配置里是刻意的：用户切回 WPA2 时"留空沿用上次"才有值可用，
+	// 但 buildStartHotspotCommand 对 open/owe 不会把密码拼进命令。
+	cmd := buildStartHotspotCommand(hc, false)
+	if strings.Contains(cmd, "whatever") {
+		t.Errorf("开放热点的启动命令泄露了密码：%s", cmd)
+	}
+}
+
+// TestConfigConcurrentAccess 并发读写限速/备注/封禁表，配合 -race 抓 map 竞争。
+func TestConfigConcurrentAccess(t *testing.T) {
+	cfg := LoadConfig(filepath.Join(t.TempDir(), "config.json"))
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(seed int) {
+			defer wg.Done()
+			mac := "3c:5a:b4:11:22:33"
+			for j := 0; j < 50; j++ {
+				cfg.SetLimitSpec(mac, seed*10+j, 100)
+				_, _ = cfg.LimitFor(mac)
+				_ = cfg.LimitsCopy()
+				cfg.SetName(mac, "dev")
+				_ = cfg.NameOf(mac)
+				_ = cfg.NamesCopy()
+				cfg.SetBlocked(mac, true)
+				_ = cfg.IsBlocked(mac)
+				_ = cfg.BlockedCopy()
+				_ = cfg.LimitCount()
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+// TestRestartKeepsAutoStopPlan 重启热点不该顺手取消定时关闭。
+func TestRestartKeepsAutoStopPlan(t *testing.T) {
+	cfg := LoadConfig(filepath.Join(t.TempDir(), "config.json"))
+	svc := NewService(cfg, true)
+	if err := svc.ScheduleAutoStop(30); err != nil {
+		t.Fatalf("设定定时关闭失败：%v", err)
+	}
+	if _, err := svc.RestartHotspot(nil); err != nil {
+		t.Fatalf("重启热点失败：%v", err)
+	}
+	if _, left := svc.autoStopState(); left <= 0 {
+		t.Error("重启热点后定时关闭计划被取消了")
+	}
+	// 手动关闭才应撤销计划
+	if _, err := svc.StopHotspot(); err != nil {
+		t.Fatalf("关闭热点失败：%v", err)
+	}
+	if _, left := svc.autoStopState(); left != 0 {
+		t.Errorf("手动关闭后仍有计划，剩余 %ds", left)
+	}
+}
+
+// TestGlobalLimitClear 全局限速的清除语义，以及落盘后可读回。
+func TestGlobalLimitClear(t *testing.T) {
+	dir := t.TempDir()
+	cfg := LoadConfig(filepath.Join(dir, "config.json"))
+	svc := NewService(cfg, true)
+
+	if _, err := svc.SetGlobalLimit(3000, 800); err != nil {
+		t.Fatalf("全局限速失败：%v", err)
+	}
+	if cfg.LimitCount() == 0 {
+		t.Error("全局限速后 limits 为空")
+	}
+	if cfg.GlobalLimitCopy().DownKbps != 3000 {
+		t.Errorf("global_limit 未记录，得到 %+v", cfg.GlobalLimitCopy())
+	}
+
+	if _, err := svc.SetGlobalLimit(0, 0); err != nil {
+		t.Fatalf("取消全局限速失败：%v", err)
+	}
+	if cfg.LimitCount() != 0 {
+		t.Errorf("取消后还剩 %d 条限速", cfg.LimitCount())
+	}
+	if cfg.GlobalLimitCopy().UpKbps != 0 {
+		t.Error("取消后 global_limit 未清零")
+	}
+
+	// 重新加载确认落盘内容一致
+	reloaded := LoadConfig(filepath.Join(dir, "config.json"))
+	if reloaded.LimitCount() != 0 || reloaded.GlobalLimitCopy().DownKbps != 0 {
+		t.Error("取消后的状态没有落盘")
+	}
+}
+
+// TestNewClientMarking 首轮采样不标"新"，之后新 MAC 才标。
+func TestNewClientMarking(t *testing.T) {
+	cfg := LoadConfig(filepath.Join(t.TempDir(), "config.json"))
+	svc := NewService(cfg, true)
+
+	existing := &Client{MAC: "3c:5a:b4:11:22:33"}
+	svc.markSeen(existing, existing.MAC)
+	svc.seenInit = true // 真实链路由 mergeClients 在首轮末尾置位
+	if existing.IsNew {
+		t.Error("首次采样把已有设备标成了新设备")
+	}
+
+	fresh := &Client{MAC: "aa:bb:cc:dd:ee:ff"}
+	svc.markSeen(fresh, fresh.MAC)
+	if !fresh.IsNew {
+		t.Error("后续接入的设备没有被标为新设备")
+	}
+	if fresh.FirstSeenS == nil || *fresh.FirstSeenS != 0 {
+		t.Error("新设备首次出现秒数应为 0")
+	}
+
+	// 超过提示窗口后不再标新
+	svc.firstSeen[fresh.MAC] = time.Now().Add(-newClientWindow - time.Minute)
+	again := &Client{MAC: fresh.MAC}
+	svc.markSeen(again, fresh.MAC)
+	if again.IsNew {
+		t.Error("超过 10 分钟仍在标新")
+	}
+}

@@ -1,0 +1,279 @@
+# 热点管理面板 · Magisk 模块
+
+把安卓手机的热点当成一台路由器来管。安装后以 root 常驻后台，手机开热点，笔记本/平板浏览器打开面板就能改 SSID、踢设备、限速、封禁，给设备起好记的名字，设个「N 分钟后自动关热点」，并实时看流量曲线和手机状态。
+
+模块只做一件事：**让 root 能力真正落到规则上**。普通 App 只能看，这里能改。
+
+---
+
+## 一、安装
+
+1. Magisk（或 KernelSU / APatch）里刷入 `hotspot-panel-magisk-v1.2.1.zip`
+2. 重启手机（模块在 `late_start` 阶段自动启动）
+3. 打开 Magisk → 模块 → 热点管理面板 → 点「操作」，会打印面板地址和口令
+4. 浏览器访问 `http://<手机IP>:8080`，输入口令
+
+首次启动会在 `/data/adb/hotspot-panel/config.json` 生成随机口令和签名密钥（0600，仅 root 可读）。
+
+---
+
+## 二、能力对照
+
+| 功能 | 实现方式 | 依赖 |
+| --- | --- | --- |
+| 开关热点 | `cmd wifi start-softap` / `stop-softap` | shell 权限，模块天然满足 |
+| 改 SSID / 密码 / 频段 | 同上，失败自动重试紧凑写法 `-b5` | 部分 ROM 阉割该命令 |
+| 客户端列表 | `dumpsys tethering` 的 `ClientInfo` + `ip neigh` 兜底 | — |
+| 主机名 | `dumpsys tethering` 的 `hostname` 字段 | 系统未给名时显示「未知设备」 |
+| 信号 / 单设备流量 | `iw dev <iface> station dump` | 需要 root（net admin） |
+| 踢设备 | `iw dev <iface> station del <mac>` | 需要 root；设备会自动重连，配合封禁才彻底 |
+| 按 MAC 封禁 | 自建链 `HOTSPOT_BLOCK` + `iptables -m mac --mac-source -j DROP` | 需要 root + iptables |
+| 下行限速 | `tc htb` + `u32 match ip dst` + `police` | 内核需 `sch_htb` |
+| 上行限速 | `tc ingress` + `flower src_mac` + `police` | 内核需 `cls_flower`，失败会降级 |
+| 一键全局限速 | 把所有在线设备写进 `limits` 后一次重建 tc | 同上；新设备接入时自动补规则 |
+| 限速跟随 IP | 每次采样比对设备 IP，变了就重建 `u32` 规则 | 防止 DHCP 续租后限速静默失效 |
+| 设备备注 | `config.json` 的 `names`，只在面板显示 | — |
+| 新设备提示 | 记录每个 MAC 首次出现时间，10 分钟内标「新」并弹提示 | — |
+| 定时关闭热点 | 进程内定时器到点调 `stop-softap`，面板倒计时 | 面板重启会丢失该计划 |
+| 手机状态 | `dumpsys battery`、`/proc/meminfo`、`/proc/loadavg`、`thermal_zone`、`cpufreq` | — |
+| 上行网络 | `cmd wifi status` / `dumpsys wifi`（WiFi 中继）、`gsm.network.type`（蜂窝） | — |
+
+能力探测在启动时跑一次，拿不到的能力会在面板里置灰，不会假装成功。真机上排查优先用面板的「导出诊断」，里面带着每一项的原始报错。
+
+---
+
+## 三、目录结构
+
+```
+/data/adb/modules/hotspot_panel/     模块本体（卸载即删）
+├── module.prop
+├── customize.sh                     安装时按 $ARCH 只留一份二进制
+├── post-fs-data.sh                  建 /data/adb/hotspot-panel，清 stop 标记
+├── service.sh                       守护：等开机完成 → 启动 → 异常拉起
+├── action.sh                        Magisk「操作」按钮
+├── uninstall.sh                     清进程 / 封禁链 / 限速
+├── bin/hotspotd                     单文件静态二进制（arm64 或 armv7）
+└── src/                             Go 源码与内嵌前端（可自行改）
+
+/data/adb/hotspot-panel/             运行数据（卸载保留）
+├── config.json                      口令、热点配置、限速表、封禁表（0600）
+├── hotspotd.log                     面板日志（轮转到 .1，单文件上限 2MB）
+├── stdout.log                       Go 进程 stdout
+├── service.log                      守护脚本重启记录
+├── action                           一次性动作标记
+└── stop                             存在即停止守护
+```
+
+---
+
+## 四、配置项
+
+直接改 `config.json` 后重启面板（面板里也能改开机自启和采样间隔）：
+
+| 字段 | 说明 |
+| --- | --- |
+| `panel_password` | 面板口令，改完立即生效 |
+| `panel_secret` | cookie HMAC 密钥，改了所有人要重新登录 |
+| `auto_start_hotspot` | 开机后若热点未开，按 `hotspot` 配置自动开 |
+| `port` / `listen` | 监听端口与地址，默认 `0.0.0.0:8080` |
+| `poll_seconds` | 采样与推送间隔，1–10 秒 |
+| `hotspot` | `ssid` / `security`（open、owe、wpa2、wpa3）/ `password` / `band`（2、5、6、any） |
+| `limits` | 按 MAC 的 `{down_kbps, up_kbps}`，重启后自动重放 |
+| `global_limit` | 上次「应用到全部」的值，仅用于面板回填 |
+| `names` | 按 MAC 的备注名（最长 24 字），只影响显示 |
+| `blocked` | 封禁的 MAC 列表，重启后自动重放 |
+
+---
+
+## 五、Magisk 操作按钮与一次性动作
+
+点「操作」默认只打印状态（进程、地址、口令、接口、在线数）。
+
+要执行动作，先把动作写进标记文件，再点「操作」：
+
+```sh
+echo restart > /data/adb/hotspot-panel/action   # 重启面板进程
+echo stop    > /data/adb/hotspot-panel/action   # 停止服务（写 stop 标记）
+echo start   > /data/adb/hotspot-panel/action   # 删除 stop 并拉起
+echo on      > /data/adb/hotspot-panel/action   # 按配置开热点
+echo off     > /data/adb/hotspot-panel/action   # 关热点
+```
+
+执行后标记文件自动删除。
+
+---
+
+## 六、自动化与排错工具
+
+**一键全局限速**：热点配置卡底部填上下行（kbps），点「应用到全部」。对当前所有在线设备生效，之后新接入的设备也会自动继承这组值。两个都填 0 = 取消全部限速。
+
+**定时关闭**：填分钟数点「设定」（最长 720 分钟，即 12 小时）。顶部标题旁会出现「定时关闭 · 剩余 25m」的倒计时；点「取消」或手动关热点都会撤掉计划。适合开热点给客人用、睡前忘了关的场景。
+
+**备注**：点设备行末的「⋯」，在弹窗里给设备起名（如「客厅电视」），列表就按备注显示。备注存在 `config.json` 的 `names`，重启不丢。
+
+**导出诊断**：模块卡里点「导出诊断」，下载一份 `hotspotd-diag-*.txt`，内容包含：
+
+- 设备型号 / Android 版本 / 权限等级 / 热点接口
+- 全部能力检查项（哪项 OK、哪项的原始报错）
+- 内核模块是否加载（`sch_htb`、`cls_flower`、`xt_mac`、`nf_tables` 等）
+- `iptables` / `tc` / `ip` / `iw` 版本与命令路径
+- 当前 `HOTSPOT_BLOCK` 链与 `tc qdisc`
+- SSID、加密、限速与封禁数量（密码只显示首尾字符）
+- 最近 40 行后台日志
+
+刷完机发现某个功能不生效，直接把这个文件发出来，比猜快得多。
+
+**导出设备 CSV**：把当前设备列表导出成带 BOM 的 UTF-8 CSV，Excel 直接打开不乱码。字段含 MAC、备注、主机名、IP、厂商、在线时长、上下行累计字节、限速值、是否封禁。
+
+---
+
+## 七、排错
+
+**面板打不开**
+
+- `pidof hotspotd` 看进程在不在；不在看 `/data/adb/hotspot-panel/service.log`
+- 端口被占：改 `config.json` 的 `port` 与 `listen`，然后 `echo restart > action`
+- 手机开了 VPN/防火墙类应用，可能拦了 8080
+
+**热点开关失败**
+
+- 报 `Unknown command` 或 `can't find service`：该 ROM 阉割了 `cmd wifi start-softap`，只能用系统 UI 开热点，面板改为只读
+- 面板会自动重试 `-b5` 紧凑写法，仍失败时把 toast 里的原始输出留着排查
+
+**封禁不生效**
+
+- Android 14+ 有些机型只剩 `nft`，`iptables` 是兼容层，`-m mac` 可能不可用。面板会返回原始报错
+- 确认 `iptables -L FORWARD -n` 里有 `HOTSPOT_BLOCK` 跳转
+
+**限速没反应**
+
+- 下行靠 `sch_htb`、上行靠 `cls_flower`，部分内核没编进去
+- 上行失败不影响下行；两者都失败时面板会显示具体报错
+
+**设备列表为空**
+
+- `dumpsys tethering` 拿不到就只剩 ARP，主机名会缺失
+- 确认热点确实在跑：面板顶部状态应是「运行中」
+
+**Android 15 / 16KB page 设备**
+
+- arm64 二进制已按 64KB 段对齐（`readelf -l` 的 LOAD Align 为 0x10000），兼容 16KB page 内核
+- 若启动即退出，看 `service.log` 的 `code=`
+
+**开机自启和系统热点冲突**
+
+- 模块等 `sys.boot_completed=1` 再启动，若仍冲突，把 `auto_start_hotspot` 设 false，只保留面板
+
+---
+
+## 八、安全说明
+
+- 面板只监听局域网，**不要**把 8080 映射到公网
+- 无 TLS，同网段可被嗅探；口令只用于挡误入和简单防护
+- 登录 5 次错误锁 30 秒；cookie 用 HMAC-SHA256 签名，12 小时过期
+- 配置与日志仅 root 可读（目录 0700，文件 0600）
+
+---
+
+## 九、后续（App 版）
+
+当前只交付 Magisk 模块。下一阶段 App 版计划：
+
+- 有 root：直接 `su -c` 调同一套命令，等价于模块能力
+- 无 root：走 Shizuku（`rish`，uid 2000 shell），能开关热点、读客户端列表，但踢设备 / 限速 / 封禁不可用，UI 自动置灰
+- App 与模块共用同一份 JSON 契约，面板前端可直接复用
+
+源码在 `src/`：`main.go` 入口，`probe.go` 能力探测，`collector.go` 采集，`parse.go` 解析，`service.go` 快照与差分，`actions.go` 规则下发，`api.go` 路由与鉴权。前端 `src/web/`（`index.html` / `style.css` / `app.js`）通过 `//go:embed` 打进二进制。
+
+重新编译：
+
+```sh
+cd src
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o ../bin/hotspotd-arm64 .
+CGO_ENABLED=0 GOOS=linux GOARCH=arm  GOARM=7 go build -trimpath -ldflags="-s -w" -o ../bin/hotspotd-armv7 .
+```
+
+本机预览（不需要安卓设备）：
+
+```sh
+./hotspotd -mock -data /tmp/hp-data -listen 127.0.0.1:8080
+```
+
+---
+
+## 十、v1.2.0 修掉的缺陷
+
+这一版没加新功能，专门处理「用久了才会炸」的问题。
+
+| 问题 | 后果 | 修法 |
+| --- | --- | --- |
+| 限速表/备注表/封禁表无锁读写 | 面板开着、又在改设置时，Go 会 fatal 掉进程（`concurrent map read and map write`） | 所有表的读写走加锁访问器，落盘时同一把锁序列化 |
+| `lastError` 无锁 | 偶发读到写了一半的状态 | 独立锁 + `SetErr/Err` |
+| 采样主流程里去跑 `tc` | 一次 `tc` 卡 10 秒，整块面板（含图表）一起卡住 | `tc` 挪到后台 worker，采集只投递任务，队列满了丢本轮（下一轮读最新值） |
+| 没有在线设备时设全局限速 | 提示「已保存」但实际没落盘，重启就丢 | 先落盘再提示「设备接入后自动生效」 |
+| 「仅重启热点」会撤掉定时关闭 | 设了 30 分钟后关，点了重启就静默取消 | 重启不再走「关闭热点」分支，只重启不动计划 |
+| 诊断包里 `command -v "cmd wifi"` | 带空格的命令永远显示「未找到」 | 按首个词探测 |
+| 密码打码按字节切片 | 中文密码被打成乱码 | 按 `rune` 取首尾 |
+| CSV 里主机名以 `=` `+` `-` `@` 开头 | Excel 打开会被当公式执行（可被用来打外链） | 前缀 `'` 转义 |
+| 非法 MAC 能进动作接口 | 脏数据写进配置，真机上生成注定失败的命令 | 入口校验 MAC，`all` 只允许 `limit` |
+| 备注按钮被 `list_clients` 权限连坐 | 无该权限的设备上改备注点不动 | 备注是本地配置，不再受权限控制 |
+| 封禁标签和限速标签同色 | 一眼分不清「被限速」和「被封禁」 | 封禁改红底 |
+| 新设备时间表只增不减 | 长期开机内存缓慢增长 | 超 256 条且 24 小时未出现就清掉 |
+| 诊断包在 mock 下缺配置段 | 没有真机时看不到密码打码/日志是否正常 | mock 也输出配置摘要与日志 |
+| 弹窗里限速输入框顶出卡片右边缘 | `number` 输入的 min-content 宽度把 flex 行撑爆 | `min-width: 0`，两个输入并排，「应用限速」单独一行 |
+
+自测方式（源码里带 `hotspot_test.go`）：
+
+```sh
+cd src
+go test -race -count=1 ./...        # 7 组用例，含并发读写与定时计划保留
+```
+
+另外跑了一轮并发压测：3 条 SSE 长连接 + 30 轮 × 6 个接口（全局限速/封禁/备注/state/diag/CSV），带 `-race` 的二进制结果为 **0 条 DATA RACE**，进程存活，`config.json` 里的 `dev30`、`global 3000/50` 证明 30 轮全部落盘。
+
+这些结论来自 mock 与本机压测，**真机行为仍需实测**：`cmd wifi start-softap` 是否被 ROM 阉割、内核有没有 `sch_htb`/`cls_flower`、Android 14+ 只剩 nft 时 `iptables -m mac` 还能不能用。刷上后点「导出诊断」把 txt 发出来最快。
+
+---
+
+## 十一、用 GitHub Actions 自测（不接手机能测到哪一步）
+
+CI 能替掉一部分真机验证，但不是全部。分三层看：
+
+| 层级 | 能不能在 CI 上跑 | 能证明什么 | 测不了什么 |
+| --- | --- | --- | --- |
+| 代码层 | 能，完全可靠 | 编译、`go vet`、`go test -race`、双架构静态链接与 16KB 对齐、面板接口端到端 | 与硬件相关的任何行为 |
+| 规则层（netns） | 能（runner 有 root + 标准内核模块） | `tc htb/u32/ingress/flower` 与 `iptables -m mac` 在真实内核里**真限速、真丢包** | SoftAP 本身、ROM 阉割 |
+| 设备层（模拟器） | 能，但只算冒烟 | 静态 Go 二进制在真实 Android 内核上能启动、能监听、能力探测不崩 | **模拟器没有 SoftAP**，热点开关/踢人/限速/封禁全测不了 |
+
+结论：**GitHub Actions 替代不了真机，但能把「代码写错了」和「规则写错了」这两类问题挡在刷机之前。** 剩下的只有 ROM 与驱动那一层，必须真机。
+
+仓库里已经放好：
+
+```
+.github/workflows/ci.yml     四个 job：build-test / e2e-panel / netns-rules / android-smoke
+scripts/e2e-mock.sh          面板接口端到端断言（27 项，mock 模式，本机就能跑）
+scripts/netns-rules.sh       在 ap/cl 两个命名空间之间真跑限速与封禁，实测速率与丢包
+scripts/android-smoke.sh     把二进制推进模拟器跑起来，导出能力探测与诊断包
+```
+
+推到 GitHub 后 `push` / PR 自动跑；也可以 `workflow_dispatch` 手动点。`android-smoke` 标了 `continue-on-error`，因为模拟器镜像下载和 KVM 偶尔会抽风，失败只提示不算红灯。
+
+本地怎么跑（不用 GitHub）：
+
+```sh
+# 1. 接口断言，任何机器都能跑
+cd src && CGO_ENABLED=0 go build -trimpath -o ../bin/hotspotd-amd64 .
+cd .. && ./scripts/e2e-mock.sh ./bin/hotspotd-amd64
+
+# 2. 限速/封禁实测，需要 root 与内核模块
+sudo ./scripts/netns-rules.sh
+
+# 3. 模拟器冒烟，需要已连上的 adb 设备或模拟器
+./scripts/android-smoke.sh ./bin/hotspotd-x86_64
+```
+
+`netns-rules.sh` 会先做能力预检：没有 `CAP_NET_ADMIN`、缺 `sch_htb`/`cls_flower`/`xt_mac`、或没有 `tc`/`iptables` 时输出 `SKIP` 并以 0 退出，不会在受限容器里假失败。
+
+测法细节：用一对 veth 把两个命名空间连起来，cl 侧网卡 MAC 写成模块里用的那个地址，然后在 ap 侧下与模块**完全相同**的 `htb + u32 police`（下行）和 `ingress + flower src_mac police`（上行），用 curl 下载与裸 socket 上传测实际字节速率；封禁则是建 `HOTSPOT_BLOCK` 链按 MAC DROP，ping 观察丢包从 0% 到 ~100%，删规则后再看恢复。
+
+截至这版的实际状态：`e2e-mock.sh` 27 项在本机全过；`netns-rules.sh` 在本地容器里因为缺 `CAP_NET_ADMIN` 只跑到 SKIP，**没有真跑过**，第一次 CI 结果要以日志为准；`android-smoke` 同样还没跑过。

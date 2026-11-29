@@ -1,0 +1,605 @@
+package main
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/subtle"
+	"embed"
+	"encoding/csv"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const sessionCookie = "hp_session"
+
+//go:embed web
+var webFS embed.FS
+
+type API struct {
+	svc *Service
+	cfg *Config
+
+	mu        sync.Mutex
+	fails     int
+	lockUntil time.Time
+	streams   int
+}
+
+func NewAPI(svc *Service, cfg *Config) *API {
+	return &API{svc: svc, cfg: cfg}
+}
+
+func (a *API) Routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", a.serveFile("index.html", "text/html; charset=utf-8"))
+	mux.HandleFunc("/index.html", a.serveFile("index.html", "text/html; charset=utf-8"))
+	mux.HandleFunc("/style.css", a.serveFile("style.css", "text/css; charset=utf-8"))
+	mux.HandleFunc("/app.js", a.serveFile("app.js", "application/javascript; charset=utf-8"))
+	mux.HandleFunc("/favicon.ico", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	mux.HandleFunc("/api/login", a.handleLogin)
+	mux.HandleFunc("/api/logout", a.handleLogout)
+	mux.HandleFunc("/api/health", a.handleHealth)
+
+	mux.HandleFunc("/api/state", a.auth(a.handleState))
+	mux.HandleFunc("/api/stream", a.auth(a.handleStream))
+	mux.HandleFunc("/api/caps", a.auth(a.handleCaps))
+	mux.HandleFunc("/api/hotspot/start", a.auth(a.handleHotspotStart))
+	mux.HandleFunc("/api/hotspot/stop", a.auth(a.handleHotspotStop))
+	mux.HandleFunc("/api/hotspot/restart", a.auth(a.handleHotspotRestart))
+	mux.HandleFunc("/api/hotspot/auto-stop", a.auth(a.handleAutoStop))
+	mux.HandleFunc("/api/diag", a.auth(a.handleDiag))
+	mux.HandleFunc("/api/export/clients.csv", a.auth(a.handleClientsCSV))
+	mux.HandleFunc("/api/clients/", a.auth(a.handleClientAction))
+	mux.HandleFunc("/api/module", a.auth(a.handleModule))
+	mux.HandleFunc("/api/module/restart", a.auth(a.handleModuleRestart))
+	mux.HandleFunc("/api/log", a.auth(a.handleLog))
+	return mux
+}
+
+func (a *API) serveFile(name, contentType string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		data, err := webFS.ReadFile("web/" + name)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Cache-Control", "no-cache")
+		_, _ = w.Write(data)
+	}
+}
+
+// ---------------------------------------------------------------- auth
+
+func (a *API) signToken(exp int64) string {
+	mac := hmac.New(sha256.New, []byte(a.cfg.PanelSecret))
+	mac.Write([]byte("session:" + strconv.FormatInt(exp, 10)))
+	return strconv.FormatInt(exp, 10) + "." + hex.EncodeToString(mac.Sum(nil))
+}
+
+func (a *API) verifyToken(token string) bool {
+	parts := strings.SplitN(token, ".", 2)
+	if len(parts) != 2 {
+		return false
+	}
+	exp, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil || exp < time.Now().Unix() {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(a.cfg.PanelSecret))
+	mac.Write([]byte("session:" + parts[0]))
+	want := hex.EncodeToString(mac.Sum(nil))
+	return hmac.Equal([]byte(parts[1]), []byte(want))
+}
+
+func (a *API) auth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		cookie, err := r.Cookie(sessionCookie)
+		if err != nil || !a.verifyToken(cookie.Value) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "未登录或登录已过期"})
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (a *API) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
+		return
+	}
+	a.mu.Lock()
+	locked := time.Now().Before(a.lockUntil)
+	a.mu.Unlock()
+	if locked {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"ok":    false,
+			"error": "口令错误次数过多，请 30 秒后再试",
+		})
+		return
+	}
+
+	var body struct {
+		Password string `json:"password"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	password := strings.TrimSpace(body.Password)
+
+	if subtle.ConstantTimeCompare([]byte(password), []byte(a.cfg.PanelPassword)) != 1 {
+		a.mu.Lock()
+		a.fails++
+		if a.fails >= 5 {
+			a.fails = 0
+			a.lockUntil = time.Now().Add(30 * time.Second)
+		}
+		a.mu.Unlock()
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "口令不正确"})
+		return
+	}
+
+	a.mu.Lock()
+	a.fails = 0
+	a.lockUntil = time.Time{}
+	a.mu.Unlock()
+
+	exp := time.Now().Add(12 * time.Hour).Unix()
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookie,
+		Value:    a.signToken(exp),
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   12 * 3600,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (a *API) handleLogout(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookie,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		MaxAge:   -1,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (a *API) handleHealth(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"ready":    true,
+		"version":  Version,
+		"mock":     a.svc.mock,
+		"uptime_s": int64(time.Since(a.svc.startedAt).Seconds()),
+	})
+}
+
+// ---------------------------------------------------------------- state
+
+func (a *API) handleState(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, a.svc.Snapshot())
+}
+
+func (a *API) handleCaps(w http.ResponseWriter, r *http.Request) {
+	if a.svc.col == nil {
+		writeJSON(w, http.StatusOK, mockCaps())
+		return
+	}
+	writeJSON(w, http.StatusOK, a.svc.col.caps)
+}
+
+func (a *API) handleStream(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "当前连接不支持流式输出"})
+		return
+	}
+
+	a.mu.Lock()
+	if a.streams >= 8 {
+		a.mu.Unlock()
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "并发连接过多"})
+		return
+	}
+	a.streams++
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		a.streams--
+		a.mu.Unlock()
+	}()
+
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache, no-store")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+
+	send := func() bool {
+		data, err := json.Marshal(a.svc.Snapshot())
+		if err != nil {
+			return false
+		}
+		if _, err := fmt.Fprintf(w, "data: %s\n\n", data); err != nil {
+			return false
+		}
+		flusher.Flush()
+		return true
+	}
+	if !send() {
+		return
+	}
+
+	interval := time.Duration(a.cfg.PollSeconds) * time.Second
+	if interval < time.Second {
+		interval = 2 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ticker.C:
+			if !send() {
+				return
+			}
+		}
+	}
+}
+
+// ---------------------------------------------------------------- hotspot
+
+func (a *API) handleHotspotStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
+		return
+	}
+	var body HotspotConfig
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
+		return
+	}
+	if body.SSID == "" {
+		body.SSID = a.cfg.Hotspot.SSID
+	}
+	if body.Security == "" {
+		body.Security = a.cfg.Hotspot.Security
+	}
+	if body.Band == "" {
+		body.Band = a.cfg.Hotspot.Band
+	}
+	if body.Password == "" && (body.Security == "wpa2" || body.Security == "wpa3") {
+		body.Password = a.cfg.Hotspot.Password
+	}
+
+	output, err := a.svc.StartHotspot(body)
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": err.Error(), "output": output})
+		return
+	}
+	a.svc.invalidateSnapshot()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": output})
+}
+
+func (a *API) handleHotspotStop(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
+		return
+	}
+	output, err := a.svc.StopHotspot()
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": err.Error(), "output": output})
+		return
+	}
+	a.svc.invalidateSnapshot()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": output})
+}
+
+func (a *API) handleHotspotRestart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
+		return
+	}
+	output, err := a.svc.RestartHotspot(nil)
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": err.Error(), "output": output})
+		return
+	}
+	a.svc.invalidateSnapshot()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": output})
+}
+
+// ---------------------------------------------------------------- clients
+
+func (a *API) handleAutoStop(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
+		return
+	}
+	var body struct {
+		Minutes int `json:"minutes"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
+		return
+	}
+	if err := a.svc.ScheduleAutoStop(body.Minutes); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	a.svc.invalidateSnapshot()
+	message := "已取消定时关闭"
+	if body.Minutes > 0 {
+		message = fmt.Sprintf("%d 分钟后自动关闭热点", body.Minutes)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": message})
+}
+
+func (a *API) handleDiag(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 GET"})
+		return
+	}
+	report := a.svc.Diag()
+	name := "hotspotd-diag-" + time.Now().Format("20060102-150405") + ".txt"
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write([]byte(report))
+}
+
+func (a *API) handleClientsCSV(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 GET"})
+		return
+	}
+	clients := a.svc.currentClients()
+
+	name := "hotspot-clients-" + time.Now().Format("20060102-150405") + ".csv"
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
+	w.Header().Set("Cache-Control", "no-store")
+
+	// Excel 识别 UTF-8 需要 BOM
+	_, _ = w.Write([]byte("\xef\xbb\xbf"))
+	writer := csv.NewWriter(w)
+	_ = writer.Write([]string{
+		"MAC", "备注", "主机名", "IP", "厂商", "状态",
+		"信号dBm", "在线时长s", "下行累计B", "上行累计B",
+		"下行限速kbps", "上行限速kbps", "封禁",
+	})
+	for _, c := range clients {
+		line := []string{
+			csvSafe(c.MAC), csvSafe(c.Name), csvSafe(c.Hostname), csvSafe(c.IP),
+			csvSafe(c.Vendor), csvSafe(c.State),
+			numOrEmpty(c.RSSI), numOrEmpty(c.OnlineS), numOrEmpty(c.TxTotal), numOrEmpty(c.RxTotal),
+			strconv.Itoa(c.LimitDownKbps), strconv.Itoa(c.LimitUpKbps),
+			boolCN(c.Blocked),
+		}
+		_ = writer.Write(line)
+	}
+	writer.Flush()
+}
+
+// csvSafe 防公式注入：设备主机名是外部输入，以 = + - @ 开头会被 Excel 当公式执行。
+func csvSafe(value string) string {
+	if value == "" {
+		return value
+	}
+	switch value[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + value
+	}
+	return value
+}
+
+func numOrEmpty[T ~int | ~int64](value *T) string {
+	if value == nil {
+		return ""
+	}
+	return strconv.FormatInt(int64(*value), 10)
+}
+
+func boolCN(value bool) string {
+	if value {
+		return "是"
+	}
+	return "否"
+}
+
+func (a *API) handleClientAction(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
+		return
+	}
+	rest := strings.TrimPrefix(r.URL.Path, "/api/clients/")
+	parts := strings.Split(strings.Trim(rest, "/"), "/")
+	if len(parts) != 2 {
+		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "路径应为 /api/clients/<mac>/<action>"})
+		return
+	}
+	mac := strings.ToLower(parts[0])
+	action := parts[1]
+
+	// MAC 是设备表、tc/iptables 规则的键，非法值必须挡在入口，
+	// 否则会写进配置并在真机上生成注定报错的命令。
+	if mac == "all" {
+		if action != "limit" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "all 只支持 limit 动作"})
+			return
+		}
+	} else if !validMAC(mac) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "MAC 地址格式不正确"})
+		return
+	}
+
+	switch action {
+	case "kick":
+		output, err := a.svc.Kick(mac)
+		replyResult(w, output, err)
+	case "limit":
+		var body struct {
+			DownKbps int `json:"down_kbps"`
+			UpKbps   int `json:"up_kbps"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
+			return
+		}
+		if body.DownKbps < 0 || body.UpKbps < 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "限速值不能为负"})
+			return
+		}
+		if mac == "all" {
+			// 一键全局限速：作用于当前所有已连接设备
+			output, err := a.svc.SetGlobalLimit(body.DownKbps, body.UpKbps)
+			replyResult(w, output, err)
+			return
+		}
+		err := a.svc.SetLimit(mac, body.DownKbps, body.UpKbps)
+		replyResult(w, "", err)
+	case "name":
+		var body struct {
+			Name string `json:"name"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
+			return
+		}
+		// 长度/字符集属于请求参数问题，用 400 而不是 409，前端和脚本都好判断
+		if len([]rune(strings.TrimSpace(body.Name))) > 24 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "备注最多 24 个字"})
+			return
+		}
+		err := a.svc.SetName(mac, body.Name)
+		replyResult(w, "", err)
+	case "block":
+		var body struct {
+			Blocked bool `json:"blocked"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
+			return
+		}
+		err := a.svc.SetBlock(mac, body.Blocked)
+		replyResult(w, "", err)
+	default:
+		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "未知操作：" + action})
+	}
+}
+
+func replyResult(w http.ResponseWriter, output string, err error) {
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": err.Error(), "output": output})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": output})
+}
+
+func writeJSON(w http.ResponseWriter, code int, data any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(data)
+}
+
+// ---------------------------------------------------------------- module
+
+func (a *API) handleModule(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":           true,
+			"version":      Version,
+			"mock":         a.svc.mock,
+			"password":     a.cfg.PanelPassword,
+			"port":         a.cfg.Port,
+			"listen":       a.cfg.Listen,
+			"auto_start":   a.cfg.AutoStart,
+			"poll_seconds": a.cfg.PollSeconds,
+			"config_path":  filepath.Join(DataDir, "config.json"),
+			"log_path":     filepath.Join(DataDir, "hotspotd.log"),
+			"arch":         runtime.GOARCH,
+		})
+		return
+	case http.MethodPost:
+		var body struct {
+			AutoStart   *bool `json:"auto_start"`
+			PollSeconds *int  `json:"poll_seconds"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
+			return
+		}
+		if body.AutoStart != nil {
+			a.cfg.AutoStart = *body.AutoStart
+		}
+		if body.PollSeconds != nil {
+			value := *body.PollSeconds
+			if value < 1 || value > 10 {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "采样间隔只支持 1-10 秒"})
+				return
+			}
+			a.cfg.PollSeconds = value
+		}
+		if err := a.cfg.Save(); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 GET / POST"})
+	}
+}
+
+func (a *API) handleModuleRestart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
+		return
+	}
+	if a.svc.mock {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "mock 模式下不重启进程"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"message": "面板进程已退出，由模块守护脚本在 2 秒内重新拉起",
+	})
+	go func() {
+		// 交给 service.sh 的 while 循环重启；直接退出即可
+		time.Sleep(600 * time.Millisecond)
+		os.Exit(0)
+	}()
+}
+
+func (a *API) handleLog(w http.ResponseWriter, r *http.Request) {
+	lines := 120
+	if value, err := strconv.Atoi(r.URL.Query().Get("lines")); err == nil && value > 0 && value <= 500 {
+		lines = value
+	}
+	data, err := os.ReadFile(filepath.Join(DataDir, "hotspotd.log"))
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "lines": []string{"日志文件暂不可用：" + err.Error()}})
+		return
+	}
+	split := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	if len(split) > lines {
+		split = split[len(split)-lines:]
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "lines": split})
+}

@@ -1,0 +1,908 @@
+package main
+
+import (
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+type Rate struct {
+	Rx int64
+	Tx int64
+}
+
+type chartPoint struct {
+	At time.Time
+	Rx int64
+	Tx int64
+	N  int
+}
+
+type Service struct {
+	cfg       *Config
+	col       *Collector
+	mock      bool
+	startedAt time.Time
+
+	mu           sync.Mutex
+	prevAt       time.Time
+	prev         map[string]Counter
+	rates        map[string]Rate
+	clientPrevAt time.Time
+	clientPrev   map[string]Counter
+	clientRates  map[string]Rate
+	chart        []chartPoint
+	since        time.Time
+
+	firstSeen  map[string]time.Time
+	seenInit   bool
+	seenPruned time.Time
+	mockActive bool
+
+	stopMu      sync.Mutex
+	autoStopAt  time.Time
+	autoStopJob *time.Timer
+
+	qosRunMu   sync.Mutex // 串行化 tc 执行
+	qosStateMu sync.Mutex // 只保护 lastQoS / qosIP
+	lastQoS    map[string]string
+	qosIP      map[string]string
+	qosKick    chan struct{}
+
+	blockMu sync.Mutex
+
+	snapMu sync.Mutex
+	snap   map[string]any
+	snapAt time.Time
+
+	errMu     sync.Mutex
+	lastError string
+}
+
+func NewService(cfg *Config, mock bool) *Service {
+	s := &Service{
+		cfg:         cfg,
+		mock:        mock,
+		startedAt:   time.Now(),
+		prev:        map[string]Counter{},
+		rates:       map[string]Rate{},
+		clientPrev:  map[string]Counter{},
+		clientRates: map[string]Rate{},
+		firstSeen:   map[string]time.Time{},
+		mockActive:  true,
+		qosKick:     make(chan struct{}, 1),
+		lastQoS:     map[string]string{},
+	}
+	if !mock {
+		s.col = NewCollector()
+	}
+	go s.qosWorker()
+	return s
+}
+
+func (s *Service) resetPrev() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.prev = map[string]Counter{}
+	s.rates = map[string]Rate{}
+	s.clientPrev = map[string]Counter{}
+	s.clientRates = map[string]Rate{}
+	s.prevAt = time.Time{}
+	s.clientPrevAt = time.Time{}
+}
+
+// Snapshot 带短缓存：多个浏览器同时连着时只采集一次。
+func (s *Service) Snapshot() map[string]any {
+	s.snapMu.Lock()
+	defer s.snapMu.Unlock()
+
+	ttl := time.Duration(s.cfg.PollSeconds) * time.Second
+	if ttl < 2*time.Second {
+		ttl = 2 * time.Second
+	}
+	if s.snap != nil && time.Since(s.snapAt) < ttl/2 {
+		return s.snap
+	}
+	snap := s.build()
+	s.snap = snap
+	s.snapAt = time.Now()
+	return snap
+}
+
+func (s *Service) build() map[string]any {
+	now := time.Now()
+	if s.mock {
+		return mockSnapshot(s, now)
+	}
+
+	dev := s.col.CollectDevice()
+	up := s.col.CollectUpstream()
+
+	iface, ifaceIP := s.col.caps.Iface, s.col.caps.IfaceIP
+	raw := s.col.CollectRawClients(iface)
+	clients, ipByMAC := s.mergeClients(raw)
+
+	if !validIface(iface) && len(raw.Neigh) > 0 {
+		iface = raw.Neigh[0].Iface
+		ifaceIP = ""
+	}
+
+	counters := s.col.CollectCounters()
+	s.updateRates(counters, now)
+	s.updateClientRates(raw.Stations, now)
+
+	hot := s.col.CollectHotspot(iface, ifaceIP, len(clients))
+	if hot.Active != nil && *hot.Active {
+		if s.since.IsZero() {
+			s.since = now
+		}
+		uptime := int64(now.Sub(s.since).Seconds())
+		hot.UptimeS = &uptime
+	} else {
+		s.since = time.Time{}
+	}
+
+	if rate, ok := s.rates[hot.Iface]; ok {
+		hot.Total.RxBps = int64Ptr(rate.Rx)
+		hot.Total.TxBps = int64Ptr(rate.Tx)
+	}
+	if counter, ok := counters[hot.Iface]; ok {
+		hot.Total.RxTotal = int64Ptr(counter.RxBytes)
+		hot.Total.TxTotal = int64Ptr(counter.TxBytes)
+	}
+
+	chart := s.pushChart(now, hot.Total, len(clients))
+	s.trackQoS(ipByMAC)
+
+	state := s.baseState(now)
+	state["hotspot"] = hot
+	state["device"] = dev
+	state["upstream"] = up
+	state["clients"] = clients
+	state["chart"] = chart
+	return state
+}
+
+func (s *Service) pushChart(now time.Time, total Total, n int) map[string]any {
+	var rx, tx int64
+	if total.RxBps != nil {
+		rx = *total.RxBps
+	}
+	if total.TxBps != nil {
+		tx = *total.TxBps
+	}
+	if len(s.chart) > 0 && now.Sub(s.chart[len(s.chart)-1].At) < 800*time.Millisecond {
+		s.chart[len(s.chart)-1] = chartPoint{At: now, Rx: rx, Tx: tx, N: n}
+	} else {
+		s.chart = append(s.chart, chartPoint{At: now, Rx: rx, Tx: tx, N: n})
+	}
+	if len(s.chart) > 30 {
+		s.chart = s.chart[len(s.chart)-30:]
+	}
+
+	outRx := make([]int64, len(s.chart))
+	outTx := make([]int64, len(s.chart))
+	outN := make([]int, len(s.chart))
+	for i, p := range s.chart {
+		outRx[i] = p.Rx
+		outTx[i] = p.Tx
+		outN[i] = p.N
+	}
+	return map[string]any{"rx": outRx, "tx": outTx, "n": outN}
+}
+
+func (s *Service) baseState(now time.Time) map[string]any {
+	caps := Caps{}
+	switch {
+	case s.mock:
+		caps = mockCaps()
+	case s.col != nil:
+		caps = s.col.caps
+	}
+
+	stopAt, stopLeft := s.autoStopState()
+
+	return map[string]any{
+		"ready": true,
+		"now":   now.Unix(),
+		"config": map[string]any{
+			"ssid":         s.cfg.Hotspot.SSID,
+			"security":     s.cfg.Hotspot.Security,
+			"band":         s.cfg.Hotspot.Band,
+			"auto_start":   s.cfg.AutoStart,
+			"limits":       s.cfg.LimitsCopy(),
+			"global_limit": s.cfg.GlobalLimitCopy(),
+			"names":        s.cfg.NamesCopy(),
+			"blocked":      s.cfg.BlockedCopy(),
+			"has_password": s.cfg.Hotspot.Password != "",
+			"poll_seconds": s.cfg.PollSeconds,
+			"port":         s.cfg.Port,
+		},
+		"auto_stop_at":   stopAt,
+		"auto_stop_in_s": stopLeft,
+		"backend": map[string]any{
+			"name":     "hotspotd",
+			"version":  Version,
+			"caps":     caps,
+			"error":    s.Err(),
+			"uptime_s": int64(now.Sub(s.startedAt).Seconds()),
+		},
+	}
+}
+
+func (s *Service) updateRates(counters map[string]Counter, now time.Time) {
+	dt := now.Sub(s.prevAt).Seconds()
+	if s.prevAt.IsZero() || dt <= 0 || dt > 30 {
+		dt = 0
+	}
+	for name, cur := range counters {
+		rate := Rate{}
+		if old, ok := s.prev[name]; ok && dt > 0 {
+			if cur.RxBytes >= old.RxBytes {
+				rate.Rx = int64(float64(cur.RxBytes-old.RxBytes) / dt)
+			}
+			if cur.TxBytes >= old.TxBytes {
+				rate.Tx = int64(float64(cur.TxBytes-old.TxBytes) / dt)
+			}
+		}
+		s.rates[name] = rate
+	}
+	s.prev = counters
+	s.prevAt = now
+}
+
+func (s *Service) updateClientRates(stations []Station, now time.Time) {
+	cur := map[string]Counter{}
+	for _, st := range stations {
+		if st.RxBytes == nil || st.TxBytes == nil {
+			continue
+		}
+		cur[st.MAC] = Counter{RxBytes: *st.RxBytes, TxBytes: *st.TxBytes}
+	}
+	dt := now.Sub(s.clientPrevAt).Seconds()
+	if s.clientPrevAt.IsZero() || dt <= 0 || dt > 30 {
+		dt = 0
+	}
+	for mac, c := range cur {
+		rate := Rate{}
+		if old, ok := s.clientPrev[mac]; ok && dt > 0 {
+			if c.RxBytes >= old.RxBytes {
+				rate.Rx = int64(float64(c.RxBytes-old.RxBytes) / dt)
+			}
+			if c.TxBytes >= old.TxBytes {
+				rate.Tx = int64(float64(c.TxBytes-old.TxBytes) / dt)
+			}
+		}
+		s.clientRates[mac] = rate
+	}
+	s.clientPrev = cur
+	s.clientPrevAt = now
+}
+
+func (s *Service) mergeClients(raw RawClients) ([]Client, map[string]string) {
+	byMAC := map[string]*Client{}
+	ipByMAC := map[string]string{}
+	defaultIface := ""
+	if s.col != nil {
+		defaultIface = s.col.caps.Iface
+	}
+
+	for _, t := range raw.Tether {
+		if !validMAC(t.MAC) {
+			continue
+		}
+		byMAC[t.MAC] = &Client{
+			MAC:      t.MAC,
+			IP:       t.IP,
+			Hostname: t.Hostname,
+			Iface:    defaultIface,
+			State:    "online",
+		}
+	}
+
+	for _, n := range raw.Neigh {
+		if !validMAC(n.MAC) {
+			continue
+		}
+		if c, ok := byMAC[n.MAC]; ok {
+			if c.IP == "" {
+				c.IP = n.IP
+			}
+			if c.Iface == "" {
+				c.Iface = n.Iface
+			}
+			continue
+		}
+		byMAC[n.MAC] = &Client{MAC: n.MAC, IP: n.IP, Iface: n.Iface, State: "idle"}
+	}
+
+	for _, st := range raw.Stations {
+		c, ok := byMAC[st.MAC]
+		if !ok {
+			c = &Client{MAC: st.MAC, State: "online", Iface: defaultIface}
+			byMAC[st.MAC] = c
+		}
+		c.RSSI = st.RSSI
+		c.InactiveMS = st.InactiveMS
+		if st.ConnectedS != nil {
+			seconds := int64(*st.ConnectedS)
+			c.OnlineS = &seconds
+		}
+		c.RxTotal = st.RxBytes
+		c.TxTotal = st.TxBytes
+	}
+
+	var list []Client
+	for mac, c := range byMAC {
+		c.Vendor = vendorOf(mac)
+		c.SignalBars = signalBars(c.RSSI)
+		c.Name = s.cfg.NameOf(mac)
+		s.markSeen(c, mac)
+		if rate, ok := s.clientRates[mac]; ok {
+			c.RxBps = int64Ptr(rate.Rx)
+			c.TxBps = int64Ptr(rate.Tx)
+		}
+		c.Blocked = s.cfg.IsBlocked(mac)
+		if spec, ok := s.cfg.LimitFor(mac); ok {
+			c.LimitDownKbps = spec.DownKbps
+			c.LimitUpKbps = spec.UpKbps
+		}
+		if c.IP != "" {
+			ipByMAC[mac] = c.IP
+		}
+		list = append(list, *c)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		oi, oj := ipOrder(list[i].IP), ipOrder(list[j].IP)
+		if oi != oj {
+			return oi < oj
+		}
+		return list[i].MAC < list[j].MAC
+	})
+	s.seenInit = true
+	s.pruneSeen()
+	return list, ipByMAC
+}
+
+// newClientWindow 内接入的设备在面板上标记为"新"。
+const newClientWindow = 10 * time.Minute
+
+// markSeen 维护设备首次出现时间：首轮采样把已有设备视为常驻，之后新 MAC 才提示。
+func (s *Service) markSeen(c *Client, mac string) {
+	now := time.Now()
+	if first, ok := s.firstSeen[mac]; ok {
+		seconds := int64(now.Sub(first).Seconds())
+		if seconds < 0 {
+			seconds = 0
+		}
+		c.FirstSeenS = &seconds
+		c.IsNew = now.Sub(first) < newClientWindow
+		return
+	}
+	if !s.seenInit {
+		s.firstSeen[mac] = now.Add(-2 * time.Hour)
+		seconds := int64(7200)
+		c.FirstSeenS = &seconds
+		return
+	}
+	s.firstSeen[mac] = now
+	seconds := int64(0)
+	c.FirstSeenS = &seconds
+	c.IsNew = true
+	log.Printf("新设备接入 %s hostname=%s ip=%s", mac, c.Hostname, c.IP)
+}
+
+// pruneSeen 防止 firstSeen 无限增长：超过 256 条时清掉 24 小时前的记录。
+func (s *Service) pruneSeen() {
+	if len(s.firstSeen) <= 256 {
+		return
+	}
+	now := time.Now()
+	if !s.seenPruned.IsZero() && now.Sub(s.seenPruned) < 5*time.Minute {
+		return
+	}
+	s.seenPruned = now
+	for mac, first := range s.firstSeen {
+		if now.Sub(first) > 24*time.Hour {
+			delete(s.firstSeen, mac)
+		}
+	}
+}
+
+func ipOrder(ip string) int {
+	if !validIP(ip) {
+		return 1 << 30
+	}
+	value := 0
+	for _, part := range strings.Split(ip, ".") {
+		n, _ := atoi(part)
+		value = value*256 + n
+	}
+	return value
+}
+
+// ---------------------------------------------------------------- actions
+
+func (s *Service) StartHotspot(hc HotspotConfig) (string, error) {
+	if s.mock {
+		s.cfg.Hotspot = hc
+		s.mockActive = true
+		_ = s.cfg.Save()
+		return "mock: 热点已开启", nil
+	}
+	return s.startHotspot(hc)
+}
+
+func (s *Service) StopHotspot() (string, error) {
+	s.cancelAutoStop()
+	if s.mock {
+		s.mockActive = false
+		return "mock: 热点已关闭", nil
+	}
+	return s.stopHotspot()
+}
+
+func (s *Service) RestartHotspot(hc *HotspotConfig) (string, error) {
+	target := s.cfg.Hotspot
+	if hc != nil {
+		target = *hc
+	}
+	// 用底层 stop，不经过 StopHotspot，避免"仅重启"顺手把定时关闭计划取消
+	if s.mock {
+		s.mockActive = false
+	} else if _, err := s.stopHotspot(); err != nil {
+		// 热点本来没开时 stop 会报错，不阻断重启
+	}
+	time.Sleep(1200 * time.Millisecond)
+	return s.StartHotspot(target)
+}
+
+func (s *Service) Kick(mac string) (string, error) {
+	if s.mock {
+		return "mock: 已断开 " + mac, nil
+	}
+	return s.kickClient(mac)
+}
+
+func (s *Service) SetLimit(mac string, down, up int) error {
+	if !validMAC(mac) {
+		return errorf("MAC 格式不正确")
+	}
+	if down < 0 || up < 0 {
+		return errorf("限速值不能为负")
+	}
+	if down > 1000000 || up > 1000000 {
+		return errorf("单设备限速上限 1000000 kbps")
+	}
+	s.cfg.SetLimitSpec(mac, down, up)
+	if err := s.cfg.Save(); err != nil {
+		return err
+	}
+	s.invalidateSnapshot()
+	if s.mock {
+		return nil
+	}
+	if !s.col.caps.Capabilities.RateLimit {
+		return errorf("当前权限不支持限速（需要 root + tc），配置已保存但未下发")
+	}
+	if errs := s.applyQoSSafe(s.clientIPMap()); len(errs) > 0 {
+		return errorf(strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+func (s *Service) clientIPMap() map[string]string {
+	out := map[string]string{}
+	snap := s.Snapshot()
+	if clients, ok := snap["clients"].([]Client); ok {
+		for _, c := range clients {
+			if c.IP != "" {
+				out[c.MAC] = c.IP
+			}
+		}
+	}
+	return out
+}
+
+func (s *Service) SetBlock(mac string, blocked bool) error {
+	if !validMAC(mac) {
+		return errorf("MAC 格式不正确")
+	}
+	s.cfg.SetBlocked(mac, blocked)
+	if err := s.cfg.Save(); err != nil {
+		return err
+	}
+	s.invalidateSnapshot()
+	if s.mock {
+		return nil
+	}
+	if !s.col.caps.Capabilities.BlockMAC {
+		return errorf("当前环境 iptables 不可用，封禁已记录但未生效")
+	}
+	if errs := s.applyBlockSafe(); len(errs) > 0 {
+		return errorf(strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+// SetName 保存设备备注名，空字符串表示清除备注。
+func (s *Service) SetName(mac, name string) error {
+	if !validMAC(mac) {
+		return errorf("MAC 格式不正确")
+	}
+	name = strings.TrimSpace(name)
+	name = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, name)
+	if len([]rune(name)) > 24 {
+		return errorf("备注最多 24 个字")
+	}
+	s.cfg.SetName(mac, name)
+	if err := s.cfg.Save(); err != nil {
+		return err
+	}
+	s.invalidateSnapshot()
+	return nil
+}
+
+// SetGlobalLimit 给当前已连接的所有设备统一下发同一组限速；0/0 表示全部取消。
+func (s *Service) SetGlobalLimit(down, up int) (string, error) {
+	if down < 0 || up < 0 {
+		return "", errorf("限速值不能为负")
+	}
+	if down > 1000000 || up > 1000000 {
+		return "", errorf("限速上限 1000000 kbps")
+	}
+	if down == 0 && up == 0 {
+		s.cfg.ClearLimitSpecs()
+		s.cfg.SetGlobalLimitSpec(LimitSpec{})
+	} else {
+		s.cfg.SetGlobalLimitSpec(LimitSpec{DownKbps: down, UpKbps: up})
+		clients := s.currentClients()
+		for _, c := range clients {
+			s.cfg.SetLimitSpec(c.MAC, down, up)
+		}
+		if len(clients) == 0 {
+			// 先把规则落盘，否则提示"已保存"是假的；等设备接入时由 trackQoS 补下发
+			if err := s.cfg.Save(); err != nil {
+				return "", err
+			}
+			s.invalidateSnapshot()
+			return "当前没有在线设备，规则已保存，设备接入后自动生效", nil
+		}
+	}
+	if err := s.cfg.Save(); err != nil {
+		return "", err
+	}
+	s.invalidateSnapshot()
+	if s.mock {
+		return "mock: 全局限速已下发", nil
+	}
+	if !s.col.caps.Capabilities.RateLimit {
+		return "", errorf("当前权限不支持限速（需要 root + tc），规则已保存但未下发")
+	}
+	if errs := s.applyQoSSafe(s.clientIPMap()); len(errs) > 0 {
+		return "", errorf(strings.Join(errs, "; "))
+	}
+	return "", nil
+}
+
+func (s *Service) currentClients() []Client {
+	snap := s.Snapshot()
+	clients, _ := snap["clients"].([]Client)
+	return clients
+}
+
+// ScheduleAutoStop 设定 N 分钟后自动关闭热点；minutes <= 0 表示取消。
+func (s *Service) ScheduleAutoStop(minutes int) error {
+	if minutes < 0 {
+		return errorf("分钟数不能为负")
+	}
+	s.stopMu.Lock()
+	defer s.stopMu.Unlock()
+	if s.autoStopJob != nil {
+		s.autoStopJob.Stop()
+		s.autoStopJob = nil
+	}
+	if minutes == 0 {
+		s.autoStopAt = time.Time{}
+		return nil
+	}
+	if minutes > 720 {
+		return errorf("最长支持 720 分钟（12 小时）")
+	}
+	s.autoStopAt = time.Now().Add(time.Duration(minutes) * time.Minute)
+	s.autoStopJob = time.AfterFunc(time.Duration(minutes)*time.Minute, func() {
+		s.stopMu.Lock()
+		s.autoStopAt = time.Time{}
+		s.autoStopJob = nil
+		s.stopMu.Unlock()
+		if _, err := s.StopHotspot(); err != nil {
+			log.Printf("定时关闭热点失败：%v", err)
+		} else {
+			log.Printf("已按定时计划关闭热点")
+		}
+		s.invalidateSnapshot()
+	})
+	return nil
+}
+
+func (s *Service) autoStopState() (int64, int64) {
+	s.stopMu.Lock()
+	defer s.stopMu.Unlock()
+	if s.autoStopAt.IsZero() {
+		return 0, 0
+	}
+	left := int64(time.Until(s.autoStopAt).Seconds())
+	if left < 0 {
+		left = 0
+	}
+	return s.autoStopAt.Unix(), left
+}
+
+func (s *Service) cancelAutoStop() {
+	s.stopMu.Lock()
+	if s.autoStopJob != nil {
+		s.autoStopJob.Stop()
+		s.autoStopJob = nil
+	}
+	s.autoStopAt = time.Time{}
+	s.stopMu.Unlock()
+}
+
+// applyBlockSafe 串行化 iptables 重建，避免两个请求交叉 -F 掉对方的规则。
+func (s *Service) applyBlockSafe() []string {
+	s.blockMu.Lock()
+	defer s.blockMu.Unlock()
+	return s.applyBlockRules()
+}
+
+// applyQoSSafe 串行化 tc 操作：两次下发若并发执行会互相清掉对方刚建好的规则。
+func (s *Service) applyQoSSafe(ipByMAC map[string]string) []string {
+	s.qosRunMu.Lock()
+	defer s.qosRunMu.Unlock()
+	s.qosStateMu.Lock()
+	s.lastQoS = cloneIPMap(ipByMAC)
+	s.qosStateMu.Unlock()
+	return s.applyQoS(ipByMAC)
+}
+
+func cloneIPMap(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	for mac, ip := range in {
+		out[mac] = ip
+	}
+	return out
+}
+
+// trackQoS 发现限速设备的 IP 变了（DHCP 续租或重连）就排一次重建任务。
+// 这里只做比对和投递，绝不持 tc 锁，否则采集会被一条慢命令卡住十几秒。
+func (s *Service) trackQoS(ipByMAC map[string]string) {
+	if s.mock || s.col == nil || s.cfg.LimitCount() == 0 {
+		return
+	}
+	if !s.col.caps.Capabilities.RateLimit {
+		return
+	}
+	s.qosStateMu.Lock()
+	changed := false
+	for mac, spec := range s.cfg.LimitsCopy() {
+		if spec.DownKbps <= 0 && spec.UpKbps <= 0 {
+			continue
+		}
+		if s.lastQoS[mac] != ipByMAC[mac] {
+			changed = true
+			break
+		}
+	}
+	if changed {
+		s.qosIP = cloneIPMap(ipByMAC)
+	}
+	s.qosStateMu.Unlock()
+	if !changed {
+		return
+	}
+	// 队列满就丢弃本次：worker 手上那轮读的是最新 qosIP，结果等价
+	select {
+	case s.qosKick <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Service) qosWorker() {
+	for range s.qosKick {
+		s.qosStateMu.Lock()
+		ip := cloneIPMap(s.qosIP)
+		s.qosStateMu.Unlock()
+		if len(ip) == 0 {
+			continue
+		}
+		if errs := s.applyQoSSafe(ip); len(errs) > 0 {
+			msg := strings.Join(errs, "; ")
+			s.SetErr(msg)
+			log.Printf("按 IP 变化重建限速失败：%s", msg)
+		}
+	}
+}
+
+// SetErr / Err 保护最近一次下发错误，采集与动作在并发读写这个字段。
+func (s *Service) SetErr(msg string) {
+	s.errMu.Lock()
+	s.lastError = msg
+	s.errMu.Unlock()
+}
+
+func (s *Service) Err() string {
+	s.errMu.Lock()
+	defer s.errMu.Unlock()
+	return s.lastError
+}
+
+func (s *Service) Reapply() {
+	if s.mock || s.col == nil {
+		return
+	}
+	if s.col.caps.Capabilities.BlockMAC {
+		if errs := s.applyBlockSafe(); len(errs) > 0 {
+			s.SetErr(strings.Join(errs, "; "))
+		}
+	}
+	if s.col.caps.Capabilities.RateLimit && s.cfg.LimitCount() > 0 {
+		if errs := s.applyQoSSafe(s.clientIPMap()); len(errs) > 0 {
+			s.SetErr(strings.Join(errs, "; "))
+		}
+	}
+}
+
+func errorf(format string, args ...any) error {
+	return fmt.Errorf(format, args...)
+}
+
+// invalidateSnapshot 让下一次 Snapshot 重新采集，动作下发后立即生效。
+func (s *Service) invalidateSnapshot() {
+	s.snapMu.Lock()
+	s.snap = nil
+	s.snapMu.Unlock()
+}
+
+// Diag 生成纯文本诊断报告：贴回聊天就能定位绝大多数"某个功能不生效"的问题。
+func (s *Service) Diag() string {
+	var b strings.Builder
+	now := time.Now()
+	fmt.Fprintf(&b, "热点控制台诊断包 v%s\n", Version)
+	fmt.Fprintf(&b, "生成时间：%s\n", now.Format("2006-01-02 15:04:05"))
+
+	caps := Caps{}
+	switch {
+	case s.mock:
+		caps = mockCaps()
+		b.WriteString("运行模式：mock（未执行真实命令，下面的检测项不代表真机结论）\n")
+	case s.col != nil:
+		caps = s.col.caps
+	}
+	fmt.Fprintf(&b, "设备：%s / Android %s (API %s)\n",
+		strings.TrimSpace(caps.Brand+" "+caps.Model), caps.Android, caps.SDK)
+	fmt.Fprintf(&b, "权限：level=%s uid=%d 热点接口=%s ip=%s\n", caps.Level, caps.UID, caps.Iface, caps.IfaceIP)
+
+	b.WriteString("\n[能力检查]\n")
+	for _, check := range caps.Checks {
+		mark := "OK  "
+		if !check.OK {
+			mark = "FAIL"
+		}
+		fmt.Fprintf(&b, "  %s %s：%s\n", mark, check.Label, check.Detail)
+	}
+	if len(caps.Notes) > 0 {
+		b.WriteString("\n[说明]\n")
+		for _, note := range caps.Notes {
+			fmt.Fprintf(&b, "  - %s\n", note)
+		}
+	}
+
+	if s.mock {
+		s.writeDiagConfig(&b, true)
+		b.WriteString("\n（mock 模式跳过内核、命令与规则探测）\n")
+		return b.String()
+	}
+
+	b.WriteString("\n[内核模块]\n")
+	for _, mod := range []string{
+		"sch_htb", "sch_ingress", "cls_flower", "cls_u32",
+		"xt_mac", "iptable_filter", "nf_tables",
+	} {
+		state := "缺失"
+		if fileExists("/sys/module/" + mod) {
+			state = "已加载"
+		}
+		fmt.Fprintf(&b, "  %-16s %s\n", mod, state)
+	}
+
+	b.WriteString("\n[工具版本]\n")
+	for _, item := range []struct{ name, cmd string }{
+		{"iptables", "iptables -V"},
+		{"tc", "tc -V"},
+		{"ip", "ip -V 2>&1 || toybox ip -V 2>&1"},
+		{"iw", "iw --version 2>&1 || iw help 2>&1 | head -n1"},
+	} {
+		fmt.Fprintf(&b, "  %-9s %s\n", item.name, firstLine(runText(item.cmd, 4*time.Second)))
+	}
+
+	b.WriteString("\n[命令可用性]\n")
+	for _, cmd := range []string{"cmd wifi", "dumpsys", "ip", "iw", "iptables", "tc", "ip neigh"} {
+		// command -v 只认单个词，带子命令的项按首个词探测
+		bin := strings.Fields(cmd)[0]
+		where := "未找到"
+		if out := strings.TrimSpace(runText("command -v "+bin+" 2>/dev/null | head -n1", 3*time.Second)); out != "" {
+			where = out
+		}
+		fmt.Fprintf(&b, "  %-10s %s\n", cmd, where)
+	}
+
+	iface := s.ifaceName()
+	b.WriteString("\n[当前规则]\n")
+	fmt.Fprintf(&b, "  接口：%s\n", iface)
+	block := runText("iptables -t filter -L HOTSPOT_BLOCK -n 2>&1 | head -n 20", 5*time.Second)
+	fmt.Fprintf(&b, "  HOTSPOT_BLOCK：\n%s\n", indent(block, "    "))
+	if validIface(iface) {
+		qdisc := runText("tc qdisc show dev "+shellQuote(iface)+" 2>&1", 5*time.Second)
+		fmt.Fprintf(&b, "  tc qdisc：\n%s\n", indent(qdisc, "    "))
+	}
+
+	s.writeDiagConfig(&b, true)
+	return b.String()
+}
+
+// writeDiagConfig 输出配置摘要（密码打码）与最近的运行日志。
+// mock 模式也会调用，方便在没有真机时自检。
+func (s *Service) writeDiagConfig(b *strings.Builder, withLog bool) {
+	b.WriteString("\n[配置]\n")
+	def := s.cfg.Hotspot
+	fmt.Fprintf(b, "  SSID=%q security=%s band=%s 密码=%s\n",
+		def.SSID, def.Security, def.Band, maskPassword(def.Password))
+	fmt.Fprintf(b, "  限速设备=%d 封禁设备=%d 采样间隔=%ds 开机自启热点=%s\n",
+		s.cfg.LimitCount(), len(s.cfg.BlockedCopy()), s.cfg.PollSeconds, boolCN(s.cfg.AutoStart))
+	if !withLog {
+		return
+	}
+
+	b.WriteString("\n[后台日志 40 行]\n")
+	if data, err := os.ReadFile(filepath.Join(DataDir, "hotspotd.log")); err == nil {
+		lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+		if len(lines) > 40 {
+			lines = lines[len(lines)-40:]
+		}
+		fmt.Fprintf(b, "%s\n", indent(strings.Join(lines, "\n"), "  "))
+	} else {
+		fmt.Fprintf(b, "  读取失败：%v\n", err)
+	}
+}
+
+func indent(text, prefix string) string {
+	if strings.TrimSpace(text) == "" {
+		return prefix + "（空）"
+	}
+	lines := strings.Split(strings.TrimRight(text, "\n"), "\n")
+	for i := range lines {
+		lines[i] = prefix + lines[i]
+	}
+	return strings.Join(lines, "\n")
+}
+
+func maskPassword(password string) string {
+	runes := []rune(password)
+	if len(runes) == 0 {
+		return "（未设置）"
+	}
+	if len(runes) <= 2 {
+		return "**"
+	}
+	return string(runes[0]) + strings.Repeat("*", len(runes)-2) + string(runes[len(runes)-1])
+}

@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# 面板端到端断言：不需要手机，用 mock 模式把主要接口跑一遍。
+#
+# 用法：./scripts/e2e-mock.sh ./bin/hotspotd-amd64
+# 返回码 0 = 全部通过，1 = 有失败项。
+
+set -euo pipefail
+
+BIN=${1:?用法: e2e-mock.sh <hotspotd 可执行文件>}
+PORT=${PORT:-18099}
+BASE="http://127.0.0.1:$PORT"
+DATA=$(mktemp -d)
+COOKIE=$(mktemp)
+LOG=$(mktemp)
+CSV=$(mktemp)
+PID=""
+
+cleanup() {
+    if [[ -n "$PID" ]]; then
+        kill "$PID" 2>/dev/null || true
+        wait "$PID" 2>/dev/null || true
+    fi
+    rm -rf "$DATA" "$COOKIE" "$LOG" "$CSV"
+}
+trap cleanup EXIT
+
+FAILS=0
+ok()  { printf '  \033[32mPASS\033[0m %s\n' "$1"; }
+bad() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; FAILS=$((FAILS + 1)); }
+check() {
+    if [[ "$2" == "$3" ]]; then
+        ok "$1（$2）"
+    else
+        bad "$1（得到 '$2'，期望 '$3'）"
+    fi
+}
+
+# code <期望码> <curl 参数...>
+code() {
+    local want=$1
+    shift
+    curl -s -o /dev/null -w '%{http_code}' "$@"
+}
+
+# jget <表达式>：d 是响应 JSON
+jget() { python3 -c "import json,sys;d=json.load(sys.stdin);print($1)"; }
+
+# cfg <表达式>：c 是 config.json
+cfg() { python3 -c "import json;c=json.load(open('$DATA/config.json'));print($1)"; }
+
+echo "启动 mock 实例：$BIN -> $BASE（数据目录 $DATA）"
+"$BIN" -mock -data "$DATA" -listen "127.0.0.1:$PORT" >"$LOG" 2>&1 &
+PID=$!
+
+up=0
+for _ in $(seq 1 60); do
+    if curl -sf "$BASE/api/health" >/dev/null 2>&1; then up=1; break; fi
+    sleep 0.2
+done
+if [[ "$up" != "1" ]]; then
+    echo "面板没有起来，日志："
+    cat "$LOG"
+    exit 1
+fi
+
+PASS=$(cfg 'c["panel_password"]')
+
+echo
+echo "[鉴权]"
+check "健康检查免登录" "$(code 200 "$BASE/api/health")" "200"
+check "未登录读状态被拒" "$(code 401 "$BASE/api/state")" "401"
+check "错误口令被拒" \
+    "$(code 401 -H 'Content-Type: application/json' -d '{"password":"wrong"}' "$BASE/api/login")" "401"
+check "正确口令登录" \
+    "$(code 200 -c "$COOKIE" -H 'Content-Type: application/json' -d "{\"password\":\"$PASS\"}" "$BASE/api/login")" "200"
+
+echo
+echo "[输入校验]"
+check "非法 MAC 被拒" \
+    "$(code 400 -b "$COOKIE" -X POST -d '{}' "$BASE/api/clients/notamac/kick")" "400"
+check "all 不能用于 kick" \
+    "$(code 400 -b "$COOKIE" -X POST -d '{}' "$BASE/api/clients/all/kick")" "400"
+LONG=$(printf 'x%.0s' $(seq 1 40))
+check "超长备注被拒" \
+    "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d "{\"name\":\"$LONG\"}" "$BASE/api/clients/34:ce:00:aa:bb:cc/name")" "400"
+check "负限速被拒" \
+    "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"down_kbps":-1,"up_kbps":0}' "$BASE/api/clients/all/limit")" "400"
+
+echo
+echo "[设备与限速]"
+check "mock 有 3 台设备" "$(curl -s -b "$COOKIE" "$BASE/api/state" | jget 'len(d["clients"])')" "3"
+curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' \
+    -d '{"down_kbps":3000,"up_kbps":800}' "$BASE/api/clients/all/limit" >/dev/null
+check "全局限速落到 config" "$(cfg 'c["global_limit"]["down_kbps"]')" "3000"
+check "限速条数等于在线设备数" "$(cfg 'len(c["limits"])')" "3"
+
+curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' \
+    -d '{"down_kbps":0,"up_kbps":0}' "$BASE/api/clients/all/limit" >/dev/null
+check "限速 0/0 清空全部" "$(cfg 'len(c["limits"])')" "0"
+
+echo
+echo "[备注与封禁]"
+curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' \
+    -d '{"name":"客厅电视"}' "$BASE/api/clients/3c:5a:b4:11:22:33/name" >/dev/null
+check "备注写入配置" "$(cfg 'c["names"].get("3c:5a:b4:11:22:33","")')" "客厅电视"
+
+curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' \
+    -d '{"blocked":true}' "$BASE/api/clients/34:ce:00:aa:bb:cc/block" >/dev/null
+check "封禁写入配置" "$(cfg '"34:ce:00:aa:bb:cc" in c["blocked"]')" "True"
+check "状态里该设备标记为封禁" \
+    "$(curl -s -b "$COOKIE" "$BASE/api/state" | jget '[c["blocked"] for c in d["clients"] if c["mac"]=="34:ce:00:aa:bb:cc"][0]')" "True"
+
+echo
+echo "[导出与诊断]"
+DIAG=$(curl -s -b "$COOKIE" "$BASE/api/diag")
+if grep -q "$PASS" <<<"$DIAG"; then bad "诊断包泄露了面板口令"; else ok "诊断包不含明文口令"; fi
+grep -q '\[配置\]' <<<"$DIAG" && ok "诊断包含配置摘要" || bad "诊断包缺配置摘要"
+grep -q '\[后台日志' <<<"$DIAG" && ok "诊断包含后台日志" || bad "诊断包缺后台日志"
+
+curl -s -b "$COOKIE" -o "$CSV" "$BASE/api/export/clients.csv"
+if [[ "$(head -c 3 "$CSV" | od -An -tx1 | tr -d ' \n')" == "efbbbf" ]]; then ok "CSV 带 UTF-8 BOM"; else bad "CSV 缺 BOM"; fi
+if head -3 "$CSV" | grep -q '客厅电视'; then ok "CSV 含备注名"; else bad "CSV 缺备注名"; fi
+
+echo
+echo "[定时关闭]"
+curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"minutes":30}' "$BASE/api/hotspot/auto-stop" >/dev/null
+LEFT=$(curl -s -b "$COOKIE" "$BASE/api/state" | jget '(d.get("auto_stop_in_s") or 0)')
+if [[ "$LEFT" -gt 1700 && "$LEFT" -le 1800 ]]; then ok "定时关闭生效（剩 ${LEFT}s）"; else bad "定时关闭异常（剩 ${LEFT}s）"; fi
+
+curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{}' "$BASE/api/hotspot/restart" >/dev/null
+LEFT=$(curl -s -b "$COOKIE" "$BASE/api/state" | jget '(d.get("auto_stop_in_s") or 0)')
+if [[ "$LEFT" -gt 0 ]]; then ok "重启热点后计划仍在（剩 ${LEFT}s）"; else bad "重启热点把计划取消了"; fi
+
+curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{}' "$BASE/api/hotspot/stop" >/dev/null
+check "手动关热点撤销计划" "$(curl -s -b "$COOKIE" "$BASE/api/state" | jget '(d.get("auto_stop_in_s") or 0)')" "0"
+check "关闭后热点状态为关" "$(curl -s -b "$COOKIE" "$BASE/api/state" | jget 'd["hotspot"]["active"]')" "False"
+
+echo
+echo "[进程存活]"
+if kill -0 "$PID" 2>/dev/null; then ok "全部请求后进程仍存活"; else bad "进程已退出"; fi
+
+echo
+if [[ "$FAILS" -gt 0 ]]; then
+    echo "共 $FAILS 项失败"
+    exit 1
+fi
+echo "全部通过"

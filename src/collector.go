@@ -1,0 +1,215 @@
+package main
+
+import (
+	"strings"
+	"time"
+)
+
+type textCache struct {
+	val string
+	at  time.Time
+	has bool
+}
+
+func (c *textCache) get(ttl time.Duration, fn func() string) string {
+	if c.has && time.Since(c.at) < ttl {
+		return c.val
+	}
+	c.val = fn()
+	c.at = time.Now()
+	c.has = true
+	return c.val
+}
+
+// Collector 负责跑命令并把文本解析成结构体，带 TTL 缓存避免每帧重复执行慢命令。
+type Collector struct {
+	caps Caps
+
+	tWifiDump   textCache
+	tWifiStatus textCache
+	tTether     textCache
+	tBattery    textCache
+	tMeminfo    textCache
+	tLoadavg    textCache
+	tStorage    textCache
+	tCpuFreq    textCache
+	tThermal    textCache
+	tProcNet    textCache
+	tIpSLink    textCache
+	tNeigh      textCache
+	tCell       textCache
+	tSignal     textCache
+	tStations   textCache
+}
+
+func NewCollector() *Collector {
+	return &Collector{caps: probeCaps(false)}
+}
+
+func (c *Collector) CollectDevice() Device {
+	dev := Device{
+		Model:   c.caps.Model,
+		Brand:   c.caps.Brand,
+		Android: c.caps.Android,
+		SDK:     c.caps.SDK,
+	}
+	dev.Battery = parseBattery(c.tBattery.get(8*time.Second, func() string {
+		return runText("dumpsys battery", 8*time.Second)
+	}))
+	dev.Memory = parseMeminfo(c.tMeminfo.get(4*time.Second, func() string {
+		return runText("cat /proc/meminfo", 5*time.Second)
+	}))
+	dev.Storage = parseStorage(c.tStorage.get(20*time.Second, func() string {
+		return runText("df -k /data", 8*time.Second)
+	}))
+	dev.CPU = parseCPU(c.tCpuFreq.get(4*time.Second, func() string {
+		return runText("cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq 2>/dev/null", 6*time.Second)
+	}))
+	dev.Thermal = parseThermal(c.tThermal.get(8*time.Second, func() string {
+		return runText(
+			`for z in /sys/class/thermal/thermal_zone*; do t=$(cat $z/type 2>/dev/null); v=$(cat $z/temp 2>/dev/null); [ -n "$t" ] && [ -n "$v" ] && echo "$t:$v"; done`,
+			8*time.Second)
+	}))
+	dev.Load = parseLoadavg(c.tLoadavg.get(4*time.Second, func() string {
+		return runText("cat /proc/loadavg; cat /proc/uptime", 5*time.Second)
+	}))
+	return dev
+}
+
+func (c *Collector) CollectUpstream() Upstream {
+	up := Upstream{Type: "none"}
+
+	status := c.tWifiStatus.get(6*time.Second, func() string {
+		return runCmd("cmd wifi status", 8*time.Second).Text()
+	})
+	dump := c.tWifiDump.get(8*time.Second, func() string {
+		return runText("dumpsys wifi", 12*time.Second)
+	})
+
+	wifi := parseWifiInfo(dump)
+	if strings.Contains(status, "Wifi is enabled") || strings.Contains(status, "Wi-Fi is enabled") {
+		wifi.Enabled = boolPtr(true)
+	}
+	// cmd wifi status 的格式因 ROM 而异，做一层兜底解析
+	if match := reCmdConnected.FindStringSubmatch(status); match != nil {
+		ssid := match[2]
+		if ssid == "" {
+			ssid = match[3]
+		}
+		if ssid != "" && ssid != "null" {
+			wifi.SSID = strings.TrimSpace(ssid)
+		}
+	}
+	if match := reCmdRSSI.FindStringSubmatch(status); match != nil {
+		if v, ok := atoi(match[1]); ok {
+			wifi.RSSI = intPtr(v)
+		}
+	}
+	if match := reCmdFreq.FindStringSubmatch(status); match != nil {
+		if v, ok := atoi(match[1]); ok {
+			wifi.FreqMHz = intPtr(v)
+			wifi.Band = bandLabel(nil, wifi.FreqMHz)
+		}
+	}
+	up.Wifi = wifi
+
+	cellText := c.tCell.get(15*time.Second, func() string {
+		return runText(
+			`getprop gsm.network.type; getprop gsm.operator.alpha; getprop gsm.sim.state`,
+			8*time.Second)
+	})
+	cell := parseCellular(cellText)
+	signalText := c.tSignal.get(10*time.Second, func() string {
+		return runText(`dumpsys telephony.registry 2>/dev/null | grep -E "mSignalStrength|mDataNetworkType" | head -2`, 10*time.Second)
+	})
+	cell.Level, cell.Dbm = parseSignalLevel(signalText)
+	if cell.NetworkType == "" {
+		if match := reDataNetwork.FindStringSubmatch(signalText); match != nil && match[1] != "UNKNOWN" {
+			cell.NetworkType = match[1]
+		}
+	}
+	up.Cellular = cell
+
+	switch {
+	case wifi.SSID != "" && !strings.EqualFold(wifi.SSID, "unknown"):
+		up.Type = "wifi"
+	case cell.NetworkType != "" || cell.Operator != "":
+		up.Type = "cellular"
+	}
+	return up
+}
+
+// CollectCounters 返回所有接口的累计字节数，优先 /proc/net/dev（只读文件，最快）。
+func (c *Collector) CollectCounters() map[string]Counter {
+	text := c.tProcNet.get(2*time.Second, func() string {
+		return runText("cat /proc/net/dev", 4*time.Second)
+	})
+	return parseProcNetDev(text)
+}
+
+func (c *Collector) CollectRawClients(iface string) RawClients {
+	raw := RawClients{}
+
+	tetherText := c.tTether.get(8*time.Second, func() string {
+		return runText("dumpsys tethering", 12*time.Second)
+	})
+	raw.Tether = parseTetherClients(tetherText)
+
+	neighText := c.tNeigh.get(4*time.Second, func() string {
+		return runText("ip neigh", 6*time.Second)
+	})
+	for _, row := range parseNeigh(neighText) {
+		if iface != "" && row.Iface != iface {
+			continue
+		}
+		raw.Neigh = append(raw.Neigh, row)
+	}
+
+	if validIface(iface) && c.caps.Capabilities.PerClientTraffic {
+		stationText := c.tStations.get(4*time.Second, func() string {
+			return runText("iw dev "+iface+" station dump 2>/dev/null", 8*time.Second)
+		})
+		raw.Stations = parseStation(stationText)
+	}
+	return raw
+}
+
+func (c *Collector) CollectHotspot(iface, ifaceIP string, clientCount int) Hotspot {
+	hot := Hotspot{Iface: iface, IP: ifaceIP, Clients: clientCount}
+
+	dump := c.tWifiDump.get(8*time.Second, func() string {
+		return runText("dumpsys wifi", 12*time.Second)
+	})
+	state, ssid, bandCode, apIface := parseSoftap(dump)
+	if ssid != "" {
+		hot.SSID = ssid
+	}
+	hot.Band = bandLabel(bandCode, nil)
+	if apIface != "" && !validIface(iface) {
+		hot.Iface = apIface
+	}
+
+	tetherText := c.tTether.get(8*time.Second, func() string {
+		return runText("dumpsys tethering", 12*time.Second)
+	})
+	tetherActive := parseTetherState(tetherText)
+
+	switch {
+	case state != "":
+		switch state {
+		case "ENABLED", "AP_ENABLED", "STARTED", "ENABLING", "ON":
+			hot.Active = boolPtr(true)
+		case "DISABLED", "CLOSED", "DISABLING", "OFF":
+			hot.Active = boolPtr(false)
+		}
+	case tetherActive != nil:
+		hot.Active = tetherActive
+	case validIface(iface) && ifaceIP != "":
+		hot.Active = boolPtr(true)
+	}
+
+	if hot.Active != nil && *hot.Active {
+		hot.Clients = clientCount
+	}
+	return hot
+}

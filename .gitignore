@@ -1,0 +1,10 @@
+# CI 里会编译，二进制不进仓库
+bin/
+dist/
+*.zip
+*.log
+.DS_Store
+
+# App 构建：assets 里的服务二进制由 build-apk.sh 从 bin/ 复制
+app/assets/hotspotd-*
+app/build/

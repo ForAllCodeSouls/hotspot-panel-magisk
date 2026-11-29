@@ -1,0 +1,718 @@
+package main
+
+import (
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+// ---------------------------------------------------------------- data types
+
+type Battery struct {
+	Percent     *int     `json:"percent"`
+	Temperature *float64 `json:"temperature"`
+	VoltageMV   *int     `json:"voltage_mv"`
+	Status      string   `json:"status"`
+	Charging    *bool    `json:"charging"`
+}
+
+type Memory struct {
+	TotalMB *int     `json:"total_mb"`
+	UsedMB  *int     `json:"used_mb"`
+	AvailMB *int     `json:"avail_mb"`
+	Percent *float64 `json:"percent"`
+}
+
+type Storage struct {
+	TotalGB *float64 `json:"total_gb"`
+	UsedGB  *float64 `json:"used_gb"`
+	Percent *int     `json:"percent"`
+}
+
+type CPU struct {
+	Cores      int   `json:"cores"`
+	AvgMHz     *int  `json:"avg_mhz"`
+	MaxMHz     *int  `json:"max_mhz"`
+	PerCoreMHz []int `json:"per_core_mhz"`
+}
+
+type ThermalZone struct {
+	Zone string  `json:"zone"`
+	Temp float64 `json:"temp"`
+}
+
+type Thermal struct {
+	Max     *float64      `json:"max"`
+	Hottest string        `json:"hottest"`
+	Zones   []ThermalZone `json:"zones"`
+}
+
+type Load struct {
+	Load1   *float64 `json:"load1"`
+	Load5   *float64 `json:"load5"`
+	Load15  *float64 `json:"load15"`
+	UptimeS *int64   `json:"uptime_s"`
+}
+
+type Device struct {
+	Model   string  `json:"model"`
+	Brand   string  `json:"brand"`
+	Android string  `json:"android"`
+	SDK     string  `json:"sdk"`
+	Battery Battery `json:"battery"`
+	Memory  Memory  `json:"memory"`
+	Storage Storage `json:"storage"`
+	CPU     CPU     `json:"cpu"`
+	Thermal Thermal `json:"thermal"`
+	Load    Load    `json:"load"`
+}
+
+type WifiUp struct {
+	SSID     string `json:"ssid"`
+	RSSI     *int   `json:"rssi"`
+	LinkMbps *int   `json:"link_mbps"`
+	FreqMHz  *int   `json:"freq_mhz"`
+	Band     string `json:"band"`
+	Enabled  *bool  `json:"enabled"`
+}
+
+type Cellular struct {
+	NetworkType string `json:"network_type"`
+	Operator    string `json:"operator"`
+	Level       *int   `json:"level"`
+	Dbm         *int   `json:"dbm"`
+}
+
+type Upstream struct {
+	Type     string   `json:"type"`
+	Wifi     WifiUp   `json:"wifi"`
+	Cellular Cellular `json:"cellular"`
+}
+
+type Total struct {
+	RxBps   *int64 `json:"rx_bps"`
+	TxBps   *int64 `json:"tx_bps"`
+	RxTotal *int64 `json:"rx_total"`
+	TxTotal *int64 `json:"tx_total"`
+}
+
+type Hotspot struct {
+	Active   *bool  `json:"active"`
+	Iface    string `json:"iface"`
+	IP       string `json:"ip"`
+	SSID     string `json:"ssid"`
+	Band     string `json:"band"`
+	Security string `json:"security"`
+	Clients  int    `json:"clients"`
+	UptimeS  *int64 `json:"uptime_s"`
+	Total    Total  `json:"total"`
+}
+
+type Client struct {
+	MAC           string `json:"mac"`
+	IP            string `json:"ip"`
+	Hostname      string `json:"hostname"`
+	Vendor        string `json:"vendor"`
+	Iface         string `json:"iface"`
+	RSSI          *int   `json:"rssi"`
+	SignalBars    *int   `json:"signal_bars"`
+	OnlineS       *int64 `json:"online_s"`
+	InactiveMS    *int   `json:"inactive_ms"`
+	RxBps         *int64 `json:"rx_bps"`
+	TxBps         *int64 `json:"tx_bps"`
+	RxTotal       *int64 `json:"rx_total"`
+	TxTotal       *int64 `json:"tx_total"`
+	State         string `json:"state"`
+	Blocked       bool   `json:"blocked"`
+	LimitDownKbps int    `json:"limit_down_kbps"`
+	LimitUpKbps   int    `json:"limit_up_kbps"`
+	Name          string `json:"name"`
+	IsNew         bool   `json:"is_new"`
+	FirstSeenS    *int64 `json:"first_seen_s"`
+}
+
+type Counter struct {
+	RxBytes int64
+	TxBytes int64
+}
+
+type TetherClient struct {
+	MAC      string
+	IP       string
+	Hostname string
+	Type     string
+}
+
+type NeighEntry struct {
+	IP    string
+	Iface string
+	MAC   string
+	State string
+}
+
+type Station struct {
+	MAC        string
+	RxBytes    *int64
+	TxBytes    *int64
+	RSSI       *int
+	InactiveMS *int
+	ConnectedS *int
+}
+
+type RawClients struct {
+	Tether   []TetherClient
+	Neigh    []NeighEntry
+	Stations []Station
+}
+
+// ---------------------------------------------------------------- helpers
+
+func atoi(text string) (int, bool) {
+	value, err := strconv.Atoi(strings.TrimSpace(text))
+	return value, err == nil
+}
+
+func atof(text string) (float64, bool) {
+	value, err := strconv.ParseFloat(strings.TrimSpace(text), 64)
+	return value, err == nil
+}
+
+func intPtr(v int) *int           { return &v }
+func floatPtr(v float64) *float64 { return &v }
+func int64Ptr(v int64) *int64     { return &v }
+
+var (
+	reBatteryKV        = regexp.MustCompile(`^\s+(.+?)\s*:\s*(.*)$`)
+	reThermal          = regexp.MustCompile(`^(.+):(\d+)$`)
+	reStorageUse       = regexp.MustCompile(`(\d+)%\s+/data`)
+	reIfaceStart       = regexp.MustCompile(`^\d+:\s+([\w@.\-]+):`)
+	reWifiSSID         = regexp.MustCompile(`SSID:\s*("([^"]*)"|([^,\s]+))`)
+	reWifiRSSI         = regexp.MustCompile(`RSSI:\s*([-+]?\d+)`)
+	reWifiLink         = regexp.MustCompile(`Link speed:\s*(\d+)Mbps`)
+	reWifiFreq         = regexp.MustCompile(`Frequency:\s*(\d+)MHz`)
+	reWifiState        = regexp.MustCompile(`Supplicant state:\s*(\w+)`)
+	reSoftapState      = regexp.MustCompile(`mSoftApState:\s*\d+\s*\(?([A-Z_]+)\)?`)
+	reSoftapSSID       = regexp.MustCompile(`(?s)SoftApConfiguration\{.*?(?:ssid|mSsid)=("([^"]*)"|([^,\s}]+))`)
+	reSoftapBand       = regexp.MustCompile(`(?s)SoftApConfiguration\{.*?band=(\d)`)
+	reSoftapIface      = regexp.MustCompile(`mSoftApInterfaceName:\s*(\S+)`)
+	reCmdConnected     = regexp.MustCompile(`connected to\s+("([^"]*)"|([^\s,]+))`)
+	reCmdRSSI          = regexp.MustCompile(`Wifi RSSI:\s*([-+]?\d+)`)
+	reCmdFreq          = regexp.MustCompile(`Wifi frequency:\s*(\d+)`)
+	reClientBlock      = regexp.MustCompile(`(?s)ClientInfo\{(.*?)\}`)
+	reClientMac        = regexp.MustCompile(`macAddress=['"]?([0-9a-fA-F:]{17})`)
+	reClientIP         = regexp.MustCompile(`ipAddress=['"]?([0-9a-fA-F:.]+)`)
+	reClientHost       = regexp.MustCompile(`hostname=['"]?([^,'"]*)`)
+	reClientType       = regexp.MustCompile(`tetheringType=(\w+)`)
+	reNeighEntry       = regexp.MustCompile(`([\d.]+)\s+dev\s+(\S+)\s+(?:lladdr\s+([0-9a-fA-F:]{17})\s+)?(\w+)`)
+	reStationRx        = regexp.MustCompile(`rx bytes:\s*(\d+)`)
+	reStationTx        = regexp.MustCompile(`tx bytes:\s*(\d+)`)
+	reStationSignal    = regexp.MustCompile(`signal:\s*([-+]?\d+)`)
+	reStationInactive  = regexp.MustCompile(`inactive time:\s*(\d+)`)
+	reStationConnected = regexp.MustCompile(`connected time:\s*(\d+)`)
+	reSignalLevel      = regexp.MustCompile(`level=(\d)`)
+	reDataNetwork      = regexp.MustCompile(`mDataNetworkType=(\w+)`)
+)
+
+var ouiVendor = map[string]string{
+	"f0:18:98": "Apple", "8c:85:90": "Apple", "a4:83:e7": "Apple",
+	"f4:f5:d8": "Apple", "dc:2c:6e": "Apple",
+	"34:a3:95": "Samsung", "78:1f:db": "Samsung", "8c:77:12": "Samsung",
+	"bc:14:85": "Samsung", "f8:04:2e": "Samsung",
+	"00:e0:fc": "Huawei", "48:46:fb": "Huawei", "78:f5:fd": "Huawei",
+	"34:ce:00": "Xiaomi", "64:b4:73": "Xiaomi", "78:11:dc": "Xiaomi",
+	"30:5a:3a": "OPPO", "94:65:2d": "OPPO",
+	"00:1b:21": "Intel", "34:13:e8": "Intel",
+	"50:c7:bf": "TP-Link", "14:cc:20": "TP-Link",
+	"00:e0:4c": "Realtek", "00:0c:43": "MediaTek", "00:03:7f": "Qualcomm",
+	"b8:27:eb": "Raspberry Pi", "dc:a6:32": "Raspberry Pi", "e4:5f:01": "Raspberry Pi",
+	"00:1a:11": "Google", "3c:5a:b4": "Google",
+}
+
+func vendorOf(mac string) string {
+	if len(mac) < 8 {
+		return ""
+	}
+	return ouiVendor[strings.ToLower(mac[:8])]
+}
+
+func signalBars(rssi *int) *int {
+	if rssi == nil {
+		return nil
+	}
+	bars := 0
+	switch {
+	case *rssi >= -55:
+		bars = 4
+	case *rssi >= -67:
+		bars = 3
+	case *rssi >= -78:
+		bars = 2
+	case *rssi >= -88:
+		bars = 1
+	}
+	return &bars
+}
+
+func bandLabel(bandCode *int, freqMHz *int) string {
+	if bandCode != nil {
+		switch *bandCode {
+		case 1:
+			return "2.4 GHz"
+		case 2:
+			return "5 GHz"
+		case 3:
+			return "6 GHz"
+		}
+	}
+	if freqMHz != nil {
+		switch {
+		case *freqMHz < 2500:
+			return "2.4 GHz"
+		case *freqMHz < 5925:
+			return "5 GHz"
+		default:
+			return "6 GHz"
+		}
+	}
+	return ""
+}
+
+var batteryStatus = map[int]string{1: "未知", 2: "充电中", 3: "放电中", 4: "未充电", 5: "已充满"}
+
+// ---------------------------------------------------------------- parsers
+
+func parseBattery(text string) Battery {
+	fields := map[string]string{}
+	for _, line := range strings.Split(text, "\n") {
+		if match := reBatteryKV.FindStringSubmatch(line); match != nil {
+			fields[strings.TrimSpace(match[1])] = strings.TrimSpace(match[2])
+		}
+	}
+
+	bat := Battery{}
+	if level, ok := atoi(fields["level"]); ok {
+		scale, okScale := atoi(fields["scale"])
+		if !okScale || scale == 0 {
+			scale = 100
+		}
+		bat.Percent = intPtr(level * 100 / scale)
+	}
+	if temp, ok := atof(fields["temperature"]); ok {
+		if temp > 100 {
+			temp /= 10
+		}
+		bat.Temperature = floatPtr(round1(temp))
+	}
+	if volt, ok := atoi(fields["voltage"]); ok {
+		bat.VoltageMV = intPtr(volt)
+	}
+	if code, ok := atoi(fields["status"]); ok {
+		bat.Status = batteryStatus[code]
+	}
+	if fields["AC powered"] == "true" || fields["USB powered"] == "true" || fields["Wireless powered"] == "true" {
+		bat.Charging = boolPtr(true)
+	} else if fields["AC powered"] == "false" || fields["USB powered"] == "false" {
+		bat.Charging = boolPtr(false)
+	}
+	return bat
+}
+
+func boolPtr(v bool) *bool { return &v }
+
+func round1(v float64) float64 {
+	return float64(int(v*10+0.5)) / 10
+}
+
+func parseMeminfo(text string) Memory {
+	mem := Memory{}
+	var totalKB, availKB int
+	for _, line := range strings.Split(text, "\n") {
+		if strings.HasPrefix(line, "MemTotal:") {
+			fields := strings.Fields(line)
+			if len(fields) > 1 {
+				totalKB, _ = atoi(fields[1])
+			}
+		}
+		if strings.HasPrefix(line, "MemAvailable:") {
+			fields := strings.Fields(line)
+			if len(fields) > 1 {
+				availKB, _ = atoi(fields[1])
+			}
+		}
+	}
+	if totalKB <= 0 {
+		return mem
+	}
+	usedKB := totalKB - availKB
+	mem.TotalMB = intPtr(totalKB / 1024)
+	mem.UsedMB = intPtr(usedKB / 1024)
+	mem.AvailMB = intPtr(availKB / 1024)
+	mem.Percent = floatPtr(round1(float64(usedKB) * 100 / float64(totalKB)))
+	return mem
+}
+
+func parseLoadavg(text string) Load {
+	load := Load{}
+	lines := strings.Split(strings.TrimSpace(text), "\n")
+	if len(lines) >= 1 {
+		fields := strings.Fields(lines[0])
+		if len(fields) >= 3 {
+			if v, ok := atof(fields[0]); ok {
+				load.Load1 = floatPtr(v)
+			}
+			if v, ok := atof(fields[1]); ok {
+				load.Load5 = floatPtr(v)
+			}
+			if v, ok := atof(fields[2]); ok {
+				load.Load15 = floatPtr(v)
+			}
+		}
+	}
+	if len(lines) >= 2 {
+		fields := strings.Fields(lines[1])
+		if len(fields) >= 1 {
+			if v, ok := atof(fields[0]); ok {
+				load.UptimeS = int64Ptr(int64(v))
+			}
+		}
+	}
+	return load
+}
+
+func parseCPU(text string) CPU {
+	cpu := CPU{}
+	var mhz []int
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if khz, err := strconv.Atoi(line); err == nil && khz > 0 {
+			mhz = append(mhz, khz/1000)
+		}
+	}
+	if len(mhz) == 0 {
+		return cpu
+	}
+	cpu.Cores = len(mhz)
+	cpu.PerCoreMHz = mhz
+	sum := 0
+	max := 0
+	for _, v := range mhz {
+		sum += v
+		if v > max {
+			max = v
+		}
+	}
+	cpu.AvgMHz = intPtr(sum / len(mhz))
+	cpu.MaxMHz = intPtr(max)
+	return cpu
+}
+
+func parseThermal(text string) Thermal {
+	thermal := Thermal{}
+	for _, line := range strings.Split(text, "\n") {
+		match := reThermal.FindStringSubmatch(strings.TrimSpace(line))
+		if match == nil {
+			continue
+		}
+		raw, err := strconv.ParseFloat(match[2], 64)
+		if err != nil || raw < 0 {
+			continue
+		}
+		temp := raw
+		switch {
+		case raw >= 10000:
+			temp = raw / 1000
+		case raw >= 200:
+			temp = raw / 10
+		}
+		thermal.Zones = append(thermal.Zones, ThermalZone{Zone: match[1], Temp: round1(temp)})
+	}
+	if len(thermal.Zones) == 0 {
+		return thermal
+	}
+	hot := thermal.Zones[0]
+	for _, zone := range thermal.Zones {
+		if zone.Temp > hot.Temp {
+			hot = zone
+		}
+	}
+	thermal.Max = floatPtr(hot.Temp)
+	thermal.Hottest = hot.Zone
+	if len(thermal.Zones) > 8 {
+		thermal.Zones = thermal.Zones[:8]
+	}
+	return thermal
+}
+
+func parseStorage(text string) Storage {
+	storage := Storage{}
+	for _, line := range strings.Split(text, "\n") {
+		if !strings.Contains(line, "/data") {
+			continue
+		}
+		match := reStorageUse.FindStringSubmatch(line)
+		fields := strings.Fields(line)
+		if match == nil || len(fields) < 4 {
+			continue
+		}
+		totalKB, _ := atoi(fields[1])
+		usedKB, _ := atoi(fields[2])
+		storage.TotalGB = floatPtr(round1(float64(totalKB) / 1024 / 1024))
+		storage.UsedGB = floatPtr(round1(float64(usedKB) / 1024 / 1024))
+		percent, _ := atoi(match[1])
+		storage.Percent = intPtr(percent)
+		return storage
+	}
+	return storage
+}
+
+func parseProcNetDev(text string) map[string]Counter {
+	result := map[string]Counter{}
+	for _, line := range strings.Split(text, "\n") {
+		if !strings.Contains(line, ":") {
+			continue
+		}
+		parts := strings.SplitN(line, ":", 2)
+		name := strings.TrimSpace(parts[0])
+		if name == "" || name == "lo" || strings.Contains(parts[0], "|") {
+			continue
+		}
+		fields := strings.Fields(parts[1])
+		if len(fields) < 16 {
+			continue
+		}
+		rx, _ := strconv.ParseInt(fields[0], 10, 64)
+		tx, _ := strconv.ParseInt(fields[8], 10, 64)
+		result[name] = Counter{RxBytes: rx, TxBytes: tx}
+	}
+	return result
+}
+
+func parseIpSLink(text string) map[string]Counter {
+	result := map[string]Counter{}
+	lines := strings.Split(text, "\n")
+	cur := ""
+	for i, line := range lines {
+		if match := reIfaceStart.FindStringSubmatch(line); match != nil {
+			cur = match[1]
+			result[cur] = Counter{}
+			continue
+		}
+		if cur == "" || i+1 >= len(lines) {
+			continue
+		}
+		stat := result[cur]
+		if strings.HasPrefix(line, "RX:") && stat.RxBytes == 0 {
+			fields := strings.Fields(lines[i+1])
+			if len(fields) >= 2 {
+				value, _ := strconv.ParseInt(fields[0], 10, 64)
+				stat.RxBytes = value
+				result[cur] = stat
+			}
+		}
+		if strings.HasPrefix(line, "TX:") && stat.TxBytes == 0 {
+			fields := strings.Fields(lines[i+1])
+			if len(fields) >= 2 {
+				value, _ := strconv.ParseInt(fields[0], 10, 64)
+				stat.TxBytes = value
+				result[cur] = stat
+			}
+		}
+	}
+	return result
+}
+
+func parseWifiInfo(text string) WifiUp {
+	info := WifiUp{}
+	if match := reWifiSSID.FindStringSubmatch(text); match != nil {
+		ssid := match[2]
+		if ssid == "" {
+			ssid = match[3]
+		}
+		info.SSID = strings.TrimSpace(ssid)
+	}
+	if match := reWifiRSSI.FindStringSubmatch(text); match != nil {
+		if v, ok := atoi(match[1]); ok {
+			info.RSSI = intPtr(v)
+		}
+	}
+	if match := reWifiLink.FindStringSubmatch(text); match != nil {
+		if v, ok := atoi(match[1]); ok {
+			info.LinkMbps = intPtr(v)
+		}
+	}
+	if match := reWifiFreq.FindStringSubmatch(text); match != nil {
+		if v, ok := atoi(match[1]); ok {
+			info.FreqMHz = intPtr(v)
+		}
+	}
+	low := strings.ToLower(text)
+	if strings.Contains(low, "wifi is enabled") {
+		info.Enabled = boolPtr(true)
+	} else if strings.Contains(low, "wifi is disabled") {
+		info.Enabled = boolPtr(false)
+	}
+	info.Band = bandLabel(nil, info.FreqMHz)
+	return info
+}
+
+func parseSoftap(text string) (state string, ssid string, bandCode *int, iface string) {
+	if match := reSoftapState.FindStringSubmatch(text); match != nil {
+		state = strings.ToUpper(match[1])
+	}
+	if match := reSoftapSSID.FindStringSubmatch(text); match != nil {
+		ssid = match[2]
+		if ssid == "" {
+			ssid = match[3]
+		}
+		ssid = strings.TrimSpace(ssid)
+	}
+	if match := reSoftapBand.FindStringSubmatch(text); match != nil {
+		if v, ok := atoi(match[1]); ok {
+			bandCode = intPtr(v)
+		}
+	}
+	if match := reSoftapIface.FindStringSubmatch(text); match != nil {
+		iface = match[1]
+	}
+	return
+}
+
+func parseTetherState(text string) *bool {
+	low := strings.ToLower(text)
+	if strings.Contains(low, "tethering_none") && !strings.Contains(low, "tethering_wifi") {
+		return boolPtr(false)
+	}
+	if strings.Contains(low, "tethering_wifi") || strings.Contains(low, "tetheringtype=wifi") {
+		return boolPtr(true)
+	}
+	return nil
+}
+
+func parseTetherClients(text string) []TetherClient {
+	var rows []TetherClient
+	for _, match := range reClientBlock.FindAllStringSubmatch(text, -1) {
+		body := match[1]
+		macMatch := reClientMac.FindStringSubmatch(body)
+		if macMatch == nil {
+			continue
+		}
+		row := TetherClient{MAC: strings.ToLower(macMatch[1])}
+		if ipMatch := reClientIP.FindStringSubmatch(body); ipMatch != nil {
+			row.IP = ipMatch[1]
+		}
+		if hostMatch := reClientHost.FindStringSubmatch(body); hostMatch != nil {
+			host := strings.TrimSpace(hostMatch[1])
+			if host != "null" && host != "none" {
+				row.Hostname = host
+			}
+		}
+		if typeMatch := reClientType.FindStringSubmatch(body); typeMatch != nil {
+			row.Type = typeMatch[1]
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
+func parseNeigh(text string) []NeighEntry {
+	var rows []NeighEntry
+	for _, line := range strings.Split(text, "\n") {
+		match := reNeighEntry.FindStringSubmatch(line)
+		if match == nil {
+			continue
+		}
+		ip := match[1]
+		if !isPrivateIP(ip) {
+			continue
+		}
+		rows = append(rows, NeighEntry{
+			IP:    ip,
+			Iface: match[2],
+			MAC:   strings.ToLower(match[3]),
+			State: strings.ToUpper(match[4]),
+		})
+	}
+	return rows
+}
+
+func parseStation(text string) []Station {
+	var rows []Station
+	blocks := strings.Split(text, "Station ")
+	for _, block := range blocks[1:] {
+		if len(block) < 17 {
+			continue
+		}
+		mac := strings.ToLower(strings.TrimSpace(block[:17]))
+		if len(mac) != 17 || strings.Count(mac, ":") != 5 {
+			continue
+		}
+		row := Station{MAC: mac}
+		if match := reStationRx.FindStringSubmatch(block); match != nil {
+			if v, err := strconv.ParseInt(match[1], 10, 64); err == nil {
+				row.RxBytes = int64Ptr(v)
+			}
+		}
+		if match := reStationTx.FindStringSubmatch(block); match != nil {
+			if v, err := strconv.ParseInt(match[1], 10, 64); err == nil {
+				row.TxBytes = int64Ptr(v)
+			}
+		}
+		if match := reStationSignal.FindStringSubmatch(block); match != nil {
+			if v, ok := atoi(match[1]); ok {
+				row.RSSI = intPtr(v)
+			}
+		}
+		if match := reStationInactive.FindStringSubmatch(block); match != nil {
+			if v, ok := atoi(match[1]); ok {
+				row.InactiveMS = intPtr(v)
+			}
+		}
+		if match := reStationConnected.FindStringSubmatch(block); match != nil {
+			if v, ok := atoi(match[1]); ok {
+				row.ConnectedS = intPtr(v)
+			}
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
+func parseCellular(getpropText string) Cellular {
+	cell := Cellular{}
+	lines := strings.Split(strings.TrimSpace(getpropText), "\n")
+	if len(lines) >= 1 && !isNullProp(lines[0]) {
+		cell.NetworkType = strings.TrimSpace(lines[0])
+	}
+	if len(lines) >= 2 && !isNullProp(lines[1]) {
+		cell.Operator = strings.TrimSpace(lines[1])
+	}
+	return cell
+}
+
+func isNullProp(value string) bool {
+	value = strings.TrimSpace(strings.ToLower(value))
+	return value == "" || value == "null" || value == "unknown"
+}
+
+func parseSignalLevel(text string) (*int, *int) {
+	var level *int
+	var dbm *int
+	if match := reSignalLevel.FindStringSubmatch(text); match != nil {
+		if v, ok := atoi(match[1]); ok {
+			level = intPtr(v)
+		}
+	}
+	for _, key := range []string{"rsrp", "rssi", "ss", "dbm"} {
+		pattern := regexp.MustCompile(key + `=(-?\d+)`)
+		if match := pattern.FindStringSubmatch(text); match != nil {
+			if v, ok := atoi(match[1]); ok {
+				dbm = intPtr(v)
+				break
+			}
+		}
+	}
+	return level, dbm
+}

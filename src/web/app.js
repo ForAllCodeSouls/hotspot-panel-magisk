@@ -1,0 +1,959 @@
+/* 热点控制台前端（Magisk 版）：SSE 拿快照，事件委托挂操作。 */
+(() => {
+    'use strict';
+
+    const $ = (id) => document.getElementById(id);
+
+    let snap = null;
+    let moduleInfo = null;
+    let es = null;
+    let selectedBand = '2';
+    let formReady = false;
+    let modalMac = null;
+    let chartCache = { rx: [], tx: [] };
+    let smoothMax = 1;
+    let clientKey = '';
+
+    const CAP_LABELS = {
+        read_wifi: '读取 WiFi 状态',
+        toggle_hotspot: '开关热点',
+        configure_hotspot: '修改 SSID / 密码',
+        list_clients: '客户端列表',
+        kick_client: '强制断开设备',
+        rate_limit: '下行限速',
+        limit_up: '上行限速',
+        block_mac: '按 MAC 封禁',
+        per_client_traffic: '按设备流量',
+        system_stats: '系统状态',
+    };
+
+    const OUI_FALLBACK = {
+        'f0:18:98': 'Apple', '34:a3:95': 'Samsung', '34:ce:00': 'Xiaomi',
+        '00:1b:21': 'Intel', 'b8:27:eb': 'Raspberry Pi', 'dc:a6:32': 'Raspberry Pi',
+    };
+
+    // ------------------------------------------------------------ utils
+
+    function esc(value) {
+        return String(value == null ? '' : value).replace(/[&<>"']/g, (ch) => ({
+            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+        }[ch]));
+    }
+
+    function bps(value) {
+        if (value == null || Number.isNaN(value)) return '—';
+        const units = ['bps', 'Kbps', 'Mbps', 'Gbps'];
+        let n = Math.abs(value);
+        let i = 0;
+        while (n >= 1000 && i < units.length - 1) {
+            n /= 1000;
+            i += 1;
+        }
+        return `${i === 0 ? Math.round(n) : n.toFixed(n < 10 ? 2 : 1)} ${units[i]}`;
+    }
+
+    function bytes(value) {
+        if (value == null || Number.isNaN(value)) return '—';
+        const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+        let n = Math.abs(value);
+        let i = 0;
+        while (n >= 1024 && i < units.length - 1) {
+            n /= 1024;
+            i += 1;
+        }
+        return `${n.toFixed(n < 10 && i > 0 ? 2 : 1)} ${units[i]}`;
+    }
+
+    function dur(seconds) {
+        if (seconds == null) return '—';
+        const s = Math.max(0, Math.floor(seconds));
+        const d = Math.floor(s / 86400);
+        const h = Math.floor((s % 86400) / 3600);
+        const m = Math.floor((s % 3600) / 60);
+        if (d) return `${d}天 ${h}h`;
+        if (h) return `${h}h ${m}m`;
+        if (m) return `${m}m`;
+        return `${s}s`;
+    }
+
+    function deviceLabel(brand, model) {
+        const b = String(brand || '').trim();
+        const m = String(model || '').trim();
+        if (!m) return b || '未知设备';
+        if (b && m.toLowerCase().startsWith(b.toLowerCase())) return m;
+        return `${b} ${m}`.trim();
+    }
+
+    function barClass(percent) {
+        if (percent == null) return '';
+        if (percent >= 88) return 'danger';
+        if (percent >= 72) return 'warn';
+        return '';
+    }
+
+    function toast(kind, message, detail) {
+        const wrap = $('toasts');
+        const el = document.createElement('div');
+        el.className = `toast ${kind || ''}`.trim();
+        el.textContent = message || '';
+        if (detail) {
+            const pre = document.createElement('pre');
+            pre.textContent = String(detail).slice(0, 600);
+            el.appendChild(pre);
+        }
+        wrap.appendChild(el);
+        setTimeout(() => {
+            el.style.opacity = '0';
+            el.style.transform = 'translateY(6px)';
+            el.style.transition = 'all .25s';
+            setTimeout(() => el.remove(), 260);
+        }, kind === 'err' ? 6000 : 3200);
+    }
+
+    // ------------------------------------------------------------ auth
+
+    async function api(path, options) {
+        const res = await fetch(path, Object.assign({
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+        }, options || {}));
+        let data = {};
+        try {
+            data = await res.json();
+        } catch (err) {
+            data = {};
+        }
+        if (res.status === 401) {
+            showLogin();
+            throw new Error('登录已过期');
+        }
+        if (!res.ok || data.ok === false) {
+            const message = data.error || data.detail || data.output || `HTTP ${res.status}`;
+            const error = new Error(message);
+            error.payload = data;
+            throw error;
+        }
+        return data;
+    }
+
+    function showLogin() {
+        $('app-view').classList.add('hidden');
+        $('login-view').classList.remove('hidden');
+        if (es) {
+            es.close();
+            es = null;
+        }
+        setTimeout(() => $('login-input').focus(), 60);
+    }
+
+    function enterApp() {
+        $('login-view').classList.add('hidden');
+        $('app-view').classList.remove('hidden');
+        connect();
+        loadModule();
+        api('/api/state').then(render).catch(() => {});
+    }
+
+    async function doLogin() {
+        const input = $('login-input');
+        const button = $('login-btn');
+        const password = input.value.trim();
+        if (!password) {
+            $('login-error').textContent = '请输入口令';
+            return;
+        }
+        button.disabled = true;
+        $('login-error').textContent = '';
+        try {
+            const res = await fetch('/api/login', {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ password }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(data.error || data.detail || '登录失败');
+            input.value = '';
+            enterApp();
+        } catch (err) {
+            $('login-error').textContent = err.message;
+        } finally {
+            button.disabled = false;
+        }
+    }
+
+    function connect() {
+        if (es) es.close();
+        es = new EventSource('/api/stream');
+        es.onopen = () => $('live-tag').classList.remove('off');
+        es.onerror = () => $('live-tag').classList.add('off');
+        es.onmessage = (event) => {
+            try {
+                render(JSON.parse(event.data));
+            } catch (err) {
+                /* 单帧解析失败忽略 */
+            }
+        };
+    }
+
+    // ------------------------------------------------------------ module
+
+    async function loadModule() {
+        try {
+            moduleInfo = await api('/api/module');
+            renderModule(moduleInfo);
+        } catch (err) {
+            /* 未登录等情况静默 */
+        }
+    }
+
+    function renderModule(info) {
+        if (!info) return;
+        $('module-note').textContent = `v${info.version} · ${info.arch}${info.mock ? ' · mock' : ''}`;
+        $('in-panel-password').value = info.password || '';
+        Array.from($('auto-seg').children).forEach((button) => {
+            button.classList.toggle('on', button.dataset.auto === (info.auto_start ? '1' : '0'));
+        });
+        $('in-poll').value = String(info.poll_seconds || 2);
+        $('module-kv').innerHTML = [
+            ['面板地址', location.host],
+            ['监听地址', info.listen],
+            ['配置文件', info.config_path],
+            ['日志文件', info.log_path],
+        ].map(([k, v]) => `<div class="kv-row"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join('');
+    }
+
+    async function saveModule(payload) {
+        try {
+            await api('/api/module', { method: 'POST', body: JSON.stringify(payload) });
+            toast('', '模块设置已保存');
+            await loadModule();
+        } catch (err) {
+            toast('err', `保存失败：${err.message}`);
+        }
+    }
+
+    async function restartPanel() {
+        if (!window.confirm('重启面板进程？面板会断开约 2 秒，热点不受影响。')) return;
+        try {
+            const res = await api('/api/module/restart', { method: 'POST' });
+            toast('', res.message || '已发送重启指令');
+            setTimeout(() => window.location.reload(), 2500);
+        } catch (err) {
+            toast('err', `重启失败：${err.message}`);
+        }
+    }
+
+    async function loadLog() {
+        $('log-box').textContent = '加载中…';
+        $('log-modal').classList.remove('hidden');
+        try {
+            const res = await api('/api/log?lines=150');
+            $('log-box').textContent = (res.lines || []).join('\n') || '（空日志）';
+            $('log-box').scrollTop = $('log-box').scrollHeight;
+            if (moduleInfo) $('log-sub').textContent = moduleInfo.log_path;
+        } catch (err) {
+            $('log-box').textContent = `读取失败：${err.message}`;
+        }
+    }
+
+    // ------------------------------------------------------------ render
+
+    function render(s) {
+        if (!s) return;
+        snap = s;
+        const h = s.hotspot || {};
+        const d = s.device || {};
+        const b = d.battery || {};
+        const cfg = s.config || {};
+        const backend = s.backend || {};
+        const capsObj = backend.caps || {};
+        const cap = capsObj.capabilities || {};
+
+        if (!s.ready) return;
+
+        $('chip-device').textContent = deviceLabel(d.brand, d.model);
+        if (capsObj.level === 'root') {
+            $('chip-backend').className = 'chip chip-accent';
+            $('chip-backend').textContent = `root · ${backend.name}`;
+        } else if (capsObj.level === 'shell') {
+            $('chip-backend').className = 'chip chip-accent';
+            $('chip-backend').textContent = `shell · ${backend.name}`;
+        } else {
+            $('chip-backend').className = 'chip chip-warn';
+            $('chip-backend').textContent = `${capsObj.level || '限制'} · ${backend.name}`;
+        }
+
+        const active = h.active;
+        $('hero-ssid').textContent = h.ssid || (active === true ? '未命名热点' : '热点未开启');
+        const badge = $('hero-state');
+        if (active === true) {
+            badge.className = 'state-badge';
+            badge.textContent = '运行中';
+        } else if (active === false) {
+            badge.className = 'state-badge off';
+            badge.textContent = '已关闭';
+        } else {
+            badge.className = 'state-badge unknown';
+            badge.textContent = '状态未知';
+        }
+
+        const meta = [];
+        if (h.iface) meta.push(`接口 <b>${esc(h.iface)}</b>`);
+        if (h.ip) meta.push(`网关 <b>${esc(h.ip)}</b>`);
+        if (h.band) meta.push(`频段 <b>${esc(h.band)}</b>`);
+        if (cfg.security) meta.push(`加密 <b>${esc(String(cfg.security).toUpperCase())}</b>`);
+        if (h.uptime_s != null) meta.push(`已运行 <b>${dur(h.uptime_s)}</b>`);
+        $('hero-meta').innerHTML = meta.join('') || '正在读取设备状态…';
+
+        const total = h.total || {};
+        $('stat-clients').textContent = (s.clients || []).length;
+        $('stat-down').textContent = bps(total.tx_bps);
+        $('stat-up').textContent = bps(total.rx_bps);
+        $('chart-down').textContent = bps(total.tx_bps);
+        $('chart-up').textContent = bps(total.rx_bps);
+        $('chart-total').textContent = bytes((total.rx_total || 0) + (total.tx_total || 0));
+
+        const toggle = $('hotspot-toggle');
+        toggle.disabled = !cap.toggle_hotspot;
+        if (document.activeElement !== toggle) toggle.checked = active === true;
+
+        syncForm(cfg, cap);
+        syncAutomation(s, cfg);
+
+        const up = s.upstream || {};
+        const upWifi = up.wifi || {};
+        const upCell = up.cellular || {};
+        const isWifi = up.type === 'wifi';
+        $('upstream-note').textContent = isWifi ? 'WiFi 中继' : (up.type === 'cellular' ? '蜂窝数据' : '无上行');
+        $('upstream-title').textContent = isWifi
+            ? (upWifi.ssid || '已连接 WiFi')
+            : (up.type === 'cellular' ? (upCell.operator || '蜂窝网络') : '未检测到上行');
+        $('upstream-sub').textContent = isWifi
+            ? `${upWifi.band || ''} ${upWifi.link_mbps ? `· ${upWifi.link_mbps} Mbps` : ''}`.trim()
+            : (upCell.network_type || '—');
+        $('upstream-icon').innerHTML = isWifi ? WIFI_ICON : CELL_ICON;
+
+        const kv = [];
+        if (isWifi) {
+            kv.push(['信号强度', upWifi.rssi != null ? `${upWifi.rssi} dBm` : '—']);
+            kv.push(['协商速率', upWifi.link_mbps ? `${upWifi.link_mbps} Mbps` : '—']);
+            kv.push(['中心频率', upWifi.freq_mhz ? `${upWifi.freq_mhz} MHz` : '—']);
+        } else {
+            kv.push(['网络类型', upCell.network_type || '—']);
+            kv.push(['运营商', upCell.operator || '—']);
+            kv.push(['信号', upCell.dbm ? `${upCell.dbm} dBm` : (upCell.level != null ? `${upCell.level}/4` : '—')]);
+        }
+        if (upCell.network_type && isWifi) kv.push(['蜂窝备用', upCell.network_type]);
+        $('upstream-kv').innerHTML = kv
+            .map(([k, v]) => `<div class="kv-row"><span>${esc(k)}</span><b>${esc(v)}</b></div>`)
+            .join('');
+
+        $('device-model').textContent = deviceLabel(d.brand, d.model);
+        $('device-android').textContent = d.android ? `Android ${d.android} · API ${d.sdk || '?'}` : '—';
+        $('device-temp').textContent = b.temperature != null
+            ? `电池 ${b.temperature}°C ${b.charging ? '· 充电中' : ''}` : '—';
+
+        const pct = b.percent != null ? b.percent : 0;
+        $('battery-val').textContent = b.percent != null ? b.percent : '—';
+        const ring = $('battery-ring');
+        ring.style.setProperty('--p', pct);
+        ring.style.filter = 'none';
+
+        const mem = d.memory || {};
+        $('mem-text').textContent = mem.total_mb
+            ? `${(mem.used_mb / 1024).toFixed(1)} / ${(mem.total_mb / 1024).toFixed(1)} GB · ${mem.percent}%`
+            : '—';
+        const memBar = $('mem-bar');
+        memBar.style.width = `${Math.min(100, mem.percent || 0)}%`;
+        memBar.className = `bar-fill ${barClass(mem.percent)}`;
+
+        const storage = d.storage || {};
+        $('storage-text').textContent = storage.total_gb
+            ? `${storage.used_gb} / ${storage.total_gb} GB · ${storage.percent}%`
+            : '—';
+        const storageBar = $('storage-bar');
+        storageBar.style.width = `${Math.min(100, storage.percent || 0)}%`;
+        storageBar.className = `bar-fill ${barClass(storage.percent)}`;
+
+        const cpu = d.cpu || {};
+        $('cpu-text').textContent = cpu.avg_mhz
+            ? `${cpu.cores} 核 · 均 ${cpu.avg_mhz} MHz` : '—';
+        const cpuBars = $('cpu-bars');
+        const cores = cpu.per_core_mhz || [];
+        if (cpuBars.children.length !== cores.length) {
+            cpuBars.innerHTML = cores.map(() => '<div class="cpu-bar" style="height:4px"></div>').join('');
+        }
+        const maxCore = Math.max(1, ...cores);
+        Array.from(cpuBars.children).forEach((bar, i) => {
+            bar.style.height = `${Math.max(4, (cores[i] / maxCore) * 32)}px`;
+        });
+
+        $('load').textContent = (d.load && d.load.load1 != null) ? d.load.load1.toFixed(2) : '—';
+        $('device-note').textContent = '';
+        $('thermal').textContent = (d.thermal && d.thermal.max != null) ? `${d.thermal.max}°C` : '—';
+        $('uptime').textContent = dur(d.load && d.load.uptime_s);
+        $('hotspot-uptime').textContent = dur(h.uptime_s);
+
+        const list = s.clients || [];
+        notifyNewClients(list);
+        renderClients(list, cap);
+
+        renderCaps(capsObj);
+        $('caps-note').textContent = backend.error
+            ? `采样异常：${backend.error}`
+            : `后端 ${backend.name} · uid ${capsObj.uid != null ? capsObj.uid : '?'} · ${capsObj.iface || '未识别接口'}`;
+
+        chartCache = s.chart || { rx: [], tx: [] };
+        drawChart();
+    }
+
+    function syncForm(cfg, cap) {
+        if (!formReady) {
+            formReady = true;
+            $('in-ssid').value = cfg.ssid || '';
+            $('in-security').value = cfg.security || 'wpa2';
+            selectedBand = cfg.band || '2';
+        }
+        Array.from($('band-seg').children).forEach((button) => {
+            button.classList.toggle('on', button.dataset.band === String(selectedBand));
+        });
+        const security = $('in-security').value;
+        $('pass-field').style.display = security === 'open' ? 'none' : '';
+        Array.from($('band-seg').children).forEach((button) => {
+            button.disabled = !cap.toggle_hotspot;
+        });
+        ['btn-apply', 'btn-restart', 'btn-stop'].forEach((id) => {
+            $(id).disabled = !cap.toggle_hotspot;
+        });
+        $('cfg-note').textContent = cap.toggle_hotspot
+            ? '修改会重建热点，连接会短暂中断'
+            : '缺少 shell 权限，配置只能读取';
+    }
+
+    function buildRow(c) {
+        return `
+            <div class="client" data-mac="${esc(c.mac)}">
+                <div class="sig" data-bars="0"><i></i><i></i><i></i><i></i></div>
+                <div class="who">
+                    <b><span class="name"></span><span class="tag new hidden">新</span><span class="tag limit hidden"></span><span class="tag block hidden"></span></b>
+                    <span class="sub"></span>
+                </div>
+                <div class="mac"></div>
+                <div class="time"></div>
+                <div class="rates"><b></b><span></span></div>
+                <button class="more" data-mac="${esc(c.mac)}" title="操作">⋯</button>
+            </div>`;
+    }
+
+    function updateRow(node, c) {
+        if (!node) return;
+        const bars = c.signal_bars == null ? 0 : c.signal_bars;
+        const sig = node.querySelector('.sig');
+        sig.dataset.bars = String(bars);
+        sig.className = bars <= 2 ? 'sig low' : 'sig';
+
+        const vendor = c.vendor || OUI_FALLBACK[(c.mac || '').slice(0, 8)] || '';
+        const label = c.name || c.hostname;
+        node.querySelector('.name').textContent = label || '未知设备';
+        node.querySelector('.sub').textContent = [
+            vendor,
+            c.name ? c.hostname : '',
+            c.ip,
+        ].filter(Boolean).join(' · ') || '地址未知';
+        node.querySelector('.mac').textContent = c.mac;
+        node.querySelector('.time').textContent = c.online_s != null ? dur(c.online_s) : '—';
+
+        node.querySelector('.tag.new').classList.toggle('hidden', !c.is_new);
+
+        const limitTag = node.querySelector('.tag.limit');
+        let limitText = '';
+        if (c.limit_down_kbps && c.limit_up_kbps) {
+            limitText = `限 ↓${c.limit_down_kbps} ↑${c.limit_up_kbps}k`;
+        } else if (c.limit_down_kbps) {
+            limitText = `限 ↓${c.limit_down_kbps}k`;
+        } else if (c.limit_up_kbps) {
+            limitText = `限 ↑${c.limit_up_kbps}k`;
+        }
+        if (limitText) {
+            limitTag.textContent = limitText;
+            limitTag.classList.remove('hidden');
+        } else {
+            limitTag.classList.add('hidden');
+        }
+        const blockTag = node.querySelector('.tag.block');
+        blockTag.textContent = '已封禁';
+        blockTag.classList.toggle('hidden', !c.blocked);
+
+        node.querySelector('.rates b').textContent = `↓ ${bps(c.tx_bps)}`;
+        node.querySelector('.rates span').textContent = `↑ ${bps(c.rx_bps)}`;
+    }
+
+    function renderClients(list, cap) {
+        const holder = $('client-list');
+        $('clients-note').textContent = list.length
+            ? `${list.length} 台设备 · 按 IP 排序`
+            : (cap.list_clients ? '暂无设备连接' : '无权限读取客户端列表');
+
+        if (!list.length) {
+            clientKey = '';
+            holder.innerHTML = '<div class="empty">暂无设备连接</div>';
+            return;
+        }
+
+        const key = list.map((c) => c.mac).join('|');
+        if (key !== clientKey) {
+            clientKey = key;
+            holder.innerHTML = list.map(buildRow).join('');
+        }
+        // 复用节点，只改数值：避免轮询重建导致点击丢失
+        const nodes = new Map();
+        holder.querySelectorAll('.client').forEach((node) => nodes.set(node.dataset.mac, node));
+        list.forEach((c) => updateRow(nodes.get(c.mac), c));
+    }
+
+    let glFilled = false;
+    let knownMacs = null;
+
+    function syncAutomation(s, cfg) {
+        const left = Number(s.auto_stop_in_s || 0);
+        // 倒计时向上取整到分钟，避免"设定 25 分钟"立刻显示成 24m
+        const leftText = dur(Math.ceil(left / 60) * 60);
+        const badge = $('hero-autostop');
+        if (left > 0) {
+            badge.classList.remove('hidden');
+            badge.textContent = `定时关闭 · 剩余 ${leftText}`;
+        } else {
+            badge.classList.add('hidden');
+        }
+        $('autostop-note').textContent = left > 0 ? `剩余 ${leftText}` : '未设定';
+
+        // 全局限速输入只在首次渲染时回填，避免覆盖用户正在输入的值
+        if (!glFilled) {
+            const gl = cfg.global_limit || {};
+            if (gl.down_kbps || gl.up_kbps) {
+                $('gl-down').value = gl.down_kbps || '';
+                $('gl-up').value = gl.up_kbps || '';
+            }
+            glFilled = true;
+        }
+    }
+
+    function notifyNewClients(list) {
+        const macs = list.map((c) => c.mac);
+        if (knownMacs) {
+            macs.filter((m) => !knownMacs.has(m)).forEach((m) => {
+                const c = list.find((x) => x.mac === m) || {};
+                toast('warn', `新设备接入：${c.name || c.hostname || m}`);
+            });
+        }
+        knownMacs = new Set(macs);
+    }
+
+    function renderCaps(capsObj) {
+        const cap = capsObj.capabilities || {};
+        $('caps-list').innerHTML = Object.entries(CAP_LABELS).map(([key, label]) => {
+            const on = Boolean(cap[key]);
+            return `<div class="cap ${on ? '' : 'off'}"><span class="dot ${on ? '' : 'off'}"></span>${esc(label)}</div>`;
+        }).join('');
+        $('cap-notes').innerHTML = (capsObj.notes || [])
+            .map((note) => `<div class="cap-note-line">${esc(note)}</div>`)
+            .join('');
+    }
+
+    // ------------------------------------------------------------ chart
+
+    const WIFI_ICON = `<svg viewBox="0 0 24 24"><path d="M3 9a15 15 0 0 1 18 0M6 12.5a10 10 0 0 1 12 0M9.5 16a5 5 0 0 1 5 0M12 19.5h.01"/></svg>`;
+    const CELL_ICON = `<svg viewBox="0 0 24 24"><path d="M4 20v-3M9 20v-7M14 20v-11M19 20v-15"/></svg>`;
+
+    function drawChart() {
+        const canvas = $('chart');
+        if (!canvas) return;
+        const dpr = window.devicePixelRatio || 1;
+        const w = canvas.clientWidth || 600;
+        const h = canvas.clientHeight || 200;
+        if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+            canvas.width = Math.round(w * dpr);
+            canvas.height = Math.round(h * dpr);
+        }
+        const ctx = canvas.getContext('2d');
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, w, h);
+        ctx.font = '11px ui-monospace, Menlo, monospace';
+
+        const padL = 4;
+        const padR = 4;
+        const padT = 14;
+        const padB = 18;
+        const rx = (chartCache.rx || []).slice();
+        const tx = (chartCache.tx || []).slice();
+        const n = rx.length;
+
+        ctx.strokeStyle = 'rgba(255,255,255,.055)';
+        ctx.lineWidth = 1;
+        for (let i = 0; i <= 3; i += 1) {
+            const y = padT + ((h - padT - padB) * i) / 3;
+            ctx.beginPath();
+            ctx.moveTo(padL, y);
+            ctx.lineTo(w - padR, y);
+            ctx.stroke();
+        }
+
+        if (n < 2) {
+            ctx.fillStyle = 'rgba(126,141,162,.7)';
+            ctx.fillText('等待采样数据…', padL + 4, h / 2);
+            return;
+        }
+
+        const peak = Math.max(1, ...rx, ...tx);
+        smoothMax = Math.max(peak, smoothMax * 0.9);
+        const max = smoothMax;
+
+        const X = (i) => padL + (w - padL - padR) * (i / (n - 1));
+        const Y = (v) => h - padB - (h - padT - padB) * Math.min(1, Math.max(0, v / max));
+
+        const drawSeries = (values, stroke, fade) => {
+            const pts = values.map((v, i) => [X(i), Y(v)]);
+            ctx.beginPath();
+            ctx.moveTo(pts[0][0], h - padB);
+            pts.forEach(([x, y]) => ctx.lineTo(x, y));
+            ctx.lineTo(pts[pts.length - 1][0], h - padB);
+            ctx.closePath();
+            const grad = ctx.createLinearGradient(0, padT, 0, h - padB);
+            grad.addColorStop(0, fade);
+            grad.addColorStop(1, 'rgba(0,0,0,0)');
+            ctx.fillStyle = grad;
+            ctx.fill();
+
+            ctx.beginPath();
+            ctx.moveTo(pts[0][0], pts[0][1]);
+            for (let i = 1; i < pts.length; i += 1) {
+                const prev = pts[i - 1];
+                const cur = pts[i];
+                ctx.quadraticCurveTo(prev[0], prev[1], (prev[0] + cur[0]) / 2, (prev[1] + cur[1]) / 2);
+            }
+            ctx.lineTo(pts[pts.length - 1][0], pts[pts.length - 1][1]);
+            ctx.strokeStyle = stroke;
+            ctx.lineWidth = 1.5;
+            ctx.lineJoin = 'round';
+            ctx.stroke();
+        };
+
+        drawSeries(tx, 'rgba(77,159,255,.9)', 'rgba(77,159,255,.20)');
+        drawSeries(rx, 'rgba(47,224,160,.9)', 'rgba(47,224,160,.16)');
+
+        ctx.fillStyle = 'rgba(184,203,224,.55)';
+        ctx.fillText(bps(max), padL + 2, padT - 3);
+
+        ctx.fillStyle = 'rgba(86,98,112,.9)';
+        ctx.textAlign = 'right';
+        ctx.fillText('近 1 分钟', w - padR, h - 4);
+        ctx.textAlign = 'left';
+    }
+
+    // ------------------------------------------------------------ actions
+
+    function applyHotspot() {
+        const ssid = $('in-ssid').value.trim();
+        const security = $('in-security').value;
+        const password = $('in-password').value;
+        const band = selectedBand;
+
+        if (!ssid) {
+            toast('err', '热点名称不能为空');
+            return;
+        }
+        runAction('保存并重启热点', () => api('/api/hotspot/start', {
+            method: 'POST',
+            body: JSON.stringify({ ssid, security, password, band }),
+        }), true);
+    }
+
+    const ACTION_BUTTONS = [
+        'btn-apply', 'btn-restart', 'btn-stop',
+        'm-kick', 'm-limit-apply', 'm-name-save', 'm-block',
+        'btn-global-limit', 'btn-autostop', 'btn-autostop-cancel',
+    ];
+
+    function refreshActionAvailability() {
+        const cap = ((snap && snap.backend && snap.backend.caps) || {}).capabilities || {};
+        const rules = {
+            'btn-apply': 'toggle_hotspot',
+            'btn-restart': 'toggle_hotspot',
+            'btn-stop': 'toggle_hotspot',
+            'btn-autostop': 'toggle_hotspot',
+            'btn-autostop-cancel': 'toggle_hotspot',
+            'm-kick': 'kick_client',
+            'm-limit-apply': 'rate_limit',
+            'btn-global-limit': 'rate_limit',
+            'm-block': 'block_mac',
+        };
+        Object.entries(rules).forEach(([id, key]) => {
+            const el = $(id);
+            if (el) el.disabled = !cap[key];
+        });
+        // 备注只是本地配置，不依赖任何系统权限
+        if ($('m-name-save')) $('m-name-save').disabled = false;
+    }
+
+    async function runAction(label, fn, clearPassword) {
+        ACTION_BUTTONS.forEach((id) => {
+            const el = $(id);
+            if (el) el.disabled = true;
+        });
+        try {
+            const result = await fn();
+            if (result && result.ok === false) throw new Error(result.error || '操作失败');
+            toast('', `${label}已下发`);
+            if (result && result.hint) toast('warn', result.hint);
+            if (clearPassword) $('in-password').value = '';
+            if (!formReady) formReady = true;
+        } catch (err) {
+            const payload = err.payload || {};
+            toast('err', `${label}失败：${err.message}`, payload.output || payload.error);
+        } finally {
+            refreshActionAvailability();
+            api('/api/state').then(render).catch(() => {});
+        }
+    }
+
+    function openModal(mac) {
+        const client = ((snap && snap.clients) || []).find((c) => c.mac === mac);
+        if (!client) return;
+        modalMac = mac;
+
+        $('m-title').textContent = client.name || client.hostname || '未知设备';
+        $('m-sub').textContent = `${client.mac} · ${client.ip || '无 IP'}`;
+        $('m-name').value = client.name || '';
+        $('m-limit-down').value = client.limit_down_kbps || '';
+        $('m-limit-up').value = client.limit_up_kbps || '';
+
+        const vendor = client.vendor || '未知厂商';
+        $('m-info').innerHTML = [
+            ['厂商', vendor],
+            ['信号', client.rssi != null ? `${client.rssi} dBm` : '—'],
+            ['在线时长', client.online_s != null ? dur(client.online_s) : '—'],
+            ['下行累计', bytes(client.tx_total)],
+            ['上行累计', bytes(client.rx_total)],
+            ['状态', client.blocked ? '已封禁' : (client.state === 'idle' ? '空闲（ARP 未刷新）' : '在线')],
+        ].map(([k, v]) => `<div class="kv-row"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join('');
+
+        const cap = (snap.backend.caps.capabilities) || {};
+        $('m-kick').disabled = !cap.kick_client;
+        $('m-limit-apply').disabled = !cap.rate_limit;
+        $('m-block').disabled = !cap.block_mac;
+        $('m-kick').title = cap.kick_client ? '' : '需要 root 权限';
+        $('m-limit-apply').title = cap.rate_limit ? '' : '需要 root 权限';
+        $('m-block').title = cap.block_mac ? '' : '需要 root + iptables';
+        $('m-block').textContent = client.blocked ? '解除封禁' : '封禁设备';
+
+        $('modal').classList.remove('hidden');
+    }
+
+    function closeModal() {
+        $('modal').classList.add('hidden');
+        modalMac = null;
+    }
+
+    // ------------------------------------------------------------ events
+
+    function bind() {
+        $('login-btn').addEventListener('click', doLogin);
+        $('login-input').addEventListener('keydown', (event) => {
+            if (event.key === 'Enter') doLogin();
+        });
+
+        $('btn-logout').addEventListener('click', async () => {
+            try {
+                await fetch('/api/logout', { method: 'POST', credentials: 'same-origin' });
+            } catch (err) { /* 忽略 */ }
+            showLogin();
+        });
+
+        $('btn-restart-svc').addEventListener('click', restartPanel);
+        $('btn-restart-panel').addEventListener('click', restartPanel);
+        $('btn-view-log').addEventListener('click', loadLog);
+        $('btn-diag').addEventListener('click', () => {
+            window.location.href = '/api/diag';
+        });
+        $('btn-csv').addEventListener('click', () => {
+            window.location.href = '/api/export/clients.csv';
+        });
+        $('log-close').addEventListener('click', () => $('log-modal').classList.add('hidden'));
+
+        $('btn-copy-password').addEventListener('click', async () => {
+            const value = $('in-panel-password').value;
+            try {
+                await navigator.clipboard.writeText(value);
+                toast('', '口令已复制');
+            } catch (err) {
+                $('in-panel-password').select();
+                toast('warn', '浏览器不允许自动复制，已选中文本，请手动复制');
+            }
+        });
+
+        $('auto-seg').addEventListener('click', (event) => {
+            const button = event.target.closest('button');
+            if (!button) return;
+            saveModule({ auto_start: button.dataset.auto === '1' });
+        });
+
+        $('in-poll').addEventListener('change', () => {
+            saveModule({ poll_seconds: Number($('in-poll').value) });
+        });
+
+        $('hotspot-toggle').addEventListener('change', (event) => {
+            const on = event.target.checked;
+            const cfg = (snap && snap.config) || {};
+            if (on) {
+                runAction('开启热点', () => api('/api/hotspot/start', {
+                    method: 'POST',
+                    body: JSON.stringify({
+                        ssid: cfg.ssid || 'AndroidAP',
+                        security: cfg.security || 'wpa2',
+                        password: '',
+                        band: cfg.band || '2',
+                    }),
+                }));
+            } else {
+                runAction('关闭热点', () => api('/api/hotspot/stop', { method: 'POST' }));
+            }
+        });
+
+        $('band-seg').addEventListener('click', (event) => {
+            const button = event.target.closest('button');
+            if (!button || button.disabled) return;
+            selectedBand = button.dataset.band;
+            Array.from($('band-seg').children).forEach((el) => {
+                el.classList.toggle('on', el === button);
+            });
+        });
+
+        $('in-security').addEventListener('change', () => {
+            $('pass-field').style.display = $('in-security').value === 'open' ? 'none' : '';
+        });
+
+        $('btn-apply').addEventListener('click', applyHotspot);
+        $('btn-restart').addEventListener('click', () => {
+            runAction('重启热点', () => api('/api/hotspot/restart', { method: 'POST' }));
+        });
+        $('btn-stop').addEventListener('click', () => {
+            runAction('关闭热点', () => api('/api/hotspot/stop', { method: 'POST' }));
+        });
+
+        $('client-list').addEventListener('click', (event) => {
+            const button = event.target.closest('.more');
+            if (button) openModal(button.dataset.mac);
+        });
+
+        $('m-close').addEventListener('click', closeModal);
+        $('modal').addEventListener('click', (event) => {
+            if (event.target === $('modal')) closeModal();
+        });
+        $('log-modal').addEventListener('click', (event) => {
+            if (event.target === $('log-modal')) $('log-modal').classList.add('hidden');
+        });
+        document.addEventListener('keydown', (event) => {
+            if (event.key === 'Escape') {
+                closeModal();
+                $('log-modal').classList.add('hidden');
+            }
+        });
+
+        $('m-name-save').addEventListener('click', () => {
+            if (!modalMac) return;
+            const mac = modalMac;
+            const name = $('m-name').value.trim();
+            runAction(name ? '保存备注' : '清除备注', () => api(`/api/clients/${mac}/name`, {
+                method: 'POST',
+                body: JSON.stringify({ name }),
+            }));
+        });
+
+        $('btn-global-limit').addEventListener('click', () => {
+            const down = Number($('gl-down').value || 0);
+            const up = Number($('gl-up').value || 0);
+            if (down < 0 || up < 0) {
+                toast('err', '限速值不能为负');
+                return;
+            }
+            const label = (down || up) ? `全部设备限速 ↓${down || 0}k ↑${up || 0}k` : '取消全部限速';
+            runAction(label, () => api('/api/clients/all/limit', {
+                method: 'POST',
+                body: JSON.stringify({ down_kbps: down, up_kbps: up }),
+            }));
+        });
+
+        $('btn-autostop').addEventListener('click', () => {
+            const minutes = Number($('autostop-min').value || 0);
+            if (!minutes) {
+                toast('err', '请输入分钟数');
+                return;
+            }
+            runAction(`${minutes} 分钟后关闭热点`, () => api('/api/hotspot/auto-stop', {
+                method: 'POST',
+                body: JSON.stringify({ minutes }),
+            }));
+        });
+
+        $('btn-autostop-cancel').addEventListener('click', () => {
+            $('autostop-min').value = '';
+            runAction('取消定时关闭', () => api('/api/hotspot/auto-stop', {
+                method: 'POST',
+                body: JSON.stringify({ minutes: 0 }),
+            }));
+        });
+
+        $('m-limit-apply').addEventListener('click', () => {
+            const down = Number($('m-limit-down').value || 0);
+            const up = Number($('m-limit-up').value || 0);
+            if (down < 0 || up < 0) {
+                toast('err', '限速值不能为负');
+                return;
+            }
+            const label = (down || up) ? `限速 ↓${down || 0}k ↑${up || 0}k` : '取消限速';
+            runAction(label, () => api(`/api/clients/${modalMac}/limit`, {
+                method: 'POST',
+                body: JSON.stringify({ down_kbps: down, up_kbps: up }),
+            }));
+        });
+
+        $('m-kick').addEventListener('click', () => {
+            if (!modalMac) return;
+            const mac = modalMac;
+            closeModal();
+            runAction('断开设备', () => api(`/api/clients/${mac}/kick`, { method: 'POST' }));
+        });
+
+        $('m-block').addEventListener('click', () => {
+            if (!modalMac) return;
+            const mac = modalMac;
+            const client = ((snap && snap.clients) || []).find((c) => c.mac === mac);
+            const next = !(client && client.blocked);
+            closeModal();
+            runAction(next ? '封禁设备' : '解除封禁', () => api(`/api/clients/${mac}/block`, {
+                method: 'POST',
+                body: JSON.stringify({ blocked: next }),
+            }));
+        });
+
+        window.addEventListener('resize', () => drawChart());
+    }
+
+    async function boot() {
+        bind();
+        try {
+            const res = await fetch('/api/state', { credentials: 'same-origin' });
+            if (res.status === 401) {
+                showLogin();
+                return;
+            }
+            if (res.ok) enterApp();
+            else showLogin();
+        } catch (err) {
+            showLogin();
+        }
+    }
+
+    boot();
+})();
