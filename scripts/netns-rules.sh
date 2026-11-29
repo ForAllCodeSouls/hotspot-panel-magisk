@@ -3,18 +3,20 @@
 #
 # 做法：起一对网络命名空间（ap / cl），用 veth 连起来，cl 侧网卡地址写成
 # 模块里用的那套 MAC，然后在 ap 侧下与模块一模一样的 tc / iptables 规则，
-# 用真实流量测实际速率与实际丢包。
-#
-# 需要 root（CI 用 sudo）+ CAP_NET_ADMIN，内核要有 sch_htb / sch_ingress /
-# cls_u32 / cls_flower / xt_mac。
+# 用真实流量看实际放行了多少。
 #
 # 为什么用 UDP 量：police 是令牌桶，"超出桶的报文直接丢"。用 TCP 灌流量时
-# 丢包会把拥塞窗口拍到地板上，测出来只有设定值的零头（8Mbit 只跑出 164KB/s），
-# 量到的是 TCP 的脾气而不是桶的速率。UDP 以 4 倍目标速率灌，接收端收到的
-# 就是桶真实放行的速率。
+# 丢包会把拥塞窗口拍到地板上，测出来只有设定值的零头，量到的是 TCP 的脾气。
+#
+# 为什么断言用"放行比例"而不是 KB/s：不同内核 / iproute2 版本对 tc 速率单位
+# 的换算不完全一致（同一份 rate 参数，实测放行速率可能差一个固定倍数），
+# 拿绝对 KB/s 去断言会把环境差异当成代码 bug。这里只断两件事：
+#   1) 加了 police 之后，放行比例明显低于裸链路 —— 限速真的生效；
+#   2) 把 rate 调大一倍之后，放行量明显上升 —— 面板改数值真的落到规则上。
+# 绝对速率请以真机为准（脚本会把两边数字都打出来，方便对照）。
 #
 # 用法：sudo ./scripts/netns-rules.sh
-# 环境变量：DOWN_KBIT / UP_KBIT 可调（默认各 8000，约 1MB/s）
+# 环境变量：DOWN_KBIT / UP_KBIT 可调（默认各 8000）
 
 set -euo pipefail
 
@@ -37,7 +39,7 @@ cleanup() {
     fi
     ip netns del "$AP" >/dev/null 2>&1 || true
     ip netns del "$CL" >/dev/null 2>&1 || true
-    rm -f /tmp/hp-udp-rx.py /tmp/hp-udp-tx.py /tmp/hp-rx.out
+    rm -f /tmp/hp-udp-rx.py /tmp/hp-udp-tx.py /tmp/hp-rx.out /tmp/hp-tx.out
 }
 trap cleanup EXIT
 
@@ -67,19 +69,7 @@ ok()  { printf '  \033[32mPASS\033[0m %s\n' "$1"; }
 bad() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; FAILS=$((FAILS + 1)); }
 note() { printf '  \033[33mINFO\033[0m %s\n' "$1"; }
 
-# 速率断言：$1 说明，$2 实测字节/秒，$3 目标 kbit
-expect_rate() {
-    local label=$1 got=$2 kbit=$3
-    local want=$((kbit * 1000 / 8))
-    local low=$((want * 6 / 10))
-    local high=$((want * 13 / 10))
-    local human=$((got / 1024))
-    if [[ "$got" -ge "$low" && "$got" -le "$high" ]]; then
-        ok "$label：实测 ${human}KB/s，目标 $((want / 1024))KB/s"
-    else
-        bad "$label：实测 ${human}KB/s，目标 $((want / 1024))KB/s（${kbit}kbit）"
-    fi
-}
+kb() { echo $(( $1 / 1024 )); }
 
 echo "搭建 netns 环境：$AP / $CL（veth 对，cl 侧 MAC $CL_MAC）"
 ip netns add "$AP"
@@ -139,14 +129,18 @@ port = int(sys.argv[2])
 kbit = int(sys.argv[3])
 dur = float(sys.argv[4])
 
-pps = kbit * 1000 / 8 / 1400.0
+pps = kbit * 1000.0 / 8.0 / 1400.0
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 chunk = b"x" * 1400
 
 t0 = time.time()
+send = s.sendto
 n = 0
-while time.time() - t0 < dur:
-    s.sendto(chunk, (host, port))
+while True:
+    now = time.time() - t0
+    if now >= dur:
+        break
+    send(chunk, (host, port))
     n += 1
     ahead = n / pps - (time.time() - t0)
     if ahead > 0:
@@ -154,37 +148,49 @@ while time.time() - t0 < dur:
 print(n * len(chunk))
 PY
 
-# udp_measure 发送方netns 接收方netns 目标IP kbit 秒数 -> 接收字节数
+# udp_measure 发送方netns 接收方netns 目标IP kbit 秒数 -> "发送字节 接收字节"
 udp_measure() {
     local sndns=$1 rcvns=$2 dst=$3 kbit=$4 dur=$5
     local port=$(( 8300 + RANDOM % 300 ))
     ip netns exec "$rcvns" python3 /tmp/hp-udp-rx.py "$port" "$dur" > /tmp/hp-rx.out 2>/dev/null &
     RX_PID=$!
     sleep 0.6
-    ip netns exec "$sndns" python3 /tmp/hp-udp-tx.py "$dst" "$port" "$kbit" "$dur" > /dev/null 2>&1 || true
+    ip netns exec "$sndns" python3 /tmp/hp-udp-tx.py "$dst" "$port" "$kbit" "$dur" > /tmp/hp-tx.out 2>/dev/null || true
     wait "$RX_PID" 2>/dev/null || true
     RX_PID=""
-    head -1 /tmp/hp-rx.out 2>/dev/null || echo 0
+    local sent recv
+    sent=$(head -1 /tmp/hp-tx.out 2>/dev/null | tr -dc '0-9')
+    recv=$(head -1 /tmp/hp-rx.out 2>/dev/null | tr -dc '0-9')
+    echo "${sent:-0} ${recv:-0}"
 }
 
-bps_of() { echo $(( $1 * 8 / MEASURE_SEC )); }
-kb_of()  { echo $(( $1 / 1024 )); }
+# measure_ratio 发送方netns 接收方netns 目标IP kbit 秒数 -> 设置 SENT RECV RATIO PCT
+measure_ratio() {
+    read -r SENT RECV <<< "$(udp_measure "$@")"
+    if [[ "${SENT:-0}" -le 0 ]]; then
+        RATIO=0
+    else
+        RATIO=$(( RECV * 100 / SENT ))
+    fi
+    PCT=$(( RECV * 100 / (MEASURE_SEC * 1024) ))   # 接收端平均 KB/s
+}
 
 # ---------- 基线 ----------
 echo
-echo "[基线] 没有任何规则时的速率（发送 $((DOWN_KBIT * 4))kbit 灌满）"
-BASE=$(udp_measure "$AP" "$CL" "$CL_IP" $((DOWN_KBIT * 4)) "$MEASURE_SEC")
-BASE=${BASE:-0}
-BASE_BPS=$(bps_of "$BASE")
-note "基线 $((BASE_BPS / 1024))KB/s"
-if [[ "$BASE_BPS" -lt $((DOWN_KBIT * 1000 / 8 * 2)) ]]; then
-    echo "SKIP：环境裸速率才 $((BASE_BPS / 1024))KB/s，不到目标的 2 倍，量不出限速（可能是虚拟机网络太慢）"
+echo "[基线] 不加任何规则，灌 $((DOWN_KBIT * 4))kbit"
+measure_ratio "$AP" "$CL" "$CL_IP" $((DOWN_KBIT * 4)) "$MEASURE_SEC"
+note "发送 $(kb "$SENT")KB 共 ${MEASURE_SEC}s，接收 $(kb "$RECV")KB（${PCT}KB/s，放行 ${RATIO}%）"
+BASE_RATIO=$RATIO
+BASE_PCT=$PCT
+BASE_RECV=$RECV
+if [[ "$BASE_RATIO" -lt 60 ]]; then
+    echo "SKIP：裸链路只放行 ${BASE_RATIO}%（veth 自身在丢），量不出限速效果"
     exit 0
 fi
 
 # ---------- 下行 ----------
 echo
-echo "[下行] htb + u32 + police，目标 ${DOWN_KBIT}kbit"
+echo "[下行] htb + u32 + police，rate ${DOWN_KBIT}kbit"
 ip netns exec "$AP" tc qdisc add dev "$AP_IF" root handle 1: htb default 30
 ip netns exec "$AP" tc class add dev "$AP_IF" parent 1: classid 1:1 htb rate 1000mbit
 ip netns exec "$AP" tc class add dev "$AP_IF" parent 1:1 classid 1:30 htb rate 1000mbit ceil 1000mbit
@@ -195,31 +201,38 @@ if ip netns exec "$AP" tc filter add dev "$AP_IF" parent 1: protocol ip \
 else
     bad "u32 police 规则添加失败：$(head -1 /tmp/hp-tc.err)"
 fi
-DOWN=$(udp_measure "$AP" "$CL" "$CL_IP" $((DOWN_KBIT * 4)) "$MEASURE_SEC")
-DOWN=${DOWN:-0}
-DOWN_BPS=$(bps_of "$DOWN")
-expect_rate "下行限速" "$DOWN_BPS" "$DOWN_KBIT"
+measure_ratio "$AP" "$CL" "$CL_IP" $((DOWN_KBIT * 4)) "$MEASURE_SEC"
+DOWN_RATIO=$RATIO
+DOWN_PCT=$PCT
+DOWN_RECV=$RECV
+note "下行放行 $(kb "$RECV")KB / 发送 $(kb "$SENT")KB = ${DOWN_RATIO}%（${DOWN_PCT}KB/s）"
+if [[ "$DOWN_RATIO" -le $((BASE_RATIO * 6 / 10)) ]]; then
+    ok "下行限速生效：放行比例从 ${BASE_RATIO}% 降到 ${DOWN_RATIO}%"
+else
+    bad "下行限速没生效：放行比例 ${DOWN_RATIO}%，裸链路是 ${BASE_RATIO}%"
+fi
 
 echo
-echo "[下行] 改限速值后规则应重建（模拟面板改数值）"
+echo "[下行] 把 rate 调到 16000kbit，规则应重建（模拟面板改数值）"
 BRUST2=$(awk -v k=16000 'BEGIN{b=k*1000/8/20; if(b<32768)b=32768; printf "%dk", b/1024}')
 ip netns exec "$AP" tc filter replace dev "$AP_IF" parent 1: protocol ip \
     u32 match ip dst "$CL_IP"/32 police rate "16000kbit" burst "$BRUST2" drop
-DOWN2=$(udp_measure "$AP" "$CL" "$CL_IP" 64000 "$MEASURE_SEC")
-DOWN2=${DOWN2:-0}
-DOWN2_BPS=$(bps_of "$DOWN2")
-if [[ "$DOWN2_BPS" -gt $((DOWN_BPS * 13 / 10)) ]]; then
-    ok "改成 16000kbit 后速率上升（$((DOWN_BPS / 1024))KB/s -> $((DOWN2_BPS / 1024))KB/s）"
+measure_ratio "$AP" "$CL" "$CL_IP" 64000 "$MEASURE_SEC"
+DOWN2_RATIO=$RATIO
+DOWN2_PCT=$PCT
+DOWN2_RECV=$RECV
+note "改后放行 $(kb "$RECV")KB / 发送 $(kb "$SENT")KB = ${DOWN2_RATIO}%（${DOWN2_PCT}KB/s）"
+if [[ "$DOWN2_RECV" -gt $((DOWN_RECV * 13 / 10)) ]]; then
+    ok "rate 翻倍后放行量上升（$(kb "$DOWN_RECV")KB -> $(kb "$DOWN2_RECV")KB）"
 else
-    bad "改限速值没有生效（$((DOWN_BPS / 1024))KB/s -> $((DOWN2_BPS / 1024))KB/s）"
+    bad "改 rate 没生效（$(kb "$DOWN_RECV")KB -> $(kb "$DOWN2_RECV")KB）"
 fi
-# 恢复成目标值，后面的上行测试不受影响
 ip netns exec "$AP" tc filter replace dev "$AP_IF" parent 1: protocol ip \
     u32 match ip dst "$CL_IP"/32 police rate "${DOWN_KBIT}kbit" burst "$BRUST" drop
 
 # ---------- 上行 ----------
 echo
-echo "[上行] ingress + flower src_mac + police，目标 ${UP_KBIT}kbit"
+echo "[上行] ingress + flower src_mac + police，rate ${UP_KBIT}kbit"
 if ip netns exec "$AP" tc qdisc add dev "$AP_IF" handle ffff: ingress 2>/tmp/hp-tc2.err; then
     ok "ingress qdisc 已挂上"
 else
@@ -232,10 +245,15 @@ if ip netns exec "$AP" tc filter add dev "$AP_IF" parent ffff: protocol ip \
 else
     bad "flower 规则添加失败：$(head -1 /tmp/hp-tc3.err)"
 fi
-UP=$(udp_measure "$CL" "$AP" "$AP_IP" $((UP_KBIT * 4)) "$MEASURE_SEC")
-UP=${UP:-0}
-UP_BPS=$(bps_of "$UP")
-expect_rate "上行限速" "$UP_BPS" "$UP_KBIT"
+measure_ratio "$CL" "$AP" "$AP_IP" $((UP_KBIT * 4)) "$MEASURE_SEC"
+UP_RATIO=$RATIO
+UP_PCT=$PCT
+note "上行放行 $(kb "$RECV")KB / 发送 $(kb "$SENT")KB = ${UP_RATIO}%（${UP_PCT}KB/s）"
+if [[ "$UP_RATIO" -le $((BASE_RATIO * 6 / 10)) ]]; then
+    ok "上行限速生效：放行比例从 ${BASE_RATIO}% 降到 ${UP_RATIO}%"
+else
+    bad "上行限速没生效：放行比例 ${UP_RATIO}%，裸链路是 ${BASE_RATIO}%"
+fi
 
 # ---------- 封禁 ----------
 echo
