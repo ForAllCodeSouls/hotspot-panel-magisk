@@ -54,8 +54,9 @@ jobs:
               run: |
                   set -e
                   for f in ../bin/hotspotd-arm64 ../bin/hotspotd-armv7; do
-                      file "$f" | grep -q "statically linked" || { echo "$f 不是静态链接"; exit 1; }
-                      aligns=$(readelf -l "$f" | awk '/LOAD/ {print $NF}' | sort -u)
+                      file "$f" | grep -qE "statically linked|static-pie linked" || { echo "$f 不是静态链接"; exit 1; }
+                      # readelf -lW 让每个 LOAD 段只占一行；不加 -W 时第一行末列是文件偏移，会把对齐判断带偏
+                      aligns=$(readelf -lW "$f" | awk '$1 == "LOAD" {print $NF}' | sort -u)
                       if [ "$aligns" != "0x10000" ]; then
                           echo "$f 的 LOAD 对齐是 [$aligns]，不是 0x10000，16KB page 内核会拒绝启动"
                           exit 1
