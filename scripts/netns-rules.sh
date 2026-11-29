@@ -267,7 +267,7 @@ else
     bad "mac 匹配不可用：$(head -1 /tmp/hp-ipt.err)"
 fi
 
-LOSS=$(ip netns exec "$CL" ping -c 10 -i 0.2 -W 2 "$AP_IP" 2>/dev/null | sed -n 's/.*(\([0-9]*\)%.*packet loss).*/\1/p' | tr -dc '0-9' || true)
+LOSS=$(ip netns exec "$CL" ping -c 10 -i 0.2 -W 2 "$AP_IP" 2>&1 | grep -o '[0-9]\+% packet loss' | grep -o '^[0-9]\+' | head -1 || true)
 if [[ "${LOSS:-0}" -ge 90 ]]; then
     ok "封禁后丢包 ${LOSS}%"
 else
@@ -276,7 +276,7 @@ fi
 
 ip netns exec "$AP" iptables -t filter -D HOTSPOT_BLOCK \
     -i "$AP_IF" -m mac --mac-source "$CL_MAC" -j DROP
-LOSS2=$(ip netns exec "$CL" ping -c 10 -i 0.2 -W 2 "$AP_IP" 2>/dev/null | sed -n 's/.*(\([0-9]*\)%.*packet loss).*/\1/p' | tr -dc '0-9' || true)
+LOSS2=$(ip netns exec "$CL" ping -c 10 -i 0.2 -W 2 "$AP_IP" 2>&1 | grep -o '[0-9]\+% packet loss' | grep -o '^[0-9]\+' | head -1 || true)
 if [[ "${LOSS2:-100}" -le 10 ]]; then
     ok "解封后恢复连通（丢包 ${LOSS2:-0}%）"
 else
