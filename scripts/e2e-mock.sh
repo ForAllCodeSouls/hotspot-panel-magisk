@@ -158,6 +158,22 @@ check "mock 下测试通知不报错" "$(curl -s -b "$COOKIE" -o /dev/null -w '%
 
 
 echo
+echo "[整点报时]"
+check "sound 有配置" "$(curl -s -b "$COOKIE" "$BASE/api/sound" | jget 'd["chime"]["config"]["enabled"]')" "True"
+check "给了下一次报时时间" "$(curl -s -b "$COOKIE" "$BASE/api/sound" | jget 'bool(d["chime"]["next_at"])')" "True"
+check "试听走 mock 通道" "$(curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{}' "$BASE/api/sound/test" | jget 'd["via"]')" "mock"
+check "试听带回时间文案" "$(curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{}' "$BASE/api/sound/test" | jget '"现在时间" in d["text"]')" "True"
+check "整点半点都关被拒" "$(curl -s -b "$COOKIE" -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"enabled":true,"on_hour":false,"on_half":false,"quiet_from":23,"quiet_to":7}' "$BASE/api/sound")" "400"
+check "静默起始越界被拒" "$(curl -s -b "$COOKIE" -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"enabled":true,"on_hour":true,"quiet_from":24,"quiet_to":7}' "$BASE/api/sound")" "400"
+
+curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' \
+    -d '{"enabled":true,"on_hour":true,"on_half":true,"quiet_from":22,"quiet_to":8,"speak_time":true,"tick":true}' "$BASE/api/sound" >/dev/null
+check "半点开关落盘" "$(cfg 'c["chime"]["on_half"]')" "True"
+check "静默时段落盘" "$(cfg 'c["chime"]["quiet_from"]')" "22"
+check "报时 WAV 已生成" "$([[ -s "$DATA/chime.wav" ]] && echo yes || echo no)" "yes"
+
+
+echo
 echo "[进程存活]"
 if kill -0 "$PID" 2>/dev/null; then ok "全部请求后进程仍存活"; else bad "进程已退出"; fi
 

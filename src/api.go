@@ -70,6 +70,8 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("/api/phone/alerts", a.auth(a.handlePhoneAlerts))
 	mux.HandleFunc("/api/phone/charge", a.auth(a.handlePhoneCharge))
 	mux.HandleFunc("/api/phone/notify", a.auth(a.handlePhoneNotify))
+	mux.HandleFunc("/api/sound", a.auth(a.handleSound))
+	mux.HandleFunc("/api/sound/test", a.auth(a.handleSoundTest))
 	return mux
 }
 
@@ -745,4 +747,69 @@ func (a *API) handlePhoneNotify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": msg})
+}
+
+// handleSound：GET 读报时配置与状态，POST 改配置。
+func (a *API) handleSound(w http.ResponseWriter, r *http.Request) {
+	if a.svc.chime == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "报时模块还没就绪"})
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "chime": a.svc.chime.Snapshot()})
+	case http.MethodPost:
+		var body ChimeConfig
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体不是合法 JSON"})
+			return
+		}
+		if err := a.svc.chime.SetConfig(body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		msg := "整点报时已关闭"
+		if body.Enabled {
+			parts := []string{}
+			if body.OnHour {
+				parts = append(parts, "整点")
+			}
+			if body.OnHalf {
+				parts = append(parts, "半点")
+			}
+			msg = fmt.Sprintf("整点报时已开启：%s，静默 %d 点~%d 点", strings.Join(parts, " + "), body.QuietFrom, body.QuietTo)
+			if body.QuietFrom == body.QuietTo {
+				msg = fmt.Sprintf("整点报时已开启：%s，不设静默时段", strings.Join(parts, " + "))
+			}
+		}
+		a.svc.invalidateSnapshot()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": msg})
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 GET / POST"})
+	}
+}
+
+// handleSoundTest：面板「试听」，立刻响一次，回传实际用的通道。
+func (a *API) handleSoundTest(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
+		return
+	}
+	if a.svc.chime == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "报时模块还没就绪"})
+		return
+	}
+	// 先确保 WAV 素材落盘，面板能直接看到路径与是否就绪
+	res := a.svc.chime.Test()
+	via, _ := res["via"].(string)
+	text, _ := res["text"].(string)
+	out := map[string]any{"ok": true, "via": via, "text": text, "output": "已试听：" + text}
+	if e, ok := res["error"].(string); ok && e != "" {
+		out["ok"] = false
+		out["error"] = e
+		out["output"] = "没响出来：" + e
+		writeJSON(w, http.StatusConflict, out)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
 }

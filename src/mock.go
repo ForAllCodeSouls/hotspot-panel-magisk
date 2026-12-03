@@ -182,5 +182,8 @@ func mockSnapshot(s *Service, now time.Time) map[string]any {
 	if s.phone != nil {
 		state["phone"] = s.phone.Snapshot(s.cfg)
 	}
+	if s.chime != nil {
+		state["chime"] = s.chime.Snapshot()
+	}
 	return state
 }

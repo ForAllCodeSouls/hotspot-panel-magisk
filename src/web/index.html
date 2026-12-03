@@ -249,6 +249,41 @@
             </div>
         </article>
 
+        <article class="card span-12" id="chime-card">
+            <div class="card-head">
+                <div class="card-title">整点报时</div>
+                <span class="card-note" id="chime-note">—</span>
+            </div>
+
+            <div class="phone-grid">
+                <div class="phone-block">
+                    <div class="phone-block-title">报时规则</div>
+                    <label class="check-row"><input type="checkbox" id="chime-enabled"><span>开启整点报时</span></label>
+                    <div class="row">
+                        <label class="check-row"><input type="checkbox" id="chime-hour"><span>整点（00 分）</span></label>
+                        <label class="check-row"><input type="checkbox" id="chime-half"><span>半点（30 分）</span></label>
+                    </div>
+                    <div class="row">
+                        <label class="check-row"><input type="checkbox" id="chime-tick"><span>滴答提示音</span></label>
+                        <label class="check-row"><input type="checkbox" id="chime-speak"><span>朗读时间（需装 App）</span></label>
+                    </div>
+                    <div class="row">
+                        <div class="field"><label>静默起（点）</label><input id="chime-quiet-from" type="number" min="0" max="23"></div>
+                        <div class="field"><label>静默止（点）</label><input id="chime-quiet-to" type="number" min="0" max="23"></div>
+                        <button class="btn" id="btn-chime-save">保存</button>
+                        <button class="btn" id="btn-chime-test">试听</button>
+                    </div>
+                    <div class="dim" id="chime-help">起止相同表示不设静默；跨午夜的时段按「起 ≥ 止」处理。</div>
+                </div>
+
+                <div class="phone-block">
+                    <div class="phone-block-title">发声通道</div>
+                    <div class="kv" id="chime-kv"></div>
+                    <div class="dim" id="chime-wav">—</div>
+                </div>
+            </div>
+        </article>
+
         <article class="card span-7">
             <div class="card-head">
                 <div class="card-title">已连接设备</div>

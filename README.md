@@ -41,6 +41,7 @@
 | 移动信号 | `dumpsys telephony.registry` 解 LTE 段 RSRP/RSRQ/SINR + `getprop` 运营商与制式 | — |
 | APN 查看与切换 | `content query/update` 只对本机 PLMN 操作，切完 `svc data disable/enable` 生效 | Android 10+ 限制跨运营商查询 |
 | 充电保护 | 自动探测可写的停充节点，到上限写停、降到下限恢复 | 需要内核暴露 `charging_enabled` 等节点 |
+| 整点报时 | 后台 5 秒一跳看表，整点/半点触发；App 在装则走广播，否则 tinyplay/stagefright/通知音 | 朗读时间需装 App 且系统有中文 TTS |
 
 能力探测在启动时跑一次，拿不到的能力会在面板里置灰，不会假装成功。真机上排查优先用面板的「导出诊断」，里面带着每一项的原始报错。
 
@@ -88,6 +89,7 @@
 | `blocked` | 封禁的 MAC 列表，重启后自动重放 |
 | `phone_alerts` | `enabled` / `warn` / `critical` / `emergency` / `renotify_min`，默认 开、30、15、5、15 |
 | `charge_guard` | `enabled` / `stop_at` / `resume_at`，默认 关、80、75；恢复下限必须低于停止上限 |
+| `chime` | `enabled` / `on_hour` / `on_half` / `quiet_from` / `quiet_to` / `speak_time` / `tick`，默认 开、整点、静默 23→7 |
 
 ---
 
@@ -109,7 +111,25 @@
 
 ---
 
-## 六、Magisk 操作按钮与一次性动作
+## 六、整点报时
+
+![整点报时卡](docs/chime-card.png)
+
+到点响一下，顺便把时间念出来。后台每 5 秒看一次表，整点误差控制在 5 秒内；同一分钟靠 `minuteKey` 去重，不会因为轮询把整点响两遍。静默时段支持跨午夜（`quiet_from > quiet_to` 就是跨午夜，起止相同表示不设静默）。
+
+发声不是一条命令就能搞定的事，按可靠性排了三档，面板里「发声通道」直接显示当前会用哪一档：
+
+1. **App 在装**（`pm path com.hotspot.panel` 有输出）→ `am broadcast -a com.hotspot.panel.CHIME -p com.hotspot.panel --es text "现在时间 12 点整"`。App 侧的 `ChimeReceiver` 用 `ToneGenerator` 出「滴—哒」两声，再用系统 TTS 把时间念出来。念的时间是自己拼的，不是 TTS 读数字，避免「十二点零分」这种播放腔。
+2. **有命令行播放器** → `tinyplay chime.wav -D 0 -d 0`（tinyalsa）或 `stagefright -a -p chime.wav`。WAV 是代码现场算出来的 8kHz 单声道「滴—哒」，约 8KB，落在 `/data/adb/hotspot-panel/chime.wav`，不依赖任何外部素材。
+3. **兜底** → `cmd notification post`，靠系统通知音响一声，通知栏也能看到时间。手机静音时这一档不响。
+
+几条已知边界：媒体音量决定响不响、多响（ToneGenerator 走 `STREAM_MUSIC`）；系统没装中文 TTS 引擎时只响滴答、不念时间，App 侧会打一条 WARN 日志而不是崩；App 的广播接收器是 `exported` 的，因为模块要以 shell/root 身份发不起床的显式广播，代价是别的应用也能触发一声报时——只是发声，不涉及任何权限或开关。
+
+接口：`GET /api/sound`（配置 + 上次/下次/通道探测）、`POST /api/sound`（改配置）、`POST /api/sound/test`（立即试听，返回实际走的通道）。
+
+---
+
+## 七、Magisk 操作按钮与一次性动作
 
 点「操作」默认只打印状态（进程、地址、口令、接口、在线数）。
 
@@ -127,7 +147,7 @@ echo off     > /data/adb/hotspot-panel/action   # 关热点
 
 ---
 
-## 七、自动化与排错工具
+## 八、自动化与排错工具
 
 **一键全局限速**：热点配置卡底部填上下行（kbps），点「应用到全部」。对当前所有在线设备生效，之后新接入的设备也会自动继承这组值。两个都填 0 = 取消全部限速。
 
@@ -151,7 +171,7 @@ echo off     > /data/adb/hotspot-panel/action   # 关热点
 
 ---
 
-## 八、排错
+## 九、排错
 
 **面板打不开**
 
@@ -190,7 +210,7 @@ echo off     > /data/adb/hotspot-panel/action   # 关热点
 
 ---
 
-## 九、安全说明
+## 十、安全说明
 
 - 面板只监听局域网，**不要**把 8080 映射到公网
 - 无 TLS，同网段可被嗅探；口令只用于挡误入和简单防护
@@ -199,7 +219,7 @@ echo off     > /data/adb/hotspot-panel/action   # 关热点
 
 ---
 
-## 十、后续（App 版）
+## 十一、后续（App 版）
 
 当前只交付 Magisk 模块。下一阶段 App 版计划：
 
@@ -225,7 +245,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm  GOARM=7 go build -trimpath -ldflags="-s -w"
 
 ---
 
-## 十一、v1.2.0 修掉的缺陷
+## 十二、v1.2.0 修掉的缺陷
 
 这一版没加新功能，专门处理「用久了才会炸」的问题。
 
@@ -259,7 +279,7 @@ go test -race -count=1 ./...        # 7 组用例，含并发读写与定时计�
 
 ---
 
-## 十二、用 GitHub Actions 自测（不接手机能测到哪一步）
+## 十三、用 GitHub Actions 自测（不接手机能测到哪一步）
 
 CI 能替掉一部分真机验证，但不是全部。分三层看：
 

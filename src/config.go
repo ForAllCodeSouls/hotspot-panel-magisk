@@ -55,6 +55,7 @@ type Config struct {
 	Blocked       []string             `json:"blocked"`
 	PhoneAlerts   PhoneAlerts          `json:"phone_alerts"`
 	ChargeGuard   ChargeGuard          `json:"charge_guard"`
+	Chime         ChimeConfig          `json:"chime"`
 	Version       string               `json:"version"`
 
 	path string
@@ -94,6 +95,7 @@ func newDefaultConfig(path string) *Config {
 		Blocked:     []string{},
 		PhoneAlerts: PhoneAlerts{Enabled: true, Warn: 30, Critical: 15, Emergency: 5, RenotifyMin: 15},
 		ChargeGuard: ChargeGuard{Enabled: false, StopAt: 80, ResumeAt: 75},
+		Chime:       ChimeConfig{Enabled: true, OnHour: true, OnHalf: false, QuietFrom: 23, QuietTo: 7, SpeakTime: true, Tick: true},
 		Version:     Version,
 		path:        path,
 	}
@@ -160,9 +162,23 @@ func LoadConfig(path string) *Config {
 	if c.ChargeGuard.ResumeAt < 10 || c.ChargeGuard.ResumeAt >= c.ChargeGuard.StopAt {
 		c.ChargeGuard.ResumeAt = c.ChargeGuard.StopAt - 5
 	}
+	if c.Chime.QuietFrom < 0 || c.Chime.QuietFrom > 23 {
+		c.Chime.QuietFrom = 23
+	}
+	if c.Chime.QuietTo < 0 || c.Chime.QuietTo > 23 {
+		c.Chime.QuietTo = 7
+	}
+	if !c.Chime.OnHour && !c.Chime.OnHalf {
+		c.Chime.OnHour = true
+	}
 	c.Version = Version
 	_ = c.Save()
 	return c
+}
+
+// PathDir 返回配置文件所在目录（报时 WAV 这类附带素材也放这里）。
+func (c *Config) PathDir() string {
+	return filepath.Dir(c.path)
 }
 
 func (c *Config) Save() error {
@@ -325,6 +341,19 @@ func (c *Config) ChargeGuardCopy() ChargeGuard {
 func (c *Config) SetChargeGuard(g ChargeGuard) {
 	c.mu.Lock()
 	c.ChargeGuard = g
+	c.mu.Unlock()
+	_ = c.Save()
+}
+
+func (c *Config) ChimeCopy() ChimeConfig {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.Chime
+}
+
+func (c *Config) SetChime(v ChimeConfig) {
+	c.mu.Lock()
+	c.Chime = v
 	c.mu.Unlock()
 	_ = c.Save()
 }

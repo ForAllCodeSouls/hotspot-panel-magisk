@@ -10,6 +10,7 @@
 set -euo pipefail
 
 BIN=${1:-./bin/hotspotd-x86_64}
+APK=${2:-}
 D=/data/local/tmp/hp-panel
 PORT=8099
 
@@ -19,6 +20,14 @@ if [[ ! -f "$BIN" ]]; then
 fi
 
 adb wait-for-device
+
+# 先装 App 外壳，好让面板把「发声通道」切到 App；没给 APK 就跳过后面的广播断言
+if [[ -n "$APK" && -f "$APK" ]]; then
+    echo "安装 App 外壳：$APK"
+    adb install -r -t "$APK" >/dev/null || echo "WARN：APK 安装失败，后面走无 App 的降级链路"
+    adb shell pm path com.hotspot.panel || true
+fi
+
 adb shell rm -rf "$D" >/dev/null 2>&1 || true
 adb shell mkdir -p "$D"
 adb push "$BIN" /data/local/tmp/hotspotd >/dev/null
@@ -60,6 +69,35 @@ print("  热点 active =", d.get("hotspot", {}).get("active"))
 print("  设备数 =", len(d.get("clients", [])))
 print("  电池 =", d.get("phone", {}).get("battery_pct"))
 '
+
+echo
+echo "[整点报时：Go 侧探测 + 试听]"
+curl -s -b "$COOKIE" "$BASE/api/sound" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)["chime"]
+print("  App 在装 =", d["app_installed"])
+print("  命令行播放器 =", repr(d["player"]))
+print("  下一次报时 =", d["next_at"])
+print("  WAV 路径 =", d["wav_path"])
+'
+adb shell "ls -l $D/data/chime.wav 2>/dev/null || echo '  WAV 还没生成'" || true
+
+SOUND_TEST=$(curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{}' "$BASE/api/sound/test")
+echo "  试听返回：$SOUND_TEST"
+VIA=$(echo "$SOUND_TEST" | python3 -c 'import json,sys;print(json.load(sys.stdin).get("via",""))')
+if [[ -n "$APK" ]]; then
+    if [[ "$VIA" == "app" ]]; then
+        echo "  PASS：广播送达 App，走 App 发声通道"
+    else
+        echo "  WARN：装了 App 但这次走的是 ${VIA:-空}（模拟器常无 TTS 引擎，属预期）"
+    fi
+fi
+
+echo
+echo "  App 侧报时日志（没有引擎时报 WARN 也算正常）："
+adb logcat -d -s hotspot-chime:* 2>/dev/null | tail -n 12 || true
+echo "  crash 缓冲（应为空）："
+adb logcat -d -b crash 2>/dev/null | tail -n 10 || true
 
 echo
 echo "导出诊断包，保留为构建产物："

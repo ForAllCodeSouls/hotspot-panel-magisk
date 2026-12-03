@@ -152,6 +152,7 @@
         connect();
         loadModule();
         loadAPN();
+        loadChime();
         api('/api/state').then(render).catch(() => {});
     }
 
@@ -274,6 +275,7 @@
         if (!s.ready) return;
 
         renderPhone(s.phone);
+        renderChime(s.chime);
 
         $('chip-device').textContent = deviceLabel(d.brand, d.model);
         if (capsObj.level === 'root') {
@@ -918,6 +920,110 @@
         }
     }
 
+    // ------------------------------------------------------------ chime
+
+    let chimeFormReady = false;
+
+    function viaText(via) {
+        switch (via) {
+        case 'app': return 'App 播报';
+        case 'tinyplay': return 'tinyplay';
+        case 'stagefright': return 'stagefright';
+        case 'notification': return '系统通知音';
+        case 'mock': return '模拟（不会真响）';
+        default: return '—';
+        }
+    }
+
+    function renderChime(c) {
+        if (!c) return;
+        const cfg = c.config || {};
+
+        if (!chimeFormReady) {
+            $('chime-enabled').checked = cfg.enabled === true;
+            $('chime-hour').checked = cfg.on_hour !== false;
+            $('chime-half').checked = cfg.on_half === true;
+            $('chime-tick').checked = cfg.tick !== false;
+            $('chime-speak').checked = cfg.speak_time !== false;
+            $('chime-quiet-from').value = cfg.quiet_from != null ? cfg.quiet_from : 23;
+            $('chime-quiet-to').value = cfg.quiet_to != null ? cfg.quiet_to : 7;
+            chimeFormReady = true;
+        }
+
+        const bits = [];
+        if (!cfg.enabled) {
+            bits.push('已关闭');
+        } else {
+            const rules = [];
+            if (cfg.on_hour) rules.push('整点');
+            if (cfg.on_half) rules.push('半点');
+            bits.push(rules.join(' + '));
+            if (c.last_at) bits.push(`上次 ${c.last_at.slice(11, 16)} · ${viaText(c.last_via)}`);
+            if (c.next_at) bits.push(`下次 ${c.next_at.slice(11, 16)}`);
+        }
+        if (c.last_error) bits.push('上次失败：' + c.last_error);
+        $('chime-note').textContent = bits.join(' · ') || '—';
+
+        const rows = [];
+        const row = (k, v) => rows.push(`<div class="kv-row"><span>${k}</span><b>${v}</b></div>`);
+        if (c.app_installed) {
+            row('面板 App', '在装，可滴答 + 朗读时间');
+        } else {
+            row('面板 App', '未安装，退到下一档');
+        }
+        row('命令行播放器', c.player ? esc(c.player) : '没有');
+        row('最终兜底', '系统通知音（静音时不会响）');
+        $('chime-kv').innerHTML = rows.join('');
+        $('chime-wav').textContent = '素材：' + (c.wav_path || '—');
+    }
+
+    async function loadChime() {
+        try {
+            const data = await api('/api/sound');
+            renderChime(data.chime);
+        } catch (err) {
+            $('chime-note').textContent = err.message || '读取报时状态失败';
+        }
+    }
+
+    async function saveChime() {
+        const body = {
+            enabled: $('chime-enabled').checked,
+            on_hour: $('chime-hour').checked,
+            on_half: $('chime-half').checked,
+            quiet_from: Number($('chime-quiet-from').value),
+            quiet_to: Number($('chime-quiet-to').value),
+            speak_time: $('chime-speak').checked,
+            tick: $('chime-tick').checked,
+        };
+        const button = $('btn-chime-save');
+        button.disabled = true;
+        try {
+            const data = await api('/api/sound', { method: 'POST', body: JSON.stringify(body) });
+            toast('ok', data.output || '已保存');
+            chimeFormReady = false;
+            setTimeout(loadChime, 400);
+        } catch (err) {
+            toast('err', err.message);
+        } finally {
+            button.disabled = false;
+        }
+    }
+
+    async function testChime() {
+        const button = $('btn-chime-test');
+        button.disabled = true;
+        try {
+            const data = await api('/api/sound/test', { method: 'POST', body: '{}' });
+            toast('ok', `${data.output || '已试听'}（通道：${viaText(data.via)}）`);
+            setTimeout(loadChime, 500);
+        } catch (err) {
+            toast('err', err.message);
+        } finally {
+            button.disabled = false;
+        }
+    }
+
     // ------------------------------------------------------------ events
 
     function bind() {
@@ -939,6 +1045,8 @@
         $('btn-apn-switch').addEventListener('click', switchAPN);
         $('btn-apn-refresh').addEventListener('click', loadAPN);
         $('btn-charge-save').addEventListener('click', saveCharge);
+        $('btn-chime-save').addEventListener('click', saveChime);
+        $('btn-chime-test').addEventListener('click', testChime);
         $('btn-restart-panel').addEventListener('click', restartPanel);
         $('btn-view-log').addEventListener('click', loadLog);
         $('btn-diag').addEventListener('click', () => {

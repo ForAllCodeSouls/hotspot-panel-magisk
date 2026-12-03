@@ -45,6 +45,7 @@ type Service struct {
 	mockActive bool
 
 	phone *PhoneHub
+	chime *ChimeHub
 
 	stopMu      sync.Mutex
 	autoStopAt  time.Time
@@ -84,8 +85,10 @@ func NewService(cfg *Config, mock bool) *Service {
 		s.col = NewCollector()
 	}
 	s.phone = NewPhoneHub(mock)
+	s.chime = NewChimeHub(cfg, cfg.PathDir(), mock)
 	go s.qosWorker()
 	go s.phoneLoop()
+	go s.chimeLoop()
 	return s
 }
 
@@ -171,6 +174,9 @@ func (s *Service) build() map[string]any {
 	state["chart"] = chart
 	if s.phone != nil {
 		state["phone"] = s.phone.Snapshot(s.cfg)
+		if s.chime != nil {
+			state["chime"] = s.chime.Snapshot()
+		}
 	}
 	return state
 }
@@ -925,5 +931,18 @@ func (s *Service) phoneLoop() {
 	defer ticker.Stop()
 	for range ticker.C {
 		s.phone.Tick(s.cfg)
+	}
+}
+
+// chimeLoop 每 5 秒看一次表：整点误差控制在 5 秒内，又不会像每秒轮询那样白耗 CPU。
+func (s *Service) chimeLoop() {
+	if s.chime == nil {
+		return
+	}
+	time.Sleep(5 * time.Second)
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for t := range ticker.C {
+		s.chime.Poll(t)
 	}
 }
