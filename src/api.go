@@ -72,6 +72,7 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("/api/phone/notify", a.auth(a.handlePhoneNotify))
 	mux.HandleFunc("/api/sound", a.auth(a.handleSound))
 	mux.HandleFunc("/api/sound/test", a.auth(a.handleSoundTest))
+	mux.HandleFunc("/api/sound/speak", a.auth(a.handleSoundSpeak))
 	return mux
 }
 
@@ -810,6 +811,44 @@ func (a *API) handleSoundTest(w http.ResponseWriter, r *http.Request) {
 		out["output"] = "没响出来：" + e
 		writeJSON(w, http.StatusConflict, out)
 		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// handleSoundSpeak：把一段任意文字念出来（后面接真 TTS 服务时协议不用改）。
+func (a *API) handleSoundSpeak(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
+		return
+	}
+	if a.svc.chime == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "报时模块还没就绪"})
+		return
+	}
+	var req SpeechRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体不是合法 JSON"})
+		return
+	}
+	// 只说"响一声"的时候也算一次有效请求，所以默认 tick=true
+	via, text, voice, err := a.svc.chime.Speak(req)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	out := map[string]any{
+		"ok":     true,
+		"via":    via,
+		"text":   text,
+		"voice":  voice,
+		"output": "已播报：" + text,
+	}
+	wantsVoice := req.Speak == nil || *req.Speak
+	if wantsVoice && !voice {
+		out["output"] = "没念出来（本机没装 App），文字已发到通知栏：" + text
+	}
+	if !wantsVoice {
+		out["output"] = "已响一声提示音：" + text
 	}
 	writeJSON(w, http.StatusOK, out)
 }

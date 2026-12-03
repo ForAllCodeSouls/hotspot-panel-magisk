@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -260,13 +261,14 @@ func (h *ChimeHub) player() string {
 func (h *ChimeHub) Fire(at time.Time, force bool) (via string, text string, err error) {
 	cfg := h.cfg.ChimeCopy()
 	text = chimeText(at)
-	via, err = h.play(cfg, text)
+	via, err = h.play(cfg, text, cfg.SpeakTime, defaultSpeechRate)
 	h.record(minuteKey(at)+"/"+via, at, via, text, err)
 	return via, text, err
 }
 
 // play 按链路优先级把这一声放出去，返回实际用的通道名。
-func (h *ChimeHub) play(cfg ChimeConfig, text string) (string, error) {
+// speak=false 时只响提示音、不念文字；rate 是语速倍率（1.0 为正常）。
+func (h *ChimeHub) play(cfg ChimeConfig, text string, speak bool, rate float64) (string, error) {
 	if h.mock {
 		return "mock", nil
 	}
@@ -277,7 +279,8 @@ func (h *ChimeHub) play(cfg ChimeConfig, text string) (string, error) {
 			"-p", "com.hotspot.panel",
 			"--es", "text", text,
 			"--ez", "tick", boolStr(cfg.Tick),
-			"--ez", "speak", boolStr(cfg.SpeakTime)}
+			"--ez", "speak", boolStr(speak),
+			"--ef", "rate", fmtRate(rate)}
 		res := h.exec(strings.Join(quoteAll(args), " "), 8*time.Second)
 		if res.Code == 0 && !res.TimedOut {
 			return "app", nil
@@ -465,4 +468,96 @@ func (h *ChimeHub) Test() map[string]any {
 		out["error"] = firstLine(err.Error())
 	}
 	return out
+}
+
+// ---------------------------------------------------------------- 自定义播报
+
+const (
+	maxSpeakRunes     = 200  // 一条播报最长 200 个字，再长 TTS 会念到天荒地老
+	defaultSpeechRate = 0.95 // 和 App 侧默认一致
+)
+
+// SpeechRequest 是「把一段文字念出来」的请求。字段留得比现在需要的宽一点，
+// 后面接真正的 TTS（本地引擎或在线服务）时不用改协议。
+type SpeechRequest struct {
+	Text  string  `json:"text"`
+	Tick  *bool   `json:"tick"`  // 先响一声「滴—哒」再念，缺省 true
+	Speak *bool   `json:"speak"` // 是否真的朗读，缺省 true；false 只响提示音/发通知
+	Rate  float64 `json:"rate"`  // 语速倍率，0.6~1.5，0 或缺省用默认 0.95
+}
+
+// sanitizeSpeech 清掉换行与控制字符、压缩空白、按字数截断。
+// 直接把这串东西拼进 shell 命令，所以必须先把危险字符清掉。
+func sanitizeSpeech(text string) string {
+	var b strings.Builder
+	prevSpace := false
+	count := 0
+	for _, r := range text {
+		if r == '\n' || r == '\r' || r == '\t' {
+			r = ' '
+		}
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		if r == ' ' {
+			if prevSpace {
+				continue
+			}
+			prevSpace = true
+		} else {
+			prevSpace = false
+		}
+		b.WriteRune(r)
+		count++
+		if count >= maxSpeakRunes {
+			break
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// normalizeRate 把语速倍率夹到 0.6~1.5，0 视为默认。
+func normalizeRate(v float64) float64 {
+	if v <= 0 {
+		return defaultSpeechRate
+	}
+	if v < 0.6 {
+		return 0.6
+	}
+	if v > 1.5 {
+		return 1.5
+	}
+	return v
+}
+
+// fmtRate 给 am broadcast --ef 用的定长小数（避免科学计数法）。
+func fmtRate(v float64) string {
+	return strconv.FormatFloat(normalizeRate(v), 'f', 2, 64)
+}
+
+// Speak 播一段任意文字。返回实际走的通道，以及「有没有真的念出来」。
+// 没装 App 时只有 tinyplay/stagefright 的滴答或一条通知，文字念不出来，
+// 这时 voice=false，调用方可以据此提示用户。
+func (h *ChimeHub) Speak(req SpeechRequest) (via string, text string, voice bool, err error) {
+	text = sanitizeSpeech(req.Text)
+	if text == "" {
+		return "", "", false, fmt.Errorf("要播的文字是空的")
+	}
+	rate := normalizeRate(req.Rate)
+	speak := true
+	if req.Speak != nil {
+		speak = *req.Speak
+	}
+	cfg := h.cfg.ChimeCopy()
+	if req.Tick != nil {
+		cfg.Tick = *req.Tick
+	}
+
+	via, err = h.play(cfg, text, speak, rate)
+	if err != nil {
+		return via, text, false, err
+	}
+	voice = speak && via == "app"
+	h.record(minuteKey(h.now())+"/speak", h.now(), via, text, nil)
+	return via, text, voice, nil
 }

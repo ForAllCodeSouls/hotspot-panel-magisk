@@ -1024,6 +1024,33 @@
         }
     }
 
+    async function speakCustom(wantVoice) {
+        const input = $('speak-text');
+        const text = (input.value || '').trim();
+        if (!text) {
+            toast('err', '先写一句要播的话');
+            input.focus();
+            return;
+        }
+        const button = wantVoice ? $('btn-speak') : $('btn-speak-tick');
+        button.disabled = true;
+        try {
+            const data = await api('/api/sound/speak', {
+                method: 'POST',
+                body: JSON.stringify({ text, speak: wantVoice, tick: true, rate: 0.95 }),
+            });
+            toast(data.voice ? 'ok' : 'err', `${data.output || '已发送'}（通道：${viaText(data.via)}）`);
+            $('speak-note').textContent = data.voice
+                ? '上一条已用 App 的 TTS 念出来。'
+                : `上一条没念出来，走的是「${viaText(data.via)}」。装上 App 才能朗读。`;
+            setTimeout(loadChime, 500);
+        } catch (err) {
+            toast('err', err.message);
+        } finally {
+            button.disabled = false;
+        }
+    }
+
     // ------------------------------------------------------------ events
 
     function bind() {
@@ -1047,6 +1074,14 @@
         $('btn-charge-save').addEventListener('click', saveCharge);
         $('btn-chime-save').addEventListener('click', saveChime);
         $('btn-chime-test').addEventListener('click', testChime);
+        $('btn-speak').addEventListener('click', () => speakCustom(true));
+        $('btn-speak-tick').addEventListener('click', () => speakCustom(false));
+        $('speak-text').addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                speakCustom(true);
+            }
+        });
         $('btn-restart-panel').addEventListener('click', restartPanel);
         $('btn-view-log').addEventListener('click', loadLog);
         $('btn-diag').addEventListener('click', () => {

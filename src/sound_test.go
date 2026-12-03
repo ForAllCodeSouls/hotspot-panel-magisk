@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -229,5 +230,79 @@ func TestChimeSnapshot(t *testing.T) {
 	}
 	if snap["app_installed"] != false || snap["player"] != "" {
 		t.Fatalf("mock 下不该探测到 App 或播放器：%v / %v", snap["app_installed"], snap["player"])
+	}
+}
+
+func TestSanitizeSpeech(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"  热点已开  ", "热点已开"},
+		{"第一行\n第二行\t带制表符", "第一行 第二行 带制表符"},
+		{"多个    空格  压成一个", "多个 空格 压成一个"},
+		{"含\x00控制\x07字符", "含控制字符"},
+		{"", ""},
+		{"   ", ""},
+	}
+	for _, c := range cases {
+		if got := sanitizeSpeech(c.in); got != c.want {
+			t.Errorf("sanitizeSpeech(%q) = %q，期望 %q", c.in, got, c.want)
+		}
+	}
+
+	long := strings.Repeat("热", 300)
+	if got := sanitizeSpeech(long); len([]rune(got)) != maxSpeakRunes {
+		t.Fatalf("超长文字应截到 %d 字，实际 %d", maxSpeakRunes, len([]rune(got)))
+	}
+
+	// 引号与美元符不做特判——拼命令时统一走 shellQuote，这里只要长度和换行对
+	if got := sanitizeSpeech("他说：'开灯' $HOME"); got != "他说：'开灯' $HOME" {
+		t.Fatalf("普通标点不该被吃掉：%q", got)
+	}
+}
+
+func TestNormalizeRate(t *testing.T) {
+	cases := []struct{ in, want float64 }{
+		{0, 0.95},
+		{-1, 0.95},
+		{0.3, 0.6},
+		{0.9, 0.9},
+		{2.0, 1.5},
+	}
+	for _, c := range cases {
+		if got := normalizeRate(c.in); got != c.want {
+			t.Errorf("normalizeRate(%v) = %v，期望 %v", c.in, got, c.want)
+		}
+	}
+	if got := fmtRate(0.95); got != "0.95" {
+		t.Errorf("fmtRate(0.95) = %q", got)
+	}
+	if got := fmtRate(0); got != "0.95" {
+		t.Errorf("fmtRate(0) 应落到默认，实际 %q", got)
+	}
+}
+
+func TestSpeakMock(t *testing.T) {
+	dir := t.TempDir()
+	cfg := LoadConfig(filepath.Join(dir, "config.json"))
+	h := NewChimeHub(cfg, dir, true)
+
+	via, text, voice, err := h.Speak(SpeechRequest{Text: "热点已开，客人可以连了"})
+	if err != nil {
+		t.Fatalf("mock 播报不该报错：%v", err)
+	}
+	if via != "mock" || text != "热点已开，客人可以连了" {
+		t.Fatalf("via=%q text=%q", via, text)
+	}
+	if voice {
+		t.Fatal("mock 没装 App，voice 应为 false")
+	}
+
+	if _, _, _, err := h.Speak(SpeechRequest{Text: "   "}); err == nil {
+		t.Fatal("空白文字应当报错")
+	}
+
+	// speak=false 时只响一声，也不该报错
+	no := false
+	if _, _, _, err := h.Speak(SpeechRequest{Text: "只响一声", Speak: &no}); err != nil {
+		t.Fatalf("只响一声不该报错：%v", err)
 	}
 }

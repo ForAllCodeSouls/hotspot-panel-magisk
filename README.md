@@ -41,6 +41,7 @@
 | 移动信号 | `dumpsys telephony.registry` 解 LTE 段 RSRP/RSRQ/SINR + `getprop` 运营商与制式 | — |
 | APN 查看与切换 | `content query/update` 只对本机 PLMN 操作，切完 `svc data disable/enable` 生效 | Android 10+ 限制跨运营商查询 |
 | 充电保护 | 自动探测可写的停充节点，到上限写停、降到下限恢复 | 需要内核暴露 `charging_enabled` 等节点 |
+| 自定义播报 | `POST /api/sound/speak` 传任意文字，App 侧 TTS 念出来；没装 App 时降级为通知 | 真朗读依赖系统中文 TTS 引擎 |
 | 整点报时 | 后台 5 秒一跳看表，整点/半点触发；App 在装则走广播，否则 tinyplay/stagefright/通知音 | 朗读时间需装 App 且系统有中文 TTS |
 
 能力探测在启动时跑一次，拿不到的能力会在面板里置灰，不会假装成功。真机上排查优先用面板的「导出诊断」，里面带着每一项的原始报错。
@@ -126,6 +127,26 @@
 几条已知边界：媒体音量决定响不响、多响（ToneGenerator 走 `STREAM_MUSIC`）；系统没装中文 TTS 引擎时只响滴答、不念时间，App 侧会打一条 WARN 日志而不是崩；App 的广播接收器是 `exported` 的，因为模块要以 shell/root 身份发不起床的显式广播，代价是别的应用也能触发一声报时——只是发声，不涉及任何权限或开关。
 
 接口：`GET /api/sound`（配置 + 上次/下次/通道探测）、`POST /api/sound`（改配置）、`POST /api/sound/test`（立即试听，返回实际走的通道）。
+
+### 念任意一段文字
+
+报时的「时间文案」和「发声通道」拆开了：`text` 本来就是个自由字符串，所以顺手把「念一句你指定的话」也做到接口层——这就是后面接 TTS 的接缝。
+
+```
+POST /api/sound/speak
+{"text": "热点已开，客人可以连了", "tick": true, "speak": true, "rate": 0.95}
+```
+
+- `text`（必填）：最长 200 字，换行/制表符压成空格，控制字符直接丢掉，再按 `shellQuote` 拼命令。超长截断而不是报错。
+- `tick`：是否先响一声「滴—哒」，缺省 `true`。
+- `speak`：是否真的朗读，缺省 `true`。传 `false` 就是「只响一声」。
+- `rate`：语速倍率，夹在 0.6~1.5，缺省 0.95。
+
+返回 `{ok, via, text, voice, output}`。**`voice` 是关键**：只有 `via == "app"` 且要求朗读时才为 `true`，意思是「真的念出来了」。没装 App 时走的是 tinyplay 滴答或通知栏，文字念不出来，`voice` 就是 `false`，`output` 会直接说明。
+
+面板的报时卡底部有输入框，「念出来」和「只响一声」两个按钮，回车也能播。
+
+**给后续 TTS 留的位置**：`Speak()` 只负责清洗文字和选通道，真正的发音在 `play()` 的 App 分支里——现在是 `am broadcast` 交给系统的 `TextToSpeech`。要换成在线 TTS 或自建引擎，改这一段、把生成的音频用 tinyplay 播出去即可，`/api/sound/speak` 的协议不用动；`SpeechRequest` 里也留了 `rate`，加音色/语言只是多几个字段。
 
 ---
 

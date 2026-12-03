@@ -172,6 +172,12 @@ check "半点开关落盘" "$(cfg 'c["chime"]["on_half"]')" "True"
 check "静默时段落盘" "$(cfg 'c["chime"]["quiet_from"]')" "22"
 check "报时 WAV 已生成" "$([[ -s "$DATA/chime.wav" ]] && echo yes || echo no)" "yes"
 
+check "自定义播报走 mock" "$(curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"text":"热点已开，客人可以连了"}' "$BASE/api/sound/speak" | jget 'd["via"]')" "mock"
+check "自定义播报回显文字" "$(curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"text":"热点已开，客人可以连了"}' "$BASE/api/sound/speak" | jget 'd["text"]')" "热点已开，客人可以连了"
+check "空文字被拒" "$(curl -s -b "$COOKIE" -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"text":"   "}' "$BASE/api/sound/speak")" "400"
+check "换行被压成一行" "$(curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"text":"第一行\n第二行"}' "$BASE/api/sound/speak" | jget 'd["text"]')" "第一行 第二行"
+check "只响一声也接受" "$(curl -s -b "$COOKIE" -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"text":"只响一声","speak":false}' "$BASE/api/sound/speak")" "200"
+
 
 echo
 echo "[进程存活]"

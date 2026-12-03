@@ -36,6 +36,10 @@ public class ChimeReceiver extends BroadcastReceiver {
         String text = intent.getStringExtra("text");
         boolean tick = intent.getBooleanExtra("tick", true);
         boolean speak = intent.getBooleanExtra("speak", true) && text != null && text.length() > 0;
+        float rate = intent.getFloatExtra("rate", 0.95f);
+        Log.i(TAG, "收到播报：tick=" + tick + " speak=" + speak + " rate=" + rate + " 文字=" + text);
+        if (rate < 0.6f) rate = 0.6f;
+        if (rate > 1.5f) rate = 1.5f;
 
         final PendingResult pending = goAsync();
         final Context app = context.getApplicationContext();
@@ -67,7 +71,7 @@ public class ChimeReceiver extends BroadcastReceiver {
             ui.postDelayed(finishOnce, tick ? 450 : 0);
             return;
         }
-        speakTime(app, ui, text, finishOnce);
+        speakTime(app, ui, text, rate, finishOnce);
     }
 
     /** 两声短促的「滴—哒」，走媒体流，静音音乐也不会完全没声。 */
@@ -100,7 +104,7 @@ public class ChimeReceiver extends BroadcastReceiver {
     }
 
     /** 用系统 TTS 念一句中文；没有引擎或没有中文数据时安静失败，只保留滴答。 */
-    private static void speakTime(Context ctx, Handler ui, String text, Runnable finishOnce) {
+    private static void speakTime(Context ctx, Handler ui, String text, float rate, Runnable finishOnce) {
         final TextToSpeech[] ref = new TextToSpeech[1];
 
         TextToSpeech.OnInitListener init = status -> {
@@ -126,7 +130,7 @@ public class ChimeReceiver extends BroadcastReceiver {
                 return;
             }
             try {
-                tts.setSpeechRate(0.95f);
+                tts.setSpeechRate(rate);
             } catch (Throwable ignore) {
             }
             try {

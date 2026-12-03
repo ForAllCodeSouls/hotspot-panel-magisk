@@ -95,6 +95,21 @@ if [[ -n "$APK" ]]; then
     fi
 fi
 
+echo "[自定义播报：任意文字 -> App TTS]"
+SPEAK=$(curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' \
+    -d '{"text":"热点已开，客人可以连了"}' "$BASE/api/sound/speak")
+echo "  播报返回：$SPEAK"
+echo "$SPEAK" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d.get("ok"), "播报失败：%s" % d
+assert d["text"] == "热点已开，客人可以连了", "文字被改写：%r" % d["text"]
+print("  PASS：文字原样送达，通道 =", d["via"])
+'
+LAST_TEXT=$(curl -s -b "$COOKIE" "$BASE/api/sound" | python3 -c 'import json,sys;print(json.load(sys.stdin)["chime"]["last_text"])')
+echo "  面板记录的最后一条 = $LAST_TEXT"
+adb logcat -d -s hotspot-chime:V | tail -5 || true
+
 echo
 echo "  App 侧报时日志（没有引擎时报 WARN 也算正常）："
 adb logcat -d -s hotspot-chime:* 2>/dev/null | tail -n 12 || true
