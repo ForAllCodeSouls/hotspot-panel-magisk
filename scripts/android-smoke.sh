@@ -52,8 +52,10 @@ fi
 
 echo "PASS：面板已在 Android 上监听 $PORT"
 
+COOKIE="/tmp/hp-android.cookie"
+BASE="http://127.0.0.1:$PORT"
 PASS=$(adb shell "cat $D/data/config.json" | python3 -c 'import json,sys;print(json.load(sys.stdin)["panel_password"])')
-curl -s -c /tmp/hp-android.cookie -H 'Content-Type: application/json' \
+curl -s -c "$COOKIE" -H 'Content-Type: application/json' \
     -d "{\"password\":\"$PASS\"}" "http://127.0.0.1:$PORT/api/login" >/dev/null
 
 echo
