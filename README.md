@@ -39,7 +39,8 @@
 | 上行网络 | `cmd wifi status` / `dumpsys wifi`（WiFi 中继）、`gsm.network.type`（蜂窝） | — |
 | 电量分级告警 | 后台 30 秒采样 `dumpsys battery`，按偏低/很低/告急三档分级推系统通知 | `cmd notification post` |
 | 移动信号 | `dumpsys telephony.registry` 解 LTE 段 RSRP/RSRQ/SINR + `getprop` 运营商与制式 | — |
-| APN 查看与切换 | `content query/update` 只对本机 PLMN 操作，切完 `svc data disable/enable` 生效 | Android 10+ 限制跨运营商查询 |
+| APN 查看与切换 | 四条写入路径依次试（update/insert preferapn、多卡 subId、settings），每步回读校验，切完重启数据 | Android 10+ 限制跨运营商查询；部分 ROM 只认 settings |
+| 系统热点对照 | 从 `dumpsys wifi` 的 `SoftApConfiguration` 抠出系统实际 SSID/频段/加密/通道，与面板配置对比 | 依赖 dumpsys 里的段名，个别 ROM 格式不同 |
 | 充电保护 | 自动探测可写的停充节点，到上限写停、降到下限恢复 | 需要内核暴露 `charging_enabled` 等节点 |
 | 自定义播报 | `POST /api/sound/speak` 传任意文字，App 侧 TTS 念出来；没装 App 时降级为通知 | 真朗读依赖系统中文 TTS 引擎 |
 | 整点报时 | 后台 5 秒一跳看表，整点/半点触发；App 在装则走广播，否则 tinyplay/stagefright/通知音 | 朗读时间需装 App 且系统有中文 TTS |
@@ -104,11 +105,26 @@
 
 **移动信号。** 从 `dumpsys telephony.registry` 的 `mSignalStrength` 行解 LTE 段，面板显示 5 格信号条和 RSRP/RSRQ/SINR 原始值，配个运营商、制式、数据连接状态、SIM 状态。解析时先定位 `mLte=` 段再匹配，否则会先命中同一行里 CDMA 的空值。
 
-**APN 查看与切换。** 只查当前 PLMN（从 `getprop gsm.operator.numeric` 拆 mcc/mnc）下的 APN，这是 Android 10+ 的硬限制：跨运营商查不到，硬查会返回空。切换用 `content update` 改 `preferapn`，然后 `svc data disable/enable` 让配置真正生效，否则只改记录不改行为。
+**APN 查看与切换。** 只查当前 PLMN（从 `getprop gsm.operator.numeric` 拆 mcc/mnc）下的 APN，这是 Android 10+ 的硬限制：跨运营商查不到，硬查会返回空。
+
+切换不是一条命令的事，AOSP 与各家 ROM 的写入点不一样，所以按四条路径依次试，**每条写完都回读 `currentAPNID()` 校验**（写命令返回 0 不代表生效，这是最常见的假成功）：
+
+1. `content update --uri content://telephony/carriers/preferapn --bind apn_id:i:<id>`
+2. `content insert` 同一 URI（preferapn 表为空时 update 会「成功但没写进去」）
+3. 多卡机器：`content update .../preferapn/subId/<subId>`（subId 从 `siminfo` 读）
+4. `settings put global preferred_apn <id>`（部分 ROM 只认这个）
+
+全部失败才报错，并把每条命令的退出码与首行输出一起返回，面板直接展示；点「诊断」还能拉到 preferapn 原文、settings 值、siminfo、运营商数值、数据连接状态和一串针对性建议。这样在真机上失败时不用猜——信息自己会说明卡在哪一步。
+
+![APN 诊断](docs/apn-diag.png)
+
+**系统热点对照。** 面板上的「热点配置」是模块自己的 `config.json`，系统实际跑的是 `SoftApConfiguration`，两者可能不一致（比如改了 SSID 但没点保存、或者系统侧被别人改过）。所以从 `dumpsys wifi` 里抠出系统实际的 SSID、频段、加密、通道、是否隐藏、客户端上限，直接显示在配置卡顶部，不一致时标黄提示「保存一次才会写进系统」。密码不回显明文，只给一个 4 字节指纹，用来判断系统侧密码有没有被动过。
+
+![系统热点对照](docs/softap-sys.png)
 
 **充电保护。** 停充的方式各家 ROM 不一样，所以启动时依次探测 `charging_enabled`（0=停）、`input_suspend`（1=停）、`batt_slate_mode`、`charge_disable` 四个候选节点，探测时读写回原值验证真的可写，不改实际状态。到上限写停充值、降到下限恢复，当前有没有被停记在状态里给面板显示。一个可写节点都探测不到时面板直接显示「本机没有可写的停充节点」，不会假装生效。
 
-接口：`GET /api/phone`（电量/信号/告警状态）、`GET|POST /api/phone/apn`（列表与 `{"id":n}` 切换）、`POST /api/phone/alerts`、`POST /api/phone/charge`、`POST /api/phone/notify`（测试通知）。采集带 3 秒缓存，`/api/state` 每秒推送不会把 dumpsys 拉爆。
+接口：`GET /api/phone`（电量/信号/告警状态）、`GET|POST /api/phone/apn`（列表与 `{"id":n}` 切换）、`GET /api/phone/apn/diag`（APN 排障快照）、`POST /api/phone/alerts`、`POST /api/phone/charge`、`POST /api/phone/notify`（测试通知）。采集带 3 秒缓存，`/api/state` 每秒推送不会把 dumpsys 拉爆。
 
 ---
 

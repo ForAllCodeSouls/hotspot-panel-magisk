@@ -382,30 +382,200 @@ func currentAPNID() int {
 	return 0
 }
 
-// switchAPN 把首选 APN 切到 id，并重启数据让配置生效。
-func switchAPN(id int) (string, error) {
-	if id <= 0 {
-		return "", fmt.Errorf("APN id 不合法")
+// APNAttempt 是一次切换尝试的记录。失败时把它整段甩给用户看，
+// 而不是只回一句「切换失败」——不然在真机上根本没法查。
+type APNAttempt struct {
+	Strategy string `json:"strategy"`
+	Command  string `json:"command"`
+	Code     int    `json:"code"`
+	OK       bool   `json:"ok"`
+	Output   string `json:"output"`
+}
+
+// currentSubID 取当前数据卡的 subscription id（多卡机器切换 APN 必须带它）。
+func currentSubID() int {
+	if res := runCmd("content query --uri content://telephony/siminfo --projection _id:sim_id:display_name", 6*time.Second); res.OK() {
+		for _, line := range strings.Split(res.Out, "\n") {
+			if !strings.HasPrefix(strings.TrimSpace(line), "Row:") {
+				continue
+			}
+			if m := reRowField.FindStringSubmatch(line); m != nil {
+				if id := atoiSafe(m[2]); id > 0 {
+					return id
+				}
+			}
+		}
 	}
-	res := runCmd(fmt.Sprintf("content update --uri content://telephony/carriers/preferapn --bind apn_id:i:%d", id), 8*time.Second)
-	if !res.OK() {
-		if res.Denied() {
-			return "", fmt.Errorf("没有修改 APN 的权限")
-		}
-		text := res.Text()
-		if text == "" {
-			text = "content update 没有返回结果"
-		}
-		return "", fmt.Errorf("切换 APN 失败：%s", firstLine(text))
+	if v := strings.TrimSpace(runText("settings get global multi_sim_data_call", 4*time.Second)); v != "" && v != "null" {
+		return atoiSafe(v)
+	}
+	return 0
+}
+
+// restartData 重启数据连接，多数 ROM 只有这一步之后才会重读 APN。
+func restartData() {
+	_ = runCmd("svc data disable", 6*time.Second)
+	_ = runCmd("svc data enable", 6*time.Second)
+}
+
+// switchAPN 切首选 APN：按四条路径依次试，每步都用 currentAPNID 回读校验。
+// 写完不校验等于没写——很多 ROM 的 content update 返回 0 行却什么也没改。
+func switchAPN(id int) (string, []APNAttempt, error) {
+	if id <= 0 {
+		return "", nil, fmt.Errorf("APN id 不合法")
 	}
 
-	// 重启数据连接，多数 ROM 需要这一步才会重新读取 APN
-	steps := []string{"svc data disable", "svc data enable"}
-	for _, step := range steps {
-		_ = runCmd(step, 6*time.Second)
+	attempts := []APNAttempt{}
+	strategies := []struct{ name, cmd string }{
+		{"update preferapn",
+			fmt.Sprintf("content update --uri content://telephony/carriers/preferapn --bind apn_id:i:%d", id)},
+		{"insert preferapn",
+			fmt.Sprintf("content insert --uri content://telephony/carriers/preferapn --bind apn_id:i:%d", id)},
 	}
-	time.Sleep(1200 * time.Millisecond)
-	return fmt.Sprintf("已切换 APN（id=%d）并重启数据连接", id), nil
+	if subID := currentSubID(); subID > 0 {
+		strategies = append(strategies, struct{ name, cmd string }{
+			fmt.Sprintf("update preferapn(subId=%d)", subID),
+			fmt.Sprintf("content update --uri content://telephony/carriers/preferapn/subId/%d --bind apn_id:i:%d", subID, id),
+		})
+	}
+	strategies = append(strategies, struct{ name, cmd string }{
+		"settings put preferred_apn",
+		fmt.Sprintf("settings put global preferred_apn %d", id),
+	})
+
+	for _, st := range strategies {
+		res := runCmd(st.cmd, 10*time.Second)
+		attempts = append(attempts, APNAttempt{
+			Strategy: st.name,
+			Command:  st.cmd,
+			Code:     res.Code,
+			OK:       res.OK(),
+			Output:   firstLine(res.Text()),
+		})
+		if !res.OK() {
+			continue
+		}
+		// 命令成功不代表生效，回读一次再决定是否收工
+		if cur := currentAPNID(); cur == id {
+			restartData()
+			time.Sleep(1200 * time.Millisecond)
+			if cur2 := currentAPNID(); cur2 == id {
+				return fmt.Sprintf("已切换 APN（id=%d，路径「%s」）并重启数据连接", id, st.name), attempts, nil
+			}
+		}
+	}
+
+	restartData()
+	time.Sleep(1500 * time.Millisecond)
+	cur := currentAPNID()
+
+	hint := ""
+	for i := len(attempts) - 1; i >= 0; i-- {
+		if attempts[i].Output != "" {
+			hint = attempts[i].Strategy + "：" + attempts[i].Output
+			break
+		}
+	}
+	if hint == "" {
+		hint = "四条路径都没能写入首选 APN"
+	}
+	return "", attempts, fmt.Errorf("切换 APN 失败（目标 id=%d，系统当前 id=%d，%s）。点「诊断」看完整命令输出", id, cur, hint)
+}
+
+// APNDiag 是 APN 排障快照：每一行都是真机上跑出来的原文。
+type APNDiag struct {
+	Root         bool         `json:"root"`
+	Uid          string       `json:"uid"`
+	Numeric      string       `json:"numeric"`
+	SubID        int          `json:"sub_id"`
+	PreferRaw    string       `json:"prefer_raw"`
+	SettingsVal  string       `json:"settings_value"`
+	SimInfo      []string     `json:"sim_info"`
+	CarrierCount int          `json:"carrier_count"`
+	CarrierErr   string       `json:"carrier_err"`
+	DataState    string       `json:"data_state"`
+	Hints        []string     `json:"hints"`
+	Attempts     []APNAttempt `json:"attempts,omitempty"`
+}
+
+// DiagnoseAPN 收集 APN 切换所需的全部现场信息。
+func DiagnoseAPN() APNDiag {
+	d := APNDiag{}
+	idOut := strings.TrimSpace(runText("id", 4*time.Second))
+	d.Uid = firstLine(idOut)
+	d.Root = strings.Contains(idOut, "uid=0")
+	d.Numeric = strings.TrimSpace(runText("getprop gsm.operator.numeric", 4*time.Second))
+	if d.Numeric == "" {
+		d.Numeric = strings.TrimSpace(runText("getprop gsm.sim.operator.numeric", 4*time.Second))
+	}
+
+	d.SubID = currentSubID()
+
+	if res := runCmd("content query --uri content://telephony/carriers/preferapn", 6*time.Second); res.OK() {
+		d.PreferRaw = firstN(res.Out, 6)
+	} else {
+		d.PreferRaw = "查询失败：" + firstLine(res.Text())
+	}
+
+	if v := strings.TrimSpace(runText("settings get global preferred_apn", 4*time.Second)); v != "" {
+		d.SettingsVal = v
+	}
+
+	if res := runCmd("content query --uri content://telephony/siminfo --projection _id:sim_id:display_name:number", 6*time.Second); res.OK() {
+		d.SimInfo = splitLines(firstN(res.Out, 8))
+	}
+
+	list, errText := listAPNs()
+	d.CarrierCount = len(list)
+	d.CarrierErr = errText
+
+	if res := runCmd("dumpsys telephony.registry", 10*time.Second); res.OK() {
+		for _, line := range strings.Split(res.Out, "\n") {
+			trim := strings.TrimSpace(line)
+			if strings.HasPrefix(trim, "mDataConnectionState=") || strings.HasPrefix(trim, "mServiceState=") {
+				d.DataState = firstLine(trim)
+				break
+			}
+		}
+	}
+
+	switch {
+	case !d.Root:
+		d.Hints = append(d.Hints, "当前不是 root：content update 基本会被拒，请用模块或 su 启动 hotspotd")
+	case d.PreferRaw == "" || strings.Contains(d.PreferRaw, "Row: 0 _id=0") || strings.Contains(d.PreferRaw, "No result found"):
+		d.Hints = append(d.Hints, "preferapn 表是空的：先试 content insert 一条 apn_id，再重启数据")
+	}
+	if d.SettingsVal != "null" && d.SettingsVal != "" {
+		if cur := currentAPNID(); cur > 0 && atoiSafe(d.SettingsVal) != cur {
+			d.Hints = append(d.Hints, fmt.Sprintf("settings(=%s) 与 preferapn(=%d) 不一致：这台 ROM 可能只认其中一处", d.SettingsVal, cur))
+		}
+	}
+	if d.CarrierCount == 0 && d.CarrierErr != "" {
+		d.Hints = append(d.Hints, "carriers 列表读不到："+d.CarrierErr+"（双卡机要先按 mcc/mnc 过滤）")
+	}
+	if d.SubID > 0 {
+		d.Hints = append(d.Hints, fmt.Sprintf("检测到 subId=%d，切换会额外走 preferapn/subId 这条路径", d.SubID))
+	}
+	return d
+}
+
+// firstN 取前 n 行，避免把 provider 的整页输出塞进日志。
+func firstN(text string, n int) string {
+	lines := strings.Split(strings.TrimSpace(text), "\n")
+	if len(lines) > n {
+		lines = lines[:n]
+	}
+	return strings.Join(lines, "\n")
+}
+
+func splitLines(text string) []string {
+	out := []string{}
+	for _, line := range strings.Split(text, "\n") {
+		if t := strings.TrimSpace(line); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 // ---------------------------------------------------------------- 充电控制
@@ -860,18 +1030,36 @@ func (h *PhoneHub) ListAPN() ([]APN, string) {
 	return listAPNs()
 }
 
-// SwitchAPN 切换首选 APN。
-func (h *PhoneHub) SwitchAPN(id int) (string, error) {
+// SwitchAPN 切换首选 APN，返回逐条尝试记录方便排障。
+func (h *PhoneHub) SwitchAPN(id int) (string, []APNAttempt, error) {
 	if h.mock {
 		if id <= 0 {
-			return "", fmt.Errorf("APN id 不合法")
+			return "", nil, fmt.Errorf("APN id 不合法")
 		}
 		h.mu.Lock()
 		h.mockAPN = id
 		h.mu.Unlock()
-		return fmt.Sprintf("已切换 APN（id=%d，mock 模式不重启数据）", id), nil
+		return fmt.Sprintf("已切换 APN（id=%d，mock 模式不重启数据）", id), nil, nil
 	}
 	return switchAPN(id)
+}
+
+// DiagnoseAPN 供 /api/phone/apn/diag 使用。
+func (h *PhoneHub) DiagnoseAPN() APNDiag {
+	if h.mock {
+		return APNDiag{
+			Root:         true,
+			Uid:          "uid=0(root) gid=0(root)（mock）",
+			Numeric:      "46000",
+			SubID:        1,
+			PreferRaw:    "Row: 0 _id=1, apn_id=1, name=CMNET",
+			SettingsVal:  "1",
+			CarrierCount: 3,
+			DataState:    "mDataConnectionState=2(CONNECTED)",
+			Hints:        []string{"mock 模式：所有命令都是假数据，切到真机才有意义"},
+		}
+	}
+	return DiagnoseAPN()
 }
 
 // SetChargeGuard 保存并立即应用一次。

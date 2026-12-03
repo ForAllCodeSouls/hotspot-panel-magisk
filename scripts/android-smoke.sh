@@ -73,6 +73,20 @@ print("  电池 =", d.get("phone", {}).get("battery_pct"))
 '
 
 echo
+echo "[APN 诊断：在真机上跑一遍只读命令]"
+curl -s -b "$COOKIE" "$BASE/api/phone/apn/diag" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)["diag"]
+print("  root =", d["root"], "uid =", d["uid"])
+print("  subId =", d["sub_id"], "运营商 =", d["numeric"])
+print("  preferapn =", (d["prefer_raw"] or "（空）").replace("\n", " | ")[:120])
+print("  settings =", d["settings_value"] or "（空）")
+print("  carriers =", d["carrier_count"], "条", d["carrier_err"] or "")
+assert "prefer_raw" in d and "carrier_count" in d, "诊断结构缺字段"
+print("  PASS：诊断接口在设备上返回了完整结构")
+'
+
+echo
 echo "[整点报时：Go 侧探测 + 试听]"
 curl -s -b "$COOKIE" "$BASE/api/sound" | python3 -c '
 import json, sys

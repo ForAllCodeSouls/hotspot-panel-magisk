@@ -324,6 +324,7 @@
         if (document.activeElement !== toggle) toggle.checked = active === true;
 
         syncForm(cfg, cap);
+        renderSoftapSys(h.sys, cfg);
         syncAutomation(s, cfg);
 
         const up = s.upstream || {};
@@ -882,6 +883,92 @@
         }
     }
 
+    function bandToText(band) {
+        switch (String(band || '')) {
+            case '2': return '2.4 GHz';
+            case '5': return '5 GHz';
+            case '6': return '6 GHz';
+            default: return '';
+        }
+    }
+
+    function renderSoftapSys(sys, cfg) {
+        const el = $('sys-softap');
+        if (!el) return;
+        if (!sys) {
+            el.className = 'dim';
+            el.textContent = '系统实际：没读到 SoftApConfiguration（部分 ROM 的 dumpsys 格式不同）';
+            return;
+        }
+        const parts = [];
+        if (sys.ssid) parts.push(`SSID ${sys.ssid}`);
+        if (sys.band) parts.push(sys.band);
+        if (sys.security) parts.push(String(sys.security).toUpperCase());
+        parts.push(sys.has_password ? '有密码' : '无密码');
+        if (sys.channel) parts.push(`通道 ${sys.channel}`);
+        if (sys.max_clients) parts.push(`上限 ${sys.max_clients} 台`);
+        if (sys.hidden) parts.push('隐藏 SSID');
+
+        const diffs = [];
+        if (!cfg.ssid && sys.ssid) {
+            diffs.push('面板未设置 SSID');
+        } else if (cfg.ssid && sys.ssid && String(cfg.ssid) !== String(sys.ssid)) {
+            diffs.push('SSID');
+        }
+        const cfgBand = bandToText(cfg.band);
+        if (cfgBand && sys.band && cfgBand !== sys.band) diffs.push('频段');
+        if (cfg.security && sys.security) {
+            const norm = (v) => String(v).toLowerCase().replace('wpa2/wpa3', 'wpa2');
+            if (norm(cfg.security) !== norm(sys.security)) diffs.push('加密');
+        }
+
+        el.className = diffs.length ? 'dim warn-text' : 'dim';
+        el.textContent = `系统实际：${parts.join(' · ')}` +
+            (diffs.length ? `（与面板配置不一致：${diffs.join('、')}，保存一次才会写进系统）` : '');
+    }
+
+    function renderAPNAttempts(attempts) {
+        const box = $('apn-diag');
+        if (!box || !attempts || !attempts.length) return;
+        const lines = ['切换尝试：'];
+        attempts.forEach((a, i) => {
+            lines.push(`${i + 1}. ${a.strategy} → ${a.ok ? '成功' : '失败'}（退出码 ${a.code}）`);
+            if (a.output) lines.push(`   ${a.output}`);
+        });
+        box.hidden = false;
+        box.textContent = lines.join('\n');
+    }
+
+    async function diagAPN() {
+        const button = $('btn-apn-diag');
+        const box = $('apn-diag');
+        button.disabled = true;
+        try {
+            const data = await api('/api/phone/apn/diag');
+            const d = data.diag || {};
+            const lines = [
+                `root=${d.root ? '是' : '否'}  uid=${d.uid || '—'}`,
+                `运营商数值=${d.numeric || '—'}  subId=${d.sub_id || 0}`,
+                `preferapn：${d.prefer_raw || '（空）'}`,
+                `settings preferred_apn = ${d.settings_value || '（空）'}`,
+                `carriers：${d.carrier_count || 0} 条 ${d.carrier_err ? '（' + d.carrier_err + '）' : ''}`,
+                `数据连接：${d.data_state || '—'}`,
+            ];
+            if (d.sim_info && d.sim_info.length) lines.push(`siminfo：${d.sim_info.join(' | ')}`);
+            if (d.hints && d.hints.length) {
+                lines.push('建议：');
+                d.hints.forEach((h) => lines.push('· ' + h));
+            }
+            box.hidden = false;
+            box.textContent = lines.join('\n');
+        } catch (err) {
+            box.hidden = false;
+            box.textContent = '诊断失败：' + (err.message || '未知错误');
+        } finally {
+            button.disabled = false;
+        }
+    }
+
     async function switchAPN() {
         const id = Number($('apn-select').value);
         if (!id) {
@@ -896,6 +983,7 @@
             setTimeout(loadAPN, 1500);
         } catch (err) {
             toast('err', err.message);
+            renderAPNAttempts(err.payload && err.payload.attempts);
         } finally {
             button.disabled = false;
         }
@@ -1071,6 +1159,7 @@
         $('btn-alert-test').addEventListener('click', testNotify);
         $('btn-apn-switch').addEventListener('click', switchAPN);
         $('btn-apn-refresh').addEventListener('click', loadAPN);
+        $('btn-apn-diag').addEventListener('click', diagAPN);
         $('btn-charge-save').addEventListener('click', saveCharge);
         $('btn-chime-save').addEventListener('click', saveChime);
         $('btn-chime-test').addEventListener('click', testChime);

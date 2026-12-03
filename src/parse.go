@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"regexp"
 	"strconv"
 	"strings"
@@ -97,15 +99,29 @@ type Total struct {
 }
 
 type Hotspot struct {
-	Active   *bool  `json:"active"`
-	Iface    string `json:"iface"`
-	IP       string `json:"ip"`
-	SSID     string `json:"ssid"`
-	Band     string `json:"band"`
-	Security string `json:"security"`
-	Clients  int    `json:"clients"`
-	UptimeS  *int64 `json:"uptime_s"`
-	Total    Total  `json:"total"`
+	Active   *bool         `json:"active"`
+	Sys      *SoftapDetail `json:"sys"`
+	Iface    string        `json:"iface"`
+	IP       string        `json:"ip"`
+	SSID     string        `json:"ssid"`
+	Band     string        `json:"band"`
+	Security string        `json:"security"`
+	Clients  int           `json:"clients"`
+	UptimeS  *int64        `json:"uptime_s"`
+	Total    Total         `json:"total"`
+}
+
+// SoftapDetail 是从 dumpsys 里抠出来的「系统当前热点配置」。
+// 它和面板上的模块配置是两回事：模块写 config，系统按自己的表跑。
+type SoftapDetail struct {
+	SSID        string `json:"ssid"`
+	Band        string `json:"band"`
+	Security    string `json:"security"`
+	HasPass     bool   `json:"has_password"`
+	Hidden      bool   `json:"hidden"`
+	Channel     int    `json:"channel"`
+	MaxClients  int    `json:"max_clients"`
+	Fingerprint string `json:"fingerprint"` // 密码指纹：不落明文，但能看出系统侧密码变没变
 }
 
 type Client struct {
@@ -578,6 +594,82 @@ func parseSoftap(text string) (state string, ssid string, bandCode *int, iface s
 		iface = match[1]
 	}
 	return
+}
+
+var (
+	reSoftapBlock      = regexp.MustCompile(`(?s)SoftApConfiguration\s*\{`)
+	reSoftapQuotedSSID = regexp.MustCompile(`(?:ssid|mSsid|wifiSsid)=("([^"]*)"|([^,\s}]+))`)
+	reSoftapHidden     = regexp.MustCompile(`hidden=(true|false)`)
+	reSoftapChannel    = regexp.MustCompile(`channel=(\d+)`)
+	reSoftapMaxClients = regexp.MustCompile(`maxNumberOfClients=(\d+)`)
+	reSoftapPass       = regexp.MustCompile(`(?:passphrase|wpa2Passphrase|wpa3Passphrase)=([^,\s}]+)`)
+	reSoftapSecType    = regexp.MustCompile(`securityType=(\d+)`)
+)
+
+// parseSoftapDetail 从 dumpsys wifi/tethering 里抠出系统当前的 SoftAp 配置。
+// 找不到 SoftApConfiguration 段就返回 nil——这比返回一堆空字段更诚实。
+func parseSoftapDetail(text string) *SoftapDetail {
+	loc := reSoftapBlock.FindStringIndex(text)
+	if loc == nil {
+		return nil
+	}
+	body := text[loc[0]:]
+	// 截到配对的右括号附近即可，整段 dumpsys 太长没必要全扫
+	if close := strings.Index(body, "}"); close > 0 {
+		body = body[:close+1]
+	}
+	if len(body) > 4000 {
+		body = body[:4000]
+	}
+
+	d := &SoftapDetail{}
+	if m := reSoftapQuotedSSID.FindStringSubmatch(body); m != nil {
+		d.SSID = strings.TrimSpace(m[2])
+		if d.SSID == "" {
+			d.SSID = strings.TrimSpace(m[3])
+		}
+	}
+	if m := reSoftapBand.FindStringSubmatch(body); m != nil {
+		if v, ok := atoi(m[1]); ok {
+			d.Band = bandLabel(intPtr(v), nil)
+		}
+	}
+	if m := reSoftapHidden.FindStringSubmatch(body); m != nil {
+		d.Hidden = m[1] == "true"
+	}
+	if m := reSoftapChannel.FindStringSubmatch(body); m != nil {
+		d.Channel, _ = atoi(m[1])
+	}
+	if m := reSoftapMaxClients.FindStringSubmatch(body); m != nil {
+		d.MaxClients, _ = atoi(m[1])
+	}
+	if m := reSoftapPass.FindStringSubmatch(body); m != nil && m[1] != "" && m[1] != "null" {
+		d.HasPass = true
+		sum := sha256.Sum256([]byte(m[1]))
+		d.Fingerprint = hex.EncodeToString(sum[:4])
+	}
+	if m := reSoftapSecType.FindStringSubmatch(body); m != nil {
+		switch m[1] {
+		case "1":
+			d.Security = "wpa3"
+		case "2":
+			d.Security = "wpa3-sae-transition"
+		case "3":
+			d.Security = "owe"
+		}
+	}
+	if d.Security == "" {
+		switch {
+		case d.HasPass:
+			d.Security = "wpa2"
+		case body != "":
+			d.Security = "open"
+		}
+	}
+	if d.SSID == "" && d.Band == "" && d.Security == "" {
+		return nil
+	}
+	return d
 }
 
 func parseTetherState(text string) *bool {

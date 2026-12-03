@@ -67,6 +67,7 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("/api/log", a.auth(a.handleLog))
 	mux.HandleFunc("/api/phone", a.auth(a.handlePhone))
 	mux.HandleFunc("/api/phone/apn", a.auth(a.handlePhoneAPN))
+	mux.HandleFunc("/api/phone/apn/diag", a.auth(a.handleAPNDiag))
 	mux.HandleFunc("/api/phone/alerts", a.auth(a.handlePhoneAlerts))
 	mux.HandleFunc("/api/phone/charge", a.auth(a.handlePhoneCharge))
 	mux.HandleFunc("/api/phone/notify", a.auth(a.handlePhoneNotify))
@@ -654,13 +655,13 @@ func (a *API) handlePhoneAPN(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
 			return
 		}
-		output, err := a.svc.phone.SwitchAPN(body.ID)
+		output, attempts, err := a.svc.phone.SwitchAPN(body.ID)
 		if err != nil {
-			writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": err.Error()})
+			writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": err.Error(), "attempts": attempts})
 			return
 		}
 		a.svc.invalidateSnapshot()
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": output})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": output, "attempts": attempts})
 	default:
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 GET/POST"})
 	}
@@ -851,4 +852,17 @@ func (a *API) handleSoundSpeak(w http.ResponseWriter, r *http.Request) {
 		out["output"] = "已响一声提示音：" + text
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// handleAPNDiag：把 APN 切换用到的现场信息一次性回给面板。
+func (a *API) handleAPNDiag(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 GET"})
+		return
+	}
+	if a.svc.phone == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "手机信息还没就绪"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "diag": a.svc.phone.DiagnoseAPN()})
 }

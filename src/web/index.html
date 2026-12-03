@@ -64,6 +64,7 @@
                 <div class="card-title">热点配置</div>
                 <span class="card-note" id="cfg-note">修改会重建热点，连接会短暂中断</span>
             </div>
+            <div class="dim" id="sys-softap">系统实际：读取中…</div>
 
             <div class="field">
                 <label for="in-ssid">热点名称 SSID</label>
@@ -232,8 +233,10 @@
                     <div class="row">
                         <button class="btn" id="btn-apn-switch">切换到选中</button>
                         <button class="btn" id="btn-apn-refresh">重新读取</button>
+                        <button class="btn" id="btn-apn-diag">诊断</button>
                     </div>
                     <div class="dim" id="apn-note">—</div>
+                    <pre class="diag-box" id="apn-diag" hidden></pre>
                 </div>
 
                 <div class="phone-block">

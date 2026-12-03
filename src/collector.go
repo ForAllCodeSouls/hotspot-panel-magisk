@@ -181,6 +181,7 @@ func (c *Collector) CollectHotspot(iface, ifaceIP string, clientCount int) Hotsp
 		return runText("dumpsys wifi", 12*time.Second)
 	})
 	state, ssid, bandCode, apIface := parseSoftap(dump)
+	hot.Sys = parseSoftapDetail(dump)
 	if ssid != "" {
 		hot.SSID = ssid
 	}

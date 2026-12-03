@@ -87,6 +87,15 @@ func mockSnapshot(s *Service, now time.Time) map[string]any {
 		Security: s.cfg.Hotspot.Security,
 		Clients:  3,
 		UptimeS:  int64Ptr(uptime),
+		Sys: &SoftapDetail{
+			SSID:        ssid,
+			Band:        "2.4 GHz",
+			Security:    s.cfg.Hotspot.Security,
+			HasPass:     s.cfg.Hotspot.Password != "",
+			Channel:     6,
+			MaxClients:  8,
+			Fingerprint: "9f2c1a3b",
+		},
 		Total: Total{
 			RxBps:   int64Ptr(up),
 			TxBps:   int64Ptr(down),

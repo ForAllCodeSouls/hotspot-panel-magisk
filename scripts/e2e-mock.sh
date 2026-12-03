@@ -140,12 +140,20 @@ echo "[手机信息]"
 check "phone 出现在 state 里" "$(curl -s -b "$COOKIE" "$BASE/api/state" | jget 'int(d["phone"]["battery"]["level"]) > 0')" "True"
 check "mock 电量在 0~100" "$(curl -s -b "$COOKIE" "$BASE/api/phone" | jget '(0 < d["phone"]["battery"]["level"] <= 100)')" "True"
 check "mock 信号有 level" "$(curl -s -b "$COOKIE" "$BASE/api/phone" | jget 'd["phone"]["signal"]["level"] >= 0')" "True"
+check "状态里有系统热点配置" "$(curl -s -b "$COOKIE" "$BASE/api/state" | jget 'bool(d["hotspot"]["sys"])')" "True"
+check "系统热点 SSID 可读" "$(curl -s -b "$COOKIE" "$BASE/api/state" | jget 'len(d["hotspot"]["sys"]["ssid"]) > 0')" "True"
+check "系统热点频段可读" "$(curl -s -b "$COOKIE" "$BASE/api/state" | jget 'd["hotspot"]["sys"]["band"]')" "2.4 GHz"
+
 check "mock APN 有 3 条" "$(curl -s -b "$COOKIE" "$BASE/api/phone/apn" | jget 'len(d["list"])')" "3"
 check "默认当前 APN 是 1" "$(curl -s -b "$COOKIE" "$BASE/api/phone/apn" | jget 'next((a["id"] for a in d["list"] if a["current"]), 0)')" "1"
 
 curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"id":3}' "$BASE/api/phone/apn" >/dev/null
 check "切到 APN 3" "$(curl -s -b "$COOKIE" "$BASE/api/phone/apn" | jget 'next((a["id"] for a in d["list"] if a["current"]), 0)')" "3"
 check "非法 APN id 被拒" "$(curl -s -b "$COOKIE" -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"id":0}' "$BASE/api/phone/apn")" "409"
+
+check "APN 诊断接口可用" "$(curl -s -b "$COOKIE" "$BASE/api/phone/apn/diag" | jget 'd["diag"]["root"]')" "True"
+check "诊断带 preferapn 原文" "$(curl -s -b "$COOKIE" "$BASE/api/phone/apn/diag" | jget '"Row:" in d["diag"]["prefer_raw"]')" "True"
+check "诊断带一条建议" "$(curl -s -b "$COOKIE" "$BASE/api/phone/apn/diag" | jget 'len(d["diag"]["hints"]) > 0')" "True"
 
 curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json'     -d '{"enabled":true,"warn":25,"critical":12,"emergency":4,"renotify_min":10}' "$BASE/api/phone/alerts" >/dev/null
 check "告警阈值落到 config" "$(cfg 'c["phone_alerts"]["warn"]')" "25"

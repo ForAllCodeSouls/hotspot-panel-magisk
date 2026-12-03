@@ -252,7 +252,7 @@ func TestPhoneHubMock(t *testing.T) {
 		t.Errorf("mock 默认 APN 应为 1，实际 %d", cur)
 	}
 
-	if _, err := hub.SwitchAPN(3); err != nil {
+	if _, _, err := hub.SwitchAPN(3); err != nil {
 		t.Fatalf("mock 切换 APN 失败：%v", err)
 	}
 	list2, _ := hub.ListAPN()
@@ -262,7 +262,58 @@ func TestPhoneHubMock(t *testing.T) {
 		}
 	}
 
-	if _, err := hub.SwitchAPN(0); err == nil {
+	if _, _, err := hub.SwitchAPN(0); err == nil {
 		t.Error("APN id 0 应被拒绝")
+	}
+}
+
+func TestParseSoftapDetail(t *testing.T) {
+	dump := `
+WifiService:
+  mSoftApState: 13 (ENABLED)
+  SoftApConfiguration{ssid="Pixel_AP", bssid=02:00:00:00:00:00, band=2, channel=149,
+    hidden=false, maxNumberOfClients=8, passphrase=12345678, securityType=0}
+`
+	d := parseSoftapDetail(dump)
+	if d == nil {
+		t.Fatal("应该解析出 SoftAp 配置")
+	}
+	if d.SSID != "Pixel_AP" {
+		t.Errorf("SSID = %q", d.SSID)
+	}
+	if d.Band != "5 GHz" {
+		t.Errorf("band=2 应映射到 5 GHz，实际 %q", d.Band)
+	}
+	if !d.HasPass {
+		t.Error("有 passphrase 时 HasPass 应为 true")
+	}
+	if d.Security != "wpa2" {
+		t.Errorf("security = %q", d.Security)
+	}
+	if d.Channel != 149 || d.MaxClients != 8 {
+		t.Errorf("channel=%d max=%d", d.Channel, d.MaxClients)
+	}
+	if d.Fingerprint == "" {
+		t.Error("应该算出密码指纹")
+	}
+
+	if parseSoftapDetail("WifiService:\n  mWifiState: 3\n") != nil {
+		t.Fatal("没有 SoftApConfiguration 段时应返回 nil")
+	}
+
+	open := parseSoftapDetail(`SoftApConfiguration{ssid=OpenAP, band=1, channel=6}`)
+	if open == nil || open.Security != "open" {
+		t.Fatalf("无密码热点应识别为 open，实际 %+v", open)
+	}
+}
+
+func TestDiagnoseAPNMock(t *testing.T) {
+	h := &PhoneHub{mock: true}
+	d := h.DiagnoseAPN()
+	if !d.Root || d.CarrierCount == 0 {
+		t.Fatalf("mock 诊断数据不全：%+v", d)
+	}
+	if len(d.Hints) == 0 {
+		t.Fatal("mock 诊断应带一条说明")
 	}
 }
