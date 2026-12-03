@@ -37,6 +37,10 @@
 | 定时关闭热点 | 进程内定时器到点调 `stop-softap`，面板倒计时 | 面板重启会丢失该计划 |
 | 手机状态 | `dumpsys battery`、`/proc/meminfo`、`/proc/loadavg`、`thermal_zone`、`cpufreq` | — |
 | 上行网络 | `cmd wifi status` / `dumpsys wifi`（WiFi 中继）、`gsm.network.type`（蜂窝） | — |
+| 电量分级告警 | 后台 30 秒采样 `dumpsys battery`，按偏低/很低/告急三档分级推系统通知 | `cmd notification post` |
+| 移动信号 | `dumpsys telephony.registry` 解 LTE 段 RSRP/RSRQ/SINR + `getprop` 运营商与制式 | — |
+| APN 查看与切换 | `content query/update` 只对本机 PLMN 操作，切完 `svc data disable/enable` 生效 | Android 10+ 限制跨运营商查询 |
+| 充电保护 | 自动探测可写的停充节点，到上限写停、降到下限恢复 | 需要内核暴露 `charging_enabled` 等节点 |
 
 能力探测在启动时跑一次，拿不到的能力会在面板里置灰，不会假装成功。真机上排查优先用面板的「导出诊断」，里面带着每一项的原始报错。
 
@@ -82,10 +86,30 @@
 | `global_limit` | 上次「应用到全部」的值，仅用于面板回填 |
 | `names` | 按 MAC 的备注名（最长 24 字），只影响显示 |
 | `blocked` | 封禁的 MAC 列表，重启后自动重放 |
+| `phone_alerts` | `enabled` / `warn` / `critical` / `emergency` / `renotify_min`，默认 开、30、15、5、15 |
+| `charge_guard` | `enabled` / `stop_at` / `resume_at`，默认 关、80、75；恢复下限必须低于停止上限 |
 
 ---
 
-## 五、Magisk 操作按钮与一次性动作
+## 五、手机信息与智能控制
+
+面板里的「手机信息与智能控制」卡把手机自身状态接进来，不需要装任何 App：
+
+![手机信息卡](docs/phone-card.png)
+
+**电量分级告警。** 后台每 30 秒读一次电量，按三档判定：偏低（默认 30%）、很低（15%）、告急（5%）。跨档立即发通知，同档按「重复提醒间隔」再发一次，告急档间隔自动压缩到不超过 5 分钟；电量回到正常档会补一条恢复通知，不会一直刷屏。通知走 `cmd notification post -S bigtext`，模块和 App 都不需要常驻通知通道。
+
+**移动信号。** 从 `dumpsys telephony.registry` 的 `mSignalStrength` 行解 LTE 段，面板显示 5 格信号条和 RSRP/RSRQ/SINR 原始值，配个运营商、制式、数据连接状态、SIM 状态。解析时先定位 `mLte=` 段再匹配，否则会先命中同一行里 CDMA 的空值。
+
+**APN 查看与切换。** 只查当前 PLMN（从 `getprop gsm.operator.numeric` 拆 mcc/mnc）下的 APN，这是 Android 10+ 的硬限制：跨运营商查不到，硬查会返回空。切换用 `content update` 改 `preferapn`，然后 `svc data disable/enable` 让配置真正生效，否则只改记录不改行为。
+
+**充电保护。** 停充的方式各家 ROM 不一样，所以启动时依次探测 `charging_enabled`（0=停）、`input_suspend`（1=停）、`batt_slate_mode`、`charge_disable` 四个候选节点，探测时读写回原值验证真的可写，不改实际状态。到上限写停充值、降到下限恢复，当前有没有被停记在状态里给面板显示。一个可写节点都探测不到时面板直接显示「本机没有可写的停充节点」，不会假装生效。
+
+接口：`GET /api/phone`（电量/信号/告警状态）、`GET|POST /api/phone/apn`（列表与 `{"id":n}` 切换）、`POST /api/phone/alerts`、`POST /api/phone/charge`、`POST /api/phone/notify`（测试通知）。采集带 3 秒缓存，`/api/state` 每秒推送不会把 dumpsys 拉爆。
+
+---
+
+## 六、Magisk 操作按钮与一次性动作
 
 点「操作」默认只打印状态（进程、地址、口令、接口、在线数）。
 
@@ -103,7 +127,7 @@ echo off     > /data/adb/hotspot-panel/action   # 关热点
 
 ---
 
-## 六、自动化与排错工具
+## 七、自动化与排错工具
 
 **一键全局限速**：热点配置卡底部填上下行（kbps），点「应用到全部」。对当前所有在线设备生效，之后新接入的设备也会自动继承这组值。两个都填 0 = 取消全部限速。
 
@@ -127,7 +151,7 @@ echo off     > /data/adb/hotspot-panel/action   # 关热点
 
 ---
 
-## 七、排错
+## 八、排错
 
 **面板打不开**
 
@@ -166,7 +190,7 @@ echo off     > /data/adb/hotspot-panel/action   # 关热点
 
 ---
 
-## 八、安全说明
+## 九、安全说明
 
 - 面板只监听局域网，**不要**把 8080 映射到公网
 - 无 TLS，同网段可被嗅探；口令只用于挡误入和简单防护
@@ -175,7 +199,7 @@ echo off     > /data/adb/hotspot-panel/action   # 关热点
 
 ---
 
-## 九、后续（App 版）
+## 十、后续（App 版）
 
 当前只交付 Magisk 模块。下一阶段 App 版计划：
 
@@ -201,7 +225,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm  GOARM=7 go build -trimpath -ldflags="-s -w"
 
 ---
 
-## 十、v1.2.0 修掉的缺陷
+## 十一、v1.2.0 修掉的缺陷
 
 这一版没加新功能，专门处理「用久了才会炸」的问题。
 
@@ -235,7 +259,7 @@ go test -race -count=1 ./...        # 7 组用例，含并发读写与定时计�
 
 ---
 
-## 十一、用 GitHub Actions 自测（不接手机能测到哪一步）
+## 十二、用 GitHub Actions 自测（不接手机能测到哪一步）
 
 CI 能替掉一部分真机验证，但不是全部。分三层看：
 

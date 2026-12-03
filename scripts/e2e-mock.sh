@@ -136,6 +136,28 @@ check "手动关热点撤销计划" "$(curl -s -b "$COOKIE" "$BASE/api/state" | 
 check "关闭后热点状态为关" "$(curl -s -b "$COOKIE" "$BASE/api/state" | jget 'd["hotspot"]["active"]')" "False"
 
 echo
+echo "[手机信息]"
+check "phone 出现在 state 里" "$(curl -s -b "$COOKIE" "$BASE/api/state" | jget 'int(d["phone"]["battery"]["level"]) > 0')" "True"
+check "mock 电量在 0~100" "$(curl -s -b "$COOKIE" "$BASE/api/phone" | jget '(0 < d["phone"]["battery"]["level"] <= 100)')" "True"
+check "mock 信号有 level" "$(curl -s -b "$COOKIE" "$BASE/api/phone" | jget 'd["phone"]["signal"]["level"] >= 0')" "True"
+check "mock APN 有 3 条" "$(curl -s -b "$COOKIE" "$BASE/api/phone/apn" | jget 'len(d["list"])')" "3"
+check "默认当前 APN 是 1" "$(curl -s -b "$COOKIE" "$BASE/api/phone/apn" | jget 'next((a["id"] for a in d["list"] if a["current"]), 0)')" "1"
+
+curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"id":3}' "$BASE/api/phone/apn" >/dev/null
+check "切到 APN 3" "$(curl -s -b "$COOKIE" "$BASE/api/phone/apn" | jget 'next((a["id"] for a in d["list"] if a["current"]), 0)')" "3"
+check "非法 APN id 被拒" "$(curl -s -b "$COOKIE" -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"id":0}' "$BASE/api/phone/apn")" "409"
+
+curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json'     -d '{"enabled":true,"warn":25,"critical":12,"emergency":4,"renotify_min":10}' "$BASE/api/phone/alerts" >/dev/null
+check "告警阈值落到 config" "$(cfg 'c["phone_alerts"]["warn"]')" "25"
+check "阈值倒挂被拒" "$(curl -s -b "$COOKIE" -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"enabled":true,"warn":10,"critical":20,"emergency":4,"renotify_min":10}' "$BASE/api/phone/alerts")" "400"
+
+curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json'     -d '{"enabled":true,"stop_at":80,"resume_at":75}' "$BASE/api/phone/charge" >/dev/null
+check "充电保护落盘" "$(cfg 'c["charge_guard"]["stop_at"]')" "80"
+check "恢复下限高于停止上限被拒" "$(curl -s -b "$COOKIE" -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"enabled":true,"stop_at":80,"resume_at":90}' "$BASE/api/phone/charge")" "400"
+check "mock 下测试通知不报错" "$(curl -s -b "$COOKIE" -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' "$BASE/api/phone/notify")" "200"
+
+
+echo
 echo "[进程存活]"
 if kill -0 "$PID" 2>/dev/null; then ok "全部请求后进程仍存活"; else bad "进程已退出"; fi
 

@@ -179,5 +179,8 @@ func mockSnapshot(s *Service, now time.Time) map[string]any {
 	state["upstream"] = upstream
 	state["clients"] = clients
 	state["chart"] = map[string]any{"rx": chartRx, "tx": chartTx, "n": chartN}
+	if s.phone != nil {
+		state["phone"] = s.phone.Snapshot(s.cfg)
+	}
 	return state
 }

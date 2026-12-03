@@ -25,6 +25,22 @@ type LimitSpec struct {
 	UpKbps   int `json:"up_kbps"`
 }
 
+// PhoneAlerts 是电量分级告警参数。
+type PhoneAlerts struct {
+	Enabled     bool `json:"enabled"`
+	Warn        int  `json:"warn"`         // 低于等于该值算"偏低"
+	Critical    int  `json:"critical"`     // 低于等于该值算"很低"
+	Emergency   int  `json:"emergency"`    // 低于等于该值算"告急"
+	RenotifyMin int  `json:"renotify_min"` // 同档重复提醒间隔（分钟），告急档最多 5 分钟
+}
+
+// ChargeGuard 是充电保护（到上限停充，低于下限恢复）。
+type ChargeGuard struct {
+	Enabled  bool `json:"enabled"`
+	StopAt   int  `json:"stop_at"`
+	ResumeAt int  `json:"resume_at"`
+}
+
 type Config struct {
 	PanelPassword string               `json:"panel_password"`
 	PanelSecret   string               `json:"panel_secret"`
@@ -37,6 +53,8 @@ type Config struct {
 	GlobalLimit   LimitSpec            `json:"global_limit"`
 	Names         map[string]string    `json:"names"`
 	Blocked       []string             `json:"blocked"`
+	PhoneAlerts   PhoneAlerts          `json:"phone_alerts"`
+	ChargeGuard   ChargeGuard          `json:"charge_guard"`
 	Version       string               `json:"version"`
 
 	path string
@@ -74,6 +92,8 @@ func newDefaultConfig(path string) *Config {
 		Limits:      map[string]LimitSpec{},
 		Names:       map[string]string{},
 		Blocked:     []string{},
+		PhoneAlerts: PhoneAlerts{Enabled: true, Warn: 30, Critical: 15, Emergency: 5, RenotifyMin: 15},
+		ChargeGuard: ChargeGuard{Enabled: false, StopAt: 80, ResumeAt: 75},
 		Version:     Version,
 		path:        path,
 	}
@@ -115,6 +135,30 @@ func LoadConfig(path string) *Config {
 	}
 	if c.Blocked == nil {
 		c.Blocked = []string{}
+	}
+	if c.PhoneAlerts.Warn <= 0 || c.PhoneAlerts.Warn > 100 {
+		c.PhoneAlerts.Warn = 30
+	}
+	if c.PhoneAlerts.Critical <= 0 || c.PhoneAlerts.Critical >= c.PhoneAlerts.Warn {
+		c.PhoneAlerts.Critical = c.PhoneAlerts.Warn - 15
+		if c.PhoneAlerts.Critical < 1 {
+			c.PhoneAlerts.Critical = 15
+		}
+	}
+	if c.PhoneAlerts.Emergency < 0 || c.PhoneAlerts.Emergency >= c.PhoneAlerts.Critical {
+		c.PhoneAlerts.Emergency = c.PhoneAlerts.Critical - 10
+		if c.PhoneAlerts.Emergency < 1 {
+			c.PhoneAlerts.Emergency = 5
+		}
+	}
+	if c.PhoneAlerts.RenotifyMin <= 0 {
+		c.PhoneAlerts.RenotifyMin = 15
+	}
+	if c.ChargeGuard.StopAt < 20 || c.ChargeGuard.StopAt > 100 {
+		c.ChargeGuard.StopAt = 80
+	}
+	if c.ChargeGuard.ResumeAt < 10 || c.ChargeGuard.ResumeAt >= c.ChargeGuard.StopAt {
+		c.ChargeGuard.ResumeAt = c.ChargeGuard.StopAt - 5
 	}
 	c.Version = Version
 	_ = c.Save()
@@ -257,4 +301,30 @@ func (c *Config) SetGlobalLimitSpec(spec LimitSpec) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.GlobalLimit = spec
+}
+
+func (c *Config) PhoneAlertsCopy() PhoneAlerts {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.PhoneAlerts
+}
+
+func (c *Config) SetPhoneAlerts(a PhoneAlerts) {
+	c.mu.Lock()
+	c.PhoneAlerts = a
+	c.mu.Unlock()
+	_ = c.Save()
+}
+
+func (c *Config) ChargeGuardCopy() ChargeGuard {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.ChargeGuard
+}
+
+func (c *Config) SetChargeGuard(g ChargeGuard) {
+	c.mu.Lock()
+	c.ChargeGuard = g
+	c.mu.Unlock()
+	_ = c.Save()
 }

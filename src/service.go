@@ -44,6 +44,8 @@ type Service struct {
 	seenPruned time.Time
 	mockActive bool
 
+	phone *PhoneHub
+
 	stopMu      sync.Mutex
 	autoStopAt  time.Time
 	autoStopJob *time.Timer
@@ -81,7 +83,9 @@ func NewService(cfg *Config, mock bool) *Service {
 	if !mock {
 		s.col = NewCollector()
 	}
+	s.phone = NewPhoneHub(mock)
 	go s.qosWorker()
+	go s.phoneLoop()
 	return s
 }
 
@@ -165,6 +169,9 @@ func (s *Service) build() map[string]any {
 	state["upstream"] = up
 	state["clients"] = clients
 	state["chart"] = chart
+	if s.phone != nil {
+		state["phone"] = s.phone.Snapshot(s.cfg)
+	}
 	return state
 }
 
@@ -905,4 +912,18 @@ func maskPassword(password string) string {
 		return "**"
 	}
 	return string(runes[0]) + strings.Repeat("*", len(runes)-2) + string(runes[len(runes)-1])
+}
+
+// phoneLoop 每 30 秒看一次电量：执行充电保护，并按分级阈值决定要不要发通知。
+func (s *Service) phoneLoop() {
+	if s.phone == nil {
+		return
+	}
+	// 启动后先等一轮，避免开机时 dumpsys 还没就绪
+	time.Sleep(10 * time.Second)
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for range ticker.C {
+		s.phone.Tick(s.cfg)
+	}
 }

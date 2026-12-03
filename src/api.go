@@ -65,6 +65,11 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("/api/module", a.auth(a.handleModule))
 	mux.HandleFunc("/api/module/restart", a.auth(a.handleModuleRestart))
 	mux.HandleFunc("/api/log", a.auth(a.handleLog))
+	mux.HandleFunc("/api/phone", a.auth(a.handlePhone))
+	mux.HandleFunc("/api/phone/apn", a.auth(a.handlePhoneAPN))
+	mux.HandleFunc("/api/phone/alerts", a.auth(a.handlePhoneAlerts))
+	mux.HandleFunc("/api/phone/charge", a.auth(a.handlePhoneCharge))
+	mux.HandleFunc("/api/phone/notify", a.auth(a.handlePhoneNotify))
 	return mux
 }
 
@@ -602,4 +607,142 @@ func (a *API) handleLog(w http.ResponseWriter, r *http.Request) {
 		split = split[len(split)-lines:]
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "lines": split})
+}
+
+// ---------------------------------------------------------------- phone
+
+func (a *API) handlePhone(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 GET"})
+		return
+	}
+	if a.svc.phone == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "phone": map[string]any{}})
+		return
+	}
+	data := a.svc.phone.Refresh(a.svc.cfg)
+	apns, apnErr := a.svc.phone.ListAPN()
+	out := map[string]any{
+		"ok":    true,
+		"phone": data,
+		"apn": map[string]any{
+			"list":  apns,
+			"error": apnErr,
+		},
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (a *API) handlePhoneAPN(w http.ResponseWriter, r *http.Request) {
+	if a.svc.phone == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "手机信息还没就绪"})
+		return
+	}
+
+	switch r.Method {
+	case http.MethodGet:
+		list, errText := a.svc.phone.ListAPN()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "list": list, "error": errText})
+	case http.MethodPost:
+		var body struct {
+			ID int `json:"id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
+			return
+		}
+		output, err := a.svc.phone.SwitchAPN(body.ID)
+		if err != nil {
+			writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		a.svc.invalidateSnapshot()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": output})
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 GET/POST"})
+	}
+}
+
+func (a *API) handlePhoneAlerts(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
+		return
+	}
+	var body PhoneAlerts
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
+		return
+	}
+	if body.Enabled {
+		if body.Warn <= 0 || body.Warn > 100 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "偏低阈值应在 1~100 之间"})
+			return
+		}
+		if body.Critical <= 0 || body.Critical >= body.Warn {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "很低阈值要小于偏低阈值"})
+			return
+		}
+		if body.Emergency < 0 || body.Emergency >= body.Critical {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "告急阈值要小于很低阈值"})
+			return
+		}
+		if body.RenotifyMin <= 0 || body.RenotifyMin > 720 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "重复提醒间隔应在 1~720 分钟"})
+			return
+		}
+	}
+	a.svc.cfg.SetPhoneAlerts(body)
+	a.svc.invalidateSnapshot()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": "告警阈值已保存"})
+}
+
+func (a *API) handlePhoneCharge(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
+		return
+	}
+	if a.svc.phone == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "手机信息还没就绪"})
+		return
+	}
+	var body struct {
+		Enabled  bool `json:"enabled"`
+		StopAt   int  `json:"stop_at"`
+		ResumeAt int  `json:"resume_at"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
+		return
+	}
+	if body.Enabled && a.svc.phone.chargeNodePath() == "" {
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "本机没有可写的停充节点，充电保护用不了"})
+		return
+	}
+	if err := a.svc.phone.SetChargeGuard(a.svc.cfg, body.Enabled, body.StopAt, body.ResumeAt); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	a.svc.invalidateSnapshot()
+	msg := "充电保护已关闭"
+	if body.Enabled {
+		msg = fmt.Sprintf("充电保护已开启：%d%% 停充，降到 %d%% 恢复", body.StopAt, body.ResumeAt)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": msg})
+}
+
+func (a *API) handlePhoneNotify(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
+		return
+	}
+	if a.svc.phone == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "手机信息还没就绪"})
+		return
+	}
+	msg, err := a.svc.phone.TestNotify(a.svc.cfg.PhoneAlertsCopy())
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": msg})
 }

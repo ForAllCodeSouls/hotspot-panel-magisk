@@ -151,6 +151,7 @@
         $('app-view').classList.remove('hidden');
         connect();
         loadModule();
+        loadAPN();
         api('/api/state').then(render).catch(() => {});
     }
 
@@ -271,6 +272,8 @@
         const cap = capsObj.capabilities || {};
 
         if (!s.ready) return;
+
+        renderPhone(s.phone);
 
         $('chip-device').textContent = deviceLabel(d.brand, d.model);
         if (capsObj.level === 'root') {
@@ -755,6 +758,166 @@
         modalMac = null;
     }
 
+    // ------------------------------------------------------------ phone
+
+    let phoneFormReady = false;
+
+    function renderPhone(p) {
+        if (!p) return;
+        const b = p.battery || {};
+        const sig = p.signal || {};
+        const charge = p.charge || {};
+        const alerts = p.alerts || {};
+        const level = p.alert_level || 'ok';
+
+        const levelText = { ok: '正常', low: '偏低', critical: '很低', emergency: '告急' }[level] || '正常';
+        $('phone-level').textContent = b.ok ? `当前 ${b.level}% · ${levelText}` : (b.error || '读取失败');
+        $('phone-level').className = 'dim' + (level === 'emergency' ? ' danger' : level === 'critical' ? ' warn' : '');
+
+        $('phone-note').textContent = b.ok
+            ? `${b.status_text || '—'} · ${b.temp_c ? b.temp_c.toFixed(1) + '℃' : '—'} · ${b.plugged === 'none' ? '未充电' : '供电：' + b.plugged}`
+            : (b.error || '电量读取失败');
+
+        // 告警表单只在第一次或未改动时回填，避免用户正在输入被 SSE 覆盖
+        if (!phoneFormReady) {
+            $('alert-enabled').checked = alerts.enabled !== false;
+            $('alert-warn').value = alerts.warn || 30;
+            $('alert-critical').value = alerts.critical || 15;
+            $('alert-emergency').value = alerts.emergency != null ? alerts.emergency : 5;
+            $('alert-renotify').value = alerts.renotify_min || 15;
+            $('charge-enabled').checked = charge.enabled === true;
+            $('charge-stop').value = charge.stop_at || 80;
+            $('charge-resume').value = charge.resume_at || 75;
+            phoneFormReady = true;
+        }
+
+        const log = (p.alert_log || []).slice(-6).reverse().join('\n');
+        $('alert-log').textContent = log || '暂无告警记录';
+
+        // 信号
+        const bars = $('signal-bars');
+        let barHtml = '';
+        for (let i = 0; i < 5; i += 1) {
+            const on = Number(sig.level) >= i + 1 ? ' on' : '';
+            barHtml += `<i class="signal-bar${on}"></i>`;
+        }
+        bars.innerHTML = barHtml;
+        $('signal-level').textContent = sig.ok ? `${sig.level}/4` : '—';
+        const kv = [];
+        const row = (k, v) => kv.push(`<div class="kv-row"><span>${k}</span><b>${v}</b></div>`);
+        if (sig.operator) row('运营商', esc(sig.operator));
+        if (sig.network_type) row('网络', esc(sig.network_type));
+        if (sig.rsrp != null && sig.rsrp < 0) row('RSRP', `${sig.rsrp} dBm`);
+        if (sig.rsrq != null && sig.rsrq < 0) row('RSRQ', `${sig.rsrq} dB`);
+        if (sig.sinr != null && sig.sinr > 0) row('SINR', `${sig.sinr} dB`);
+        if (sig.sim_state) row('SIM', esc(sig.sim_state));
+        if (sig.data_state) row('数据', esc(sig.data_state));
+        $('signal-kv').innerHTML = kv.length ? kv.join('') : `<span class="dim">${esc(sig.error || '没有读到移动网络信息')}</span>`;
+
+        // 充电保护
+        if (charge.node) {
+            const stateText = charge.stopped ? '当前已停充' : '未停充';
+            $('charge-note').textContent = `${charge.node} · ${stateText}`;
+        } else {
+            $('charge-note').textContent = charge.hint || '本机没有可写的停充节点';
+        }
+    }
+
+    async function loadAPN() {
+        const select = $('apn-select');
+        if (!select) return;
+        try {
+            const data = await api('/api/phone/apn');
+            const list = data.list || [];
+            if (data.error) {
+                $('apn-note').textContent = data.error;
+            } else {
+                $('apn-note').textContent = `共 ${list.length} 条，当前：${(list.find((x) => x.current) || {}).name || '未知'}`;
+            }
+            if (!list.length) {
+                select.innerHTML = '<option value="0">没有可用的 APN</option>';
+                return;
+            }
+            select.innerHTML = list.map((a) => {
+                const label = `${a.name || a.apn}${a.type ? ' · ' + a.type : ''}${a.current ? '（当前）' : ''}`;
+                return `<option value="${a.id}"${a.current ? ' selected' : ''}>${esc(label)}</option>`;
+            }).join('');
+        } catch (err) {
+            $('apn-note').textContent = err.message || '读取 APN 失败';
+        }
+    }
+
+    async function saveAlerts() {
+        const body = {
+            enabled: $('alert-enabled').checked,
+            warn: Number($('alert-warn').value) || 30,
+            critical: Number($('alert-critical').value) || 15,
+            emergency: Number($('alert-emergency').value) || 5,
+            renotify_min: Number($('alert-renotify').value) || 15,
+        };
+        const button = $('btn-alert-save');
+        button.disabled = true;
+        try {
+            const data = await api('/api/phone/alerts', { method: 'POST', body: JSON.stringify(body) });
+            toast('ok', data.output || '已保存');
+        } catch (err) {
+            toast('err', err.message);
+        } finally {
+            button.disabled = false;
+        }
+    }
+
+    async function testNotify() {
+        const button = $('btn-alert-test');
+        button.disabled = true;
+        try {
+            const data = await api('/api/phone/notify', { method: 'POST', body: '{}' });
+            toast('ok', data.output || '已发送');
+        } catch (err) {
+            toast('err', err.message);
+        } finally {
+            button.disabled = false;
+        }
+    }
+
+    async function switchAPN() {
+        const id = Number($('apn-select').value);
+        if (!id) {
+            toast('err', '先选一条 APN');
+            return;
+        }
+        const button = $('btn-apn-switch');
+        button.disabled = true;
+        try {
+            const data = await api('/api/phone/apn', { method: 'POST', body: JSON.stringify({ id }) });
+            toast('ok', data.output || '已切换');
+            setTimeout(loadAPN, 1500);
+        } catch (err) {
+            toast('err', err.message);
+        } finally {
+            button.disabled = false;
+        }
+    }
+
+    async function saveCharge() {
+        const body = {
+            enabled: $('charge-enabled').checked,
+            stop_at: Number($('charge-stop').value) || 80,
+            resume_at: Number($('charge-resume').value) || 75,
+        };
+        const button = $('btn-charge-save');
+        button.disabled = true;
+        try {
+            const data = await api('/api/phone/charge', { method: 'POST', body: JSON.stringify(body) });
+            toast('ok', data.output || '已保存');
+            phoneFormReady = false;
+        } catch (err) {
+            toast('err', err.message);
+        } finally {
+            button.disabled = false;
+        }
+    }
+
     // ------------------------------------------------------------ events
 
     function bind() {
@@ -771,6 +934,11 @@
         });
 
         $('btn-restart-svc').addEventListener('click', restartPanel);
+        $('btn-alert-save').addEventListener('click', saveAlerts);
+        $('btn-alert-test').addEventListener('click', testNotify);
+        $('btn-apn-switch').addEventListener('click', switchAPN);
+        $('btn-apn-refresh').addEventListener('click', loadAPN);
+        $('btn-charge-save').addEventListener('click', saveCharge);
         $('btn-restart-panel').addEventListener('click', restartPanel);
         $('btn-view-log').addEventListener('click', loadLog);
         $('btn-diag').addEventListener('click', () => {

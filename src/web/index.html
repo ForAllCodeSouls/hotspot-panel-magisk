@@ -192,6 +192,63 @@
             </div>
         </article>
 
+        <article class="card span-12" id="phone-card">
+            <div class="card-head">
+                <div class="card-title">手机信息与智能控制</div>
+                <span class="card-note" id="phone-note">—</span>
+            </div>
+
+            <div class="phone-grid">
+                <div class="phone-block">
+                    <div class="phone-block-title">电量分级告警 <span class="dim" id="phone-level">—</span></div>
+                    <label class="check-row"><input type="checkbox" id="alert-enabled"><span>电量低时推系统通知</span></label>
+                    <div class="row">
+                        <div class="field"><label>偏低（%）</label><input id="alert-warn" type="number" min="1" max="100"></div>
+                        <div class="field"><label>很低（%）</label><input id="alert-critical" type="number" min="1" max="100"></div>
+                        <div class="field"><label>告急（%）</label><input id="alert-emergency" type="number" min="0" max="100"></div>
+                    </div>
+                    <div class="row">
+                        <div class="field grow"><label>同档重复提醒（分钟）</label><input id="alert-renotify" type="number" min="1" max="720"></div>
+                        <button class="btn" id="btn-alert-save">保存</button>
+                        <button class="btn" id="btn-alert-test">测试通知</button>
+                    </div>
+                    <div class="alert-log" id="alert-log">—</div>
+                </div>
+
+                <div class="phone-block">
+                    <div class="phone-block-title">移动信号</div>
+                    <div class="signal-row">
+                        <div class="signal-bars" id="signal-bars"></div>
+                        <b id="signal-level">—</b>
+                    </div>
+                    <div class="kv" id="signal-kv"></div>
+                </div>
+
+                <div class="phone-block">
+                    <div class="phone-block-title">APN</div>
+                    <div class="row">
+                        <select id="apn-select"></select>
+                    </div>
+                    <div class="row">
+                        <button class="btn" id="btn-apn-switch">切换到选中</button>
+                        <button class="btn" id="btn-apn-refresh">重新读取</button>
+                    </div>
+                    <div class="dim" id="apn-note">—</div>
+                </div>
+
+                <div class="phone-block">
+                    <div class="phone-block-title">充电保护</div>
+                    <label class="check-row"><input type="checkbox" id="charge-enabled"><span>到上限自动停止充电</span></label>
+                    <div class="row">
+                        <div class="field"><label>停止（%）</label><input id="charge-stop" type="number" min="20" max="100"></div>
+                        <div class="field"><label>恢复（%）</label><input id="charge-resume" type="number" min="10" max="99"></div>
+                        <button class="btn" id="btn-charge-save">保存</button>
+                    </div>
+                    <div class="dim" id="charge-note">—</div>
+                </div>
+            </div>
+        </article>
+
         <article class="card span-7">
             <div class="card-head">
                 <div class="card-title">已连接设备</div>

@@ -1268,3 +1268,106 @@ canvas {
         gap: 10px;
     }
 }
+
+/* ---------------------------------------------------------- 手机信息卡 */
+
+.phone-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+}
+
+.phone-block {
+    border: 1px solid var(--line, rgba(255, 255, 255, .08));
+    border-radius: 12px;
+    padding: 12px;
+    background: rgba(255, 255, 255, .02);
+}
+
+.phone-block-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-weight: 600;
+    margin-bottom: 8px;
+    font-size: 13px;
+}
+
+.phone-block .row {
+    display: flex;
+    gap: 8px;
+    align-items: flex-end;
+    flex-wrap: wrap;
+    margin-bottom: 8px;
+}
+
+.phone-block .field.grow {
+    flex: 1;
+}
+
+.check-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--dim, #9aa4b2);
+    margin: 8px 0 10px;
+    cursor: pointer;
+}
+
+.check-row input {
+    width: 15px;
+    height: 15px;
+    margin: 0;
+    flex: none;
+    accent-color: var(--accent, #4f9cff);
+}
+
+.phone-block .kv {
+    gap: 0;
+}
+
+.signal-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 8px;
+}
+
+.signal-bars {
+    display: flex;
+    gap: 4px;
+    align-items: flex-end;
+    height: 22px;
+}
+
+.signal-bar {
+    width: 6px;
+    border-radius: 2px;
+    background: rgba(255, 255, 255, .12);
+}
+
+.signal-bar.on {
+    background: var(--accent, #4f9cff);
+}
+
+.signal-bar:nth-child(1) { height: 30%; }
+.signal-bar:nth-child(2) { height: 45%; }
+.signal-bar:nth-child(3) { height: 62%; }
+.signal-bar:nth-child(4) { height: 80%; }
+.signal-bar:nth-child(5) { height: 100%; }
+
+.alert-log {
+    font-size: 12px;
+    color: var(--dim, #9aa4b2);
+    line-height: 1.6;
+    white-space: pre-wrap;
+    max-height: 92px;
+    overflow-y: auto;
+}
+
+@media (max-width: 860px) {
+    .phone-grid {
+        grid-template-columns: minmax(0, 1fr);
+    }
+}
