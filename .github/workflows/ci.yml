@@ -252,10 +252,7 @@ jobs:
                   disable-animations: true
                   emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect
                   script: |
-                      chmod +x scripts/android-smoke.sh
-                      APK=$(ls dist/*.apk 2>/dev/null | head -1 || true)
-                      echo "冒烟用 APK：${APK:-无}"
-                      ./scripts/android-smoke.sh ./bin/hotspotd-x86_64 "$APK"
+                      chmod +x scripts/android-smoke.sh; APK=$(ls dist/*.apk 2>/dev/null | head -1); echo "冒烟用 APK：${APK:-无}"; ./scripts/android-smoke.sh ./bin/hotspotd-x86_64 "$APK"
 
             - uses: actions/upload-artifact@v4
               if: always()
