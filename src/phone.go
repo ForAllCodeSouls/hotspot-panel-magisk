@@ -1013,16 +1013,21 @@ func (a *alerter) setLevel(lv alertLevel) {
 
 // PhoneHub 负责采集手机状态、执行充电保护、触发告警。
 type PhoneHub struct {
-	mock     bool
-	mu       sync.Mutex
-	at       time.Time
-	data     map[string]any
-	node     chargeNode
-	nodeOK   bool
-	nodeOnce sync.Once
-	stopped  bool
-	alerts   *alerter
-	mockAPN  int
+	mock       bool
+	mu         sync.Mutex
+	at         time.Time
+	data       map[string]any
+	node       chargeNode
+	nodeOK     bool
+	nodeOnce   sync.Once
+	stopped    bool
+	lastStop   time.Time // 上次真正停充的时刻
+	lastResume time.Time // 上次真正恢复充电的时刻
+	lastVerify time.Time // 上次核对节点实际值
+	rewrites   int       // 系统把停充改回去、被我们重写的次数
+	lastTick   time.Time // 上次轮询心跳，用于判断轮询有没有卡住
+	alerts     *alerter
+	mockAPN    int
 }
 
 func NewPhoneHub(mock bool) *PhoneHub {
@@ -1118,6 +1123,17 @@ func (h *PhoneHub) chargeNode() string {
 			return
 		}
 		h.node, h.nodeOK = detectChargeNode()
+		// 进程重启后内存里的 stopped 是 false，但节点上可能还是上次写下的
+		// "停"。不同步的话面板会显示"未停充"，而电量在 76~79 之间时又不会
+		// 触发任何动作，手机就一直停在那儿充不进去，看着像保护坏了。
+		if h.nodeOK {
+			if val, ok := readChargeNodeValue(h.node); ok && val == h.node.Stop {
+				h.mu.Lock()
+				h.stopped = true
+				h.lastStop = time.Now() // 保守起见给足一个冷却窗口
+				h.mu.Unlock()
+			}
+		}
 	})
 	if !h.nodeOK {
 		return ""
@@ -1134,28 +1150,136 @@ func (h *PhoneHub) isStopped() bool {
 func (h *PhoneHub) chargeState(cfg *Config, b PhoneBattery) map[string]any {
 	node := h.chargeNode()
 	guard := cfg.ChargeGuardCopy()
+
+	h.mu.Lock()
+	stopped := h.stopped
+	lastStop := h.lastStop
+	lastResume := h.lastResume
+	rewrites := h.rewrites
+	lastTick := h.lastTick
+	h.mu.Unlock()
+
+	// 冷却剩余按"现在"算，不复用上一轮轮询留下的字符串。
+	// 轮询是几秒一轮，缓存字符串在面板上会停在旧值，用户看到"还差 2 秒"
+	// 挂着一分钟不动，会以为坏了。
+	_, cooldown := decideCharge(guard, b.Level, stopped, time.Now(), lastStop, lastResume)
+
 	out := map[string]any{
-		"enabled":   guard.Enabled,
-		"stop_at":   guard.StopAt,
-		"resume_at": guard.ResumeAt,
-		"node":      node,
-		"stopped":   h.isStopped(),
-		"supported": node != "",
+		"enabled":          guard.Enabled,
+		"stop_at":          guard.StopAt,
+		"resume_at":        guard.ResumeAt,
+		"min_interval_min": guard.MinIntervalMin,
+		"node":             node,
+		"stopped":          stopped,
+		"supported":        node != "",
+		"rewrites":         rewrites,
+	}
+	if !lastStop.IsZero() {
+		out["last_stop_at"] = lastStop.Format("15:04:05")
+	}
+	if !lastResume.IsZero() {
+		out["last_resume_at"] = lastResume.Format("15:04:05")
+	}
+	if cooldown != "" {
+		out["cooldown"] = cooldown
+	}
+	if !lastTick.IsZero() {
+		// 轮询心跳：这个数字一直变大说明后台循环卡住了
+		out["tick_ago_s"] = int(time.Since(lastTick).Seconds())
 	}
 	if node == "" {
 		out["hint"] = "本机没有可写的停充节点，充电保护不可用"
+	} else if stopped {
+		out["hint"] = fmt.Sprintf("已停充，等电量降到 %d%% 且过了冷却（%d 分钟）才恢复", guard.ResumeAt, guard.MinIntervalMin)
 	}
 	return out
 }
 
 // Tick 由后台循环调用：执行充电保护，同时判断电量告警。
 func (h *PhoneHub) Tick(cfg *Config) {
+	h.mu.Lock()
+	h.lastTick = time.Now()
+	h.mu.Unlock()
+
 	b := h.readBattery()
 	if !b.OK {
 		return
 	}
 	h.applyChargeGuard(cfg, b)
 	h.fireAlerts(cfg.PhoneAlertsCopy(), b)
+}
+
+// chargeAction 是充电保护这一轮该做的事。
+type chargeAction int
+
+const (
+	actNone chargeAction = iota
+	actStop
+	actResume
+)
+
+// decideCharge 是充电保护的全部判断逻辑，抽出来是为了能直接测。
+//
+// 三条约束按顺序生效：
+//  1. 只有越过阈值才动作（到 StopAt 停，跌到 ResumeAt 恢复）；
+//  2. 任何一次动作之后，MinIntervalMin 分钟内不再做相反动作——
+//     这就是"一到阈值反复充断"的解药，给电池一个安定的窗口；
+//  3. 冷却期内即使越线也只记录原因，不动硬件。
+//
+// 返回的 reason 用于面板显示当前为什么没动作。
+func decideCharge(g ChargeGuard, level int, stopped bool,
+	now, lastStop, lastResume time.Time) (chargeAction, string) {
+
+	interval := time.Duration(g.MinIntervalMin) * time.Minute
+
+	if !stopped && level >= g.StopAt {
+		if interval > 0 && !lastResume.IsZero() {
+			if left := interval - now.Sub(lastResume); left > 0 {
+				return actNone, fmt.Sprintf("刚恢复充电，冷却中，还差 %s才允许再停", shortDuration(left))
+			}
+		}
+		return actStop, ""
+	}
+
+	if stopped && level <= g.ResumeAt {
+		if interval > 0 && !lastStop.IsZero() {
+			if left := interval - now.Sub(lastStop); left > 0 {
+				return actNone, fmt.Sprintf("刚停止充电，冷却中，还差 %s才允许恢复", shortDuration(left))
+			}
+		}
+		return actResume, ""
+	}
+
+	return actNone, ""
+}
+
+// shortDuration 把时长写成「3 分 20 秒」这种，面板上比 200.3s 好读。
+func shortDuration(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	d = d.Round(time.Second)
+	if d < time.Minute {
+		return fmt.Sprintf("%d 秒", int(d.Seconds()))
+	}
+	min := int(d / time.Minute)
+	sec := int(d.Seconds()) % 60
+	if sec == 0 {
+		return fmt.Sprintf("%d 分钟", min)
+	}
+	return fmt.Sprintf("%d 分 %d 秒", min, sec)
+}
+
+// readChargeNodeValue 读节点当前值，用来确认我们写下去的停充有没有被系统改回去。
+func readChargeNodeValue(node chargeNode) (string, bool) {
+	if node.Node == "" {
+		return "", false
+	}
+	val := strings.TrimSpace(runText("cat "+shellQuote(node.Node), 4*time.Second))
+	if val == "" {
+		return "", false
+	}
+	return val, true
 }
 
 func (h *PhoneHub) applyChargeGuard(cfg *Config, b PhoneBattery) {
@@ -1178,31 +1302,70 @@ func (h *PhoneHub) applyChargeGuard(cfg *Config, b PhoneBattery) {
 		return
 	}
 
-	stopped := h.isStopped()
-	if b.Level >= guard.StopAt && !stopped {
+	now := time.Now()
+	h.mu.Lock()
+	stopped := h.stopped
+	lastStop := h.lastStop
+	lastResume := h.lastResume
+	lastVerify := h.lastVerify
+	h.mu.Unlock()
+
+	action, _ := decideCharge(guard, b.Level, stopped, now, lastStop, lastResume)
+
+	switch action {
+	case actStop:
 		if !h.mock {
 			if err := writeChargeNode(h.node, true); err != nil {
-				h.alerts.record(time.Now(), "充电保护", "停止充电失败："+err.Error())
+				h.alerts.record(now, "充电保护", "停止充电失败："+err.Error())
 				return
 			}
 		}
 		h.mu.Lock()
 		h.stopped = true
+		h.lastStop = now
+		h.lastVerify = now
 		h.mu.Unlock()
-		h.alerts.record(time.Now(), "充电保护", fmt.Sprintf("电量 %d%%，已停止充电（上限 %d%%）", b.Level, guard.StopAt))
-		return
-	}
-	if b.Level <= guard.ResumeAt && stopped {
+		h.alerts.record(now, "充电保护", fmt.Sprintf("电量 %d%%，已停止充电（上限 %d%%）", b.Level, guard.StopAt))
+
+	case actResume:
 		if !h.mock {
 			if err := writeChargeNode(h.node, false); err != nil {
-				h.alerts.record(time.Now(), "充电保护", "恢复充电失败："+err.Error())
+				h.alerts.record(now, "充电保护", "恢复充电失败："+err.Error())
 				return
 			}
 		}
 		h.mu.Lock()
 		h.stopped = false
+		h.lastResume = now
+		h.lastVerify = now
 		h.mu.Unlock()
-		h.alerts.record(time.Now(), "充电保护", fmt.Sprintf("电量 %d%%，恢复充电（下限 %d%%）", b.Level, guard.ResumeAt))
+		h.alerts.record(now, "充电保护", fmt.Sprintf("电量 %d%%，恢复充电（下限 %d%%）", b.Level, guard.ResumeAt))
+
+	case actNone:
+		// 停充状态下定期核对节点实际值：OPPO/华为的充电服务看到
+		// "在充电但电流为 0"，有的 ROM 会自己把开关改回 1。不核对的话
+		// 面板一直显示"已停充"，实际早就偷偷充到 100% 了。
+		//
+		// 核对要走一次 shell 读文件，不能每轮都做——真机上就是因为每轮都读，
+		// 某一轮卡在 sh 的管道上，整个轮询线程停摆十几分钟。一分钟核一次足够：
+		// 就算被改回，一分钟内也充不了几个百分点。
+		if stopped && !h.mock && now.Sub(lastVerify) >= 60*time.Second {
+			if val, ok := readChargeNodeValue(h.node); ok && val != h.node.Stop {
+				if err := writeChargeNode(h.node, true); err == nil {
+					h.mu.Lock()
+					h.rewrites++
+					h.lastVerify = now
+					n := h.rewrites
+					h.mu.Unlock()
+					h.alerts.record(now, "充电保护",
+						fmt.Sprintf("系统把停充开关改回了 %s，已重新停止（第 %d 次）", val, n))
+				}
+			} else {
+				h.mu.Lock()
+				h.lastVerify = now
+				h.mu.Unlock()
+			}
+		}
 	}
 }
 
@@ -1274,14 +1437,25 @@ func (h *PhoneHub) DiagnoseAPN() APNDiag {
 }
 
 // SetChargeGuard 保存并立即应用一次。
-func (h *PhoneHub) SetChargeGuard(cfg *Config, enabled bool, stopAt, resumeAt int) error {
+func (h *PhoneHub) SetChargeGuard(cfg *Config, enabled bool, stopAt, resumeAt, minIntervalMin int) error {
 	if stopAt < 20 || stopAt > 100 {
 		return fmt.Errorf("停止充电的电量上限应在 20~100 之间")
 	}
 	if resumeAt < 10 || resumeAt >= stopAt {
 		return fmt.Errorf("恢复充电的电量下限应在 10~%d 之间", stopAt-1)
 	}
-	cfg.SetChargeGuard(ChargeGuard{Enabled: enabled, StopAt: stopAt, ResumeAt: resumeAt})
+	if minIntervalMin < 0 || minIntervalMin > 180 {
+		return fmt.Errorf("最短间隔应在 0~180 分钟之间")
+	}
+	if minIntervalMin == 0 {
+		minIntervalMin = 10 // 0 视为"用默认"，避免老客户端把冷却关掉
+	}
+	cfg.SetChargeGuard(ChargeGuard{
+		Enabled:        enabled,
+		StopAt:         stopAt,
+		ResumeAt:       resumeAt,
+		MinIntervalMin: minIntervalMin,
+	})
 	h.applyChargeGuard(cfg, h.readBattery())
 	return nil
 }

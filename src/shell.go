@@ -69,6 +69,15 @@ func runVia(shell, cmd string, timeout time.Duration) cmdResult {
 	var out, errOut strings.Builder
 	c.Stdout = &out
 	c.Stderr = &errOut
+	// 超时真的能被超时。
+	//
+	// 只用 CommandContext 是不够的：它到点会 Kill 掉直接子进程，但 os/exec
+	// 还得等内部那对 os.Pipe 的读 goroutine 收尾。安卓上 `sh -c` 拉起的孙进程
+	// 继承了写端、自己还没退时，读端永远等不到 EOF，Run() 就卡在 Wait 上——
+	// 于是"4 秒超时"变成永久阻塞，后台轮询线程整个停摆。上一版就是这样：
+	// 停充后每轮都要读节点核对，某一轮卡住，充电保护在真机上停了 12 分钟没动作。
+	// WaitDelay 让 Wait 到期后不再为 I/O 干等，最多再等这么久就强制收场。
+	c.WaitDelay = time.Second
 
 	err := c.Run()
 	if ctx.Err() == context.DeadlineExceeded {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -202,27 +203,142 @@ func TestChargeGuardValidation(t *testing.T) {
 	cfg := LoadConfig(filepath.Join(t.TempDir(), "config.json"))
 	hub := NewPhoneHub(true)
 
-	if err := hub.SetChargeGuard(cfg, true, 10, 5); err == nil {
+	if err := hub.SetChargeGuard(cfg, true, 10, 5, 10); err == nil {
 		t.Error("停止上限 10 应被拒绝")
 	}
-	if err := hub.SetChargeGuard(cfg, true, 80, 85); err == nil {
+	if err := hub.SetChargeGuard(cfg, true, 80, 85, 10); err == nil {
 		t.Error("恢复下限高于停止上限应被拒绝")
 	}
-	if err := hub.SetChargeGuard(cfg, true, 80, 75); err != nil {
+	if err := hub.SetChargeGuard(cfg, true, 80, 75, 200); err == nil {
+		t.Error("间隔 200 分钟应被拒绝")
+	}
+	if err := hub.SetChargeGuard(cfg, true, 80, 75, 10); err != nil {
 		t.Fatalf("合法参数被拒绝：%v", err)
 	}
 	guard := cfg.ChargeGuardCopy()
-	if !guard.Enabled || guard.StopAt != 80 || guard.ResumeAt != 75 {
+	if !guard.Enabled || guard.StopAt != 80 || guard.ResumeAt != 75 || guard.MinIntervalMin != 10 {
 		t.Errorf("充电保护参数没落盘：%+v", guard)
 	}
 
 	// 关闭后应写回 enabled=false
-	if err := hub.SetChargeGuard(cfg, false, 80, 75); err != nil {
+	if err := hub.SetChargeGuard(cfg, false, 80, 75, 10); err != nil {
 		t.Fatalf("关闭充电保护失败：%v", err)
 	}
 	if cfg.ChargeGuardCopy().Enabled {
 		t.Error("关闭后配置仍是开启状态")
 	}
+}
+
+// 老配置文件里没有 min_interval_min，读出来得自动补 10 分钟，
+// 否则升级后冷却等于没开，用户原来那个反复充断的问题会原样复发。
+func TestChargeGuardOldConfigGetsDefaultInterval(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	old := `{"charge_guard":{"enabled":true,"stop_at":80,"resume_at":75}}`
+	if err := os.WriteFile(path, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := LoadConfig(path)
+	if got := cfg.ChargeGuardCopy().MinIntervalMin; got != 10 {
+		t.Fatalf("老配置的间隔应补成 10 分钟，得到 %d", got)
+	}
+}
+
+// 充电保护的核心：越线动作 + 冷却期压制。这是反复充断的根因所在，
+// 用纯函数直接覆盖各个时间点，不依赖真机。
+func TestDecideChargeCooldown(t *testing.T) {
+	base := time.Date(2026, 12, 4, 10, 0, 0, 0, time.Local)
+	g := ChargeGuard{Enabled: true, StopAt: 80, ResumeAt: 75, MinIntervalMin: 10}
+	zero := time.Time{}
+
+	cases := []struct {
+		name       string
+		level      int
+		stopped    bool
+		now        time.Time
+		lastStop   time.Time
+		lastResume time.Time
+		want       chargeAction
+		wantReason bool
+	}{
+		{"到上限且从未动作过，应停", 80, false, base, zero, zero, actStop, false},
+		{"超过上限，应停", 95, false, base, zero, zero, actStop, false},
+		{"没到上限，不动", 79, false, base, zero, zero, actNone, false},
+		{"刚恢复 2 分钟就冲回上限，冷却中不动", 82, false, base.Add(2 * time.Minute), zero, base, actNone, true},
+		{"恢复后满 10 分钟，才允许再停", 82, false, base.Add(10 * time.Minute), zero, base, actStop, false},
+		{"恢复后 9 分 59 秒，仍不动", 82, false, base.Add(10*time.Minute - time.Second), zero, base, actNone, true},
+		{"跌到下限，应恢复", 74, true, base, base.Add(-time.Hour), zero, actResume, false},
+		{"刚停 3 分钟就掉到下限，冷却中不恢复", 74, true, base.Add(3 * time.Minute), base, zero, actNone, true},
+		{"停充满 10 分钟，允许恢复", 74, true, base.Add(10 * time.Minute), base, zero, actResume, false},
+		{"停充中且没掉到下限，不动", 78, true, base.Add(30 * time.Minute), base, zero, actNone, false},
+		{"间隔为 0 时不冷却，立刻恢复", 74, true, base.Add(time.Second), base, zero, actResume, false},
+	}
+
+	for _, c := range cases {
+		gg := g
+		if c.name == "间隔为 0 时不冷却，立刻恢复" {
+			gg.MinIntervalMin = 0
+		}
+		got, reason := decideCharge(gg, c.level, c.stopped, c.now, c.lastStop, c.lastResume)
+		if got != c.want {
+			t.Errorf("%s：动作应为 %v，得到 %v（%s）", c.name, c.want, got, reason)
+		}
+		if c.wantReason && reason == "" {
+			t.Errorf("%s：冷却时该给出原因，实际为空", c.name)
+		}
+		if !c.wantReason && got == actNone && reason != "" {
+			t.Errorf("%s：不该有原因说明，得到 %q", c.name, reason)
+		}
+	}
+}
+
+// 真机上用户看到的就是这个循环：80 停 → 电压回落被重算成 76 →
+// 旧逻辑立刻恢复 → 几分钟后又到 80。这里复现旧行为并确认新逻辑压住了。
+func TestDecideChargeStopsOscillation(t *testing.T) {
+	g := ChargeGuard{Enabled: true, StopAt: 80, ResumeAt: 75, MinIntervalMin: 10}
+	start := time.Date(2026, 12, 4, 22, 0, 0, 0, time.Local)
+
+	stopped := false
+	var lastStop, lastResume time.Time
+	stops, resumes := 0, 0
+
+	// 模拟 2 小时：充到 80 就停，停完电量被重算到 76，又慢慢充回 80
+	level := 79
+	for i := 0; i < 120; i++ {
+		now := start.Add(time.Duration(i) * time.Minute)
+		silent := true
+		for j := 0; j < 4; j++ { // 每分钟 tick 4 次（poll 2s 太多，取样即可）
+			_ = silent
+			act, _ := decideCharge(g, level, stopped, now.Add(time.Duration(j)*15*time.Second), lastStop, lastResume)
+			switch act {
+			case actStop:
+				stopped, lastStop, stops = true, now, stops+1
+				level = 78 // 停充瞬间电压回落，BMS 重算
+			case actResume:
+				stopped, lastResume, resumes = false, now, resumes+1
+			}
+		}
+		if !stopped {
+			level++
+			if level > 100 {
+				level = 100
+			}
+		} else if level > 70 {
+			level-- // 停充时也在缓慢自放
+		}
+	}
+
+	// 旧逻辑在同样 2 小时里能来回十几次，新逻辑每次循环至少 10 分钟。
+	if stops > 12 {
+		t.Errorf("2 小时内停充 %d 次，冷却没生效", stops)
+	}
+	if stops < 2 {
+		t.Errorf("2 小时内只停充 %d 次，保护可能根本没动", stops)
+	}
+	if resumes != stops && resumes != stops-1 {
+		t.Errorf("停充 %d 次、恢复 %d 次，不成对", stops, resumes)
+	}
+	t.Logf("2 小时内停充 %d 次、恢复 %d 次（冷却 %d 分钟）", stops, resumes, g.MinIntervalMin)
 }
 
 func TestPhoneHubMock(t *testing.T) {

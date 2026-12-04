@@ -794,6 +794,7 @@
             $('charge-enabled').checked = charge.enabled === true;
             $('charge-stop').value = charge.stop_at || 80;
             $('charge-resume').value = charge.resume_at || 75;
+            $('charge-interval').value = charge.min_interval_min != null ? charge.min_interval_min : 10;
             phoneFormReady = true;
         }
 
@@ -822,8 +823,22 @@
 
         // 充电保护
         if (charge.node) {
-            const stateText = charge.stopped ? '当前已停充' : '未停充';
-            $('charge-note').textContent = `${charge.node} · ${stateText}`;
+            const bits = [charge.node, charge.stopped ? '当前已停充' : '未停充'];
+            if (charge.cooldown) bits.push(charge.cooldown);
+            if (charge.last_stop_at) bits.push(`上次停充 ${charge.last_stop_at}`);
+            if (charge.last_resume_at) bits.push(`上次恢复 ${charge.last_resume_at}`);
+            if (charge.rewrites > 0) bits.push(`系统改回 ${charge.rewrites} 次已重写`);
+            const note = $('charge-note');
+            note.textContent = bits.join(' · ');
+            note.title = charge.hint || '';
+            // 后台轮询每 5 秒一轮，超过 20 秒没心跳说明卡住了，
+            // 这时冷却/停充都不会推进，得让用户看见。
+            if (charge.tick_ago_s != null && charge.tick_ago_s > 20) {
+                note.textContent += ` · ⚠ 后台轮询已 ${charge.tick_ago_s} 秒没动静`;
+                note.style.color = 'var(--amber)';
+            } else {
+                note.style.color = '';
+            }
         } else {
             $('charge-note').textContent = charge.hint || '本机没有可写的停充节点';
         }
@@ -1022,6 +1037,7 @@
             enabled: $('charge-enabled').checked,
             stop_at: Number($('charge-stop').value) || 80,
             resume_at: Number($('charge-resume').value) || 75,
+            min_interval_min: Number($('charge-interval').value) || 10,
         };
         const button = $('btn-charge-save');
         button.disabled = true;

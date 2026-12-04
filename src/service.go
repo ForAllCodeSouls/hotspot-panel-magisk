@@ -920,14 +920,19 @@ func maskPassword(password string) string {
 	return string(runes[0]) + strings.Repeat("*", len(runes)-2) + string(runes[len(runes)-1])
 }
 
-// phoneLoop 每 30 秒看一次电量：执行充电保护，并按分级阈值决定要不要发通知。
+// phoneLoop 每 5 秒看一次电量：执行充电保护，并按分级阈值决定要不要发通知。
+//
+// 原来是 30 秒一轮，两个问题：一是充电保护的动作最多晚 30 秒，冷却设 1 分钟时
+// 误差能到一半；二是 ticker 是定速的，某一轮慢了就把后面的 tick 丢掉，真机上
+// 出现过"冷却早到期、状态却没动"——实际是轮询线程卡了一分多钟。现在 5 秒一轮，
+// 单轮成本是一次 dumpsys（约 300ms），电池层面完全负担得起。
 func (s *Service) phoneLoop() {
 	if s.phone == nil {
 		return
 	}
 	// 启动后先等一轮，避免开机时 dumpsys 还没就绪
 	time.Sleep(10 * time.Second)
-	ticker := time.NewTicker(30 * time.Second)
+	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	for range ticker.C {
 		s.phone.Tick(s.cfg)

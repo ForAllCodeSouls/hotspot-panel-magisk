@@ -163,9 +163,12 @@ curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json'     -d '{"enabl
 check "告警阈值落到 config" "$(cfg 'c["phone_alerts"]["warn"]')" "25"
 check "阈值倒挂被拒" "$(curl -s -b "$COOKIE" -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"enabled":true,"warn":10,"critical":20,"emergency":4,"renotify_min":10}' "$BASE/api/phone/alerts")" "400"
 
-curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json'     -d '{"enabled":true,"stop_at":80,"resume_at":75}' "$BASE/api/phone/charge" >/dev/null
+curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json'     -d '{"enabled":true,"stop_at":80,"resume_at":75,"min_interval_min":10}' "$BASE/api/phone/charge" >/dev/null
 check "充电保护落盘" "$(cfg 'c["charge_guard"]["stop_at"]')" "80"
+check "最短间隔落盘" "$(cfg 'c["charge_guard"]["min_interval_min"]')" "10"
 check "恢复下限高于停止上限被拒" "$(curl -s -b "$COOKIE" -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"enabled":true,"stop_at":80,"resume_at":90}' "$BASE/api/phone/charge")" "400"
+check "间隔超范围被拒" "$(curl -s -b "$COOKIE" -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"enabled":true,"stop_at":80,"resume_at":75,"min_interval_min":500}' "$BASE/api/phone/charge")" "400"
+check "状态里带最短间隔" "$(curl -s -b "$COOKIE" "$BASE/api/state" | grep -o '"min_interval_min":[0-9]*' | head -1)" '"min_interval_min":10'
 check "mock 下测试通知不报错" "$(curl -s -b "$COOKIE" -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' "$BASE/api/phone/notify")" "200"
 
 

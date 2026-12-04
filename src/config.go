@@ -35,10 +35,16 @@ type PhoneAlerts struct {
 }
 
 // ChargeGuard 是充电保护（到上限停充，低于下限恢复）。
+//
+// MinIntervalMin 是两次动作之间的强制间隔：停充后至少等这么久才允许恢复，
+// 恢复后也至少等这么久才允许再停。没有它就会在 stop/resume 之间几分钟一轮
+// 地反复充断——停充瞬间电压会回落、电量百分比被 BMS 重算，刚过线就判成"该恢复"，
+// 充回去又立刻到上限，来回抖。
 type ChargeGuard struct {
-	Enabled  bool `json:"enabled"`
-	StopAt   int  `json:"stop_at"`
-	ResumeAt int  `json:"resume_at"`
+	Enabled        bool `json:"enabled"`
+	StopAt         int  `json:"stop_at"`
+	ResumeAt       int  `json:"resume_at"`
+	MinIntervalMin int  `json:"min_interval_min"`
 }
 
 type Config struct {
@@ -94,7 +100,7 @@ func newDefaultConfig(path string) *Config {
 		Names:       map[string]string{},
 		Blocked:     []string{},
 		PhoneAlerts: PhoneAlerts{Enabled: true, Warn: 30, Critical: 15, Emergency: 5, RenotifyMin: 15},
-		ChargeGuard: ChargeGuard{Enabled: false, StopAt: 80, ResumeAt: 75},
+		ChargeGuard: ChargeGuard{Enabled: false, StopAt: 80, ResumeAt: 75, MinIntervalMin: 10},
 		Chime:       ChimeConfig{Enabled: true, OnHour: true, OnHalf: false, QuietFrom: 23, QuietTo: 7, SpeakTime: true, Tick: true},
 		Version:     Version,
 		path:        path,
@@ -161,6 +167,14 @@ func LoadConfig(path string) *Config {
 	}
 	if c.ChargeGuard.ResumeAt < 10 || c.ChargeGuard.ResumeAt >= c.ChargeGuard.StopAt {
 		c.ChargeGuard.ResumeAt = c.ChargeGuard.StopAt - 5
+	}
+	// 老配置没有这个字段，读出来是 0；0 在这里表示"没设过"，补 10 分钟。
+	// 真要关掉冷却得显式存 -1，面板不会给这个入口。
+	if c.ChargeGuard.MinIntervalMin == 0 {
+		c.ChargeGuard.MinIntervalMin = 10
+	}
+	if c.ChargeGuard.MinIntervalMin < 0 || c.ChargeGuard.MinIntervalMin > 180 {
+		c.ChargeGuard.MinIntervalMin = 10
 	}
 	if c.Chime.QuietFrom < 0 || c.Chime.QuietFrom > 23 {
 		c.Chime.QuietFrom = 23

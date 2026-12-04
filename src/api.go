@@ -710,9 +710,10 @@ func (a *API) handlePhoneCharge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Enabled  bool `json:"enabled"`
-		StopAt   int  `json:"stop_at"`
-		ResumeAt int  `json:"resume_at"`
+		Enabled        bool `json:"enabled"`
+		StopAt         int  `json:"stop_at"`
+		ResumeAt       int  `json:"resume_at"`
+		MinIntervalMin int  `json:"min_interval_min"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
@@ -722,14 +723,19 @@ func (a *API) handlePhoneCharge(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "本机没有可写的停充节点，充电保护用不了"})
 		return
 	}
-	if err := a.svc.phone.SetChargeGuard(a.svc.cfg, body.Enabled, body.StopAt, body.ResumeAt); err != nil {
+	if err := a.svc.phone.SetChargeGuard(a.svc.cfg, body.Enabled, body.StopAt, body.ResumeAt, body.MinIntervalMin); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
 	a.svc.invalidateSnapshot()
 	msg := "充电保护已关闭"
 	if body.Enabled {
-		msg = fmt.Sprintf("充电保护已开启：%d%% 停充，降到 %d%% 恢复", body.StopAt, body.ResumeAt)
+		interval := body.MinIntervalMin
+		if interval == 0 {
+			interval = 10
+		}
+		msg = fmt.Sprintf("充电保护已开启：%d%% 停充，降到 %d%% 恢复，两次动作之间至少隔 %d 分钟",
+			body.StopAt, body.ResumeAt, interval)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": msg})
 }
