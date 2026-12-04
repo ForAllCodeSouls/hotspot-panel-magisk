@@ -139,6 +139,7 @@
 - **存储全空**：`df -k /data` 的 Mounted on 一列未必是 `/data`（overlay 设备上会显示 `/system/etc/hosts`），按 `/data` 匹配一条都命中不了，总量/用量/百分比全 `null`。改成只认「第一列是 `/dev/` 设备、第五列带 `%`」的数据行，老格式保留兜底。
 - **温度 383.6℃**：`/sys/class/thermal` 里混着电池的电压、电流、电量档位——`pm8150b-vbat-lvl0:3836` 按温度除以 10 就是 383.6℃，`soc:74` 会被当成 74℃ 抢走「最高温」。现在按 zone 名排除 `vbat/ibat/bcl/vph/soc`，再按 -40~120℃ 过滤，真机最高温回到 39.8℃（`pm8150l_tz`）。
 - **运营商带逗号**：多卡机的属性是逗号拼成的一串（`CHN-UNICOM,` / `LTE,Unknown` / `LOADED,NOT_READY`），直接 `TrimSpace` 会把逗号和空槽一起塞进界面。现在取第一个有效段，三卡机显示 `CHN-UNICOM · LTE`。
+- **时间差 8 小时**：安卓 root 进程没有 `/etc/localtime`，Go 的 `time.Local` 会退化成 UTC，日志和「上次/下次报时」全比手机状态栏慢一个时区。现在启动时读 `persist.sys.timezone` 校正 `time.Local`，并内嵌 `time/tzdata`，不依赖系统里的 zoneinfo 文件。
 
 另外顶部标题在面板配置为空时会退回系统实际 SSID，不再显示「未命名热点」。
 

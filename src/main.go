@@ -9,8 +9,11 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
+
+	_ "time/tzdata" // 内嵌时区库：安卓 root 进程一般没有 /usr/share/zoneinfo
 )
 
 const Version = "1.8.0"
@@ -30,6 +33,7 @@ func main() {
 	}
 	DataDir = *dataDir
 	setupLog(*dataDir)
+	fixLocalTimezone()
 	fmt.Printf("hotspotd %s starting, data dir %s\n", Version, *dataDir)
 
 	cfg := LoadConfig(filepath.Join(*dataDir, "config.json"))
@@ -95,6 +99,23 @@ func setupLog(dir string) {
 	// 只写文件：service.sh 会把 stdout 也重定向到同目录，避免重复写
 	log.SetOutput(file)
 	log.SetFlags(log.LstdFlags)
+}
+
+// fixLocalTimezone 把 Go 的 time.Local 对齐到手机系统时区。
+// 安卓 root 进程的时区来源是 persist.sys.timezone，不是 /etc/localtime，
+// 不校正的话 time.Now() 会退化成 UTC：日志、「上次报时」「下次报时」
+// 全部比手机状态栏慢 8 小时（真机上实测 08:35 对应 16:35）。
+func fixLocalTimezone() {
+	tz := strings.TrimSpace(runText("getprop persist.sys.timezone", 3*time.Second))
+	if tz == "" {
+		return
+	}
+	loc, err := time.LoadLocation(tz)
+	if err != nil {
+		log.Printf("时区 %s 无法解析，继续用 %s：%v", tz, time.Local, err)
+		return
+	}
+	time.Local = loc
 }
 
 func autoStartHotspot(svc *Service) {
