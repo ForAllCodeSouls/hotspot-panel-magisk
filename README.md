@@ -346,6 +346,18 @@ dbg: n=3 code=0 bytes=851 keys=6 text=ok
 
 **口径限制**：计数只覆盖 IPv4。安卓 11 的 SoftAP 会给客户端下发 IPv6 地址，白黑名单与隔离在 v6 链路上目前是漏的（`ip6tables` 没挂）。要严格管控就把热点的 IPv6 关掉，或等后续版本补 `ip6tables`。
 
+### v1.11.3：三个「面板上点了没反应」的语义漏洞
+
+真机复验路由策略时抓到的，都不是崩溃，而是**看起来成功、实际没生效**：
+
+1. **新加的定时断网默认是关的**。`normalizeSchedule` 把 `enabled` 原样透传，API 没传就是 `false`，用户加完一条 22:00–23:00 的规则，`HSP_SCH` 里一条规则都没有。现在新增时段强制 `enabled=true`，开关走单独的 toggle。
+2. **黑名单模式下「拒绝」被当成了「移出白名单」**。`SetAllowed(mac,false)` 不管什么模式都只动 `Allowed` 列表，而黑名单看的是 `blocked`，于是真机上点完拉黑，`HSP_ACL` 是空链。现在 black 模式里 `allowed=false` 直接落到 `cfg.Blocked`，`allowed=true` 即解封。
+3. **`acl_mode=off` 时封禁链根本不挂**。原来只在 `mode != off` 时挂 `HSP_ACL`，用户在「关闭」状态下封一台设备，实际只有 v1.2 时代的老链 `HOTSPOT_BLOCK` 在拦，`HSP_ACL` 空着——两条链各管一半，排查起来很费劲。现在只要 `blocked` 非空就挂链，封禁只认一处。
+
+4. **老链 `HOTSPOT_BLOCK` 退场**。v1.2 时代的封禁链一直挂在 `FORWARD` 第 2 位，和 `HSP_ACL` 同时存在，同一份 `blocked` 名单被下发两遍，谁先命中谁生效——排查时看着像「规则只下发了一半」。真机上点一次拉黑，`HSP_ACL` 明明有 DROP 规则，接口却返回 409，就是老链那 30 行在报错。现在封禁只走 `HSP_ACL`，`applyRouterPolicy` 每轮顺手把旧机器的 `HOTSPOT_BLOCK` 挂载摘掉，`applyBlockRules` 整段删除。
+
+顺带把「下发失败」的错误描述统一成带退出码的文本，`backend.error` 每轮采集前清空，不再挂着历史红字。
+
 ### 连接记录与新设备通知
 
 `events.json` 记接入/离开，上限 300 条，面板显示最近 20 条。这里有两个刻意的设计：
@@ -525,7 +537,7 @@ CI 能替掉一部分真机验证，但不是全部。分三层看：
 
 ```
 .github/workflows/ci.yml     四个 job：build-test / e2e-panel / netns-rules / android-smoke
-scripts/e2e-mock.sh          面板接口端到端断言（118 项，mock 模式，本机就能跑）
+scripts/e2e-mock.sh          面板接口端到端断言（127 项，mock 模式，本机就能跑）
 scripts/netns-rules.sh       在 ap/cl 两个命名空间之间真跑限速与封禁，实测速率与丢包
 scripts/android-smoke.sh     把二进制推进模拟器跑起来，导出能力探测与诊断包
 ```

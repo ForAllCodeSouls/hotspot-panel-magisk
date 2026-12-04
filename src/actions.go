@@ -168,40 +168,9 @@ func (s *Service) ifaceName() string {
 	return s.col.caps.Iface
 }
 
-// applyBlockRules 重建 iptables 封禁链，按配置把 MAC 全部 DROP。
-func (s *Service) applyBlockRules() []string {
-	var errs []string
-	iface := s.ifaceName()
-
-	steps := []string{
-		"iptables -w -N " + blockChain + " 2>/dev/null",
-		"iptables -w -C FORWARD -j " + blockChain + " 2>/dev/null || iptables -w -I FORWARD -j " + blockChain,
-		"iptables -w -F " + blockChain,
-	}
-	for _, cmd := range steps {
-		res := runCmd(cmd, 10*time.Second)
-		if res.Code != 0 && !res.Denied() && !strings.Contains(strings.ToLower(res.Text()), "exist") {
-			errs = append(errs, firstLine(res.Text()))
-		}
-	}
-
-	for _, mac := range s.cfg.BlockedCopy() {
-		if !validMAC(mac) {
-			continue
-		}
-		var cmd string
-		if validIface(iface) {
-			cmd = fmt.Sprintf("iptables -w -A %s -i %s -m mac --mac-source %s -j DROP", blockChain, iface, mac)
-		} else {
-			cmd = fmt.Sprintf("iptables -w -A %s -m mac --mac-source %s -j DROP", blockChain, mac)
-		}
-		res := runCmd(cmd, 8*time.Second)
-		if res.Code != 0 {
-			errs = append(errs, fmt.Sprintf("%s: %s", mac, firstLine(res.Text())))
-		}
-	}
-	return errs
-}
+// 老链 HOTSPOT_BLOCK 已退场：封禁统一由 HSP_ACL 承担（见 applyRouterPolicy）。
+// applyRouterPolicy 里仍会执行一次 `-D FORWARD -j HOTSPOT_BLOCK`，把旧版本
+// 留在机器上的挂载摘干净。
 
 // applyQoS 全量重建限速规则：下行 egress htb（按目标 IP），上行 ingress flower（按源 MAC）。
 func (s *Service) applyQoS(ipByMAC map[string]string) []string {

@@ -824,9 +824,14 @@ func (s *Service) applyRouterPolicy() []string {
 		}
 		cmds = append(cmds, fmt.Sprintf("iptables -w -A %s -i %s -j DROP", aclChain, iface))
 	}
-	if mode != "off" {
+	// off 模式只要还有封禁名单也要挂链：否则用户在「关闭」状态下点封禁，
+	// 只有老链 HOTSPOT_BLOCK 在拦，HSP_ACL 里一条规则都没有，面板看着像没生效。
+	if mode != "off" || len(s.cfg.BlockedCopy()) > 0 {
 		cmds = append(cmds, "iptables -w -C FORWARD -j "+aclChain+" 2>/dev/null || iptables -w -I FORWARD 2 -j "+aclChain)
 	}
+	// v1.10 之前的封禁链 HOTSPOT_BLOCK 退场：同一份 blocked 名单原来被两条链
+	// 各下发一遍，谁先命中谁生效，排查时看着像"规则下发了一半"。
+	cmds = append(cmds, "for i in 1 2 3; do iptables -w -D FORWARD -j "+blockChain+" 2>/dev/null || break; done; true")
 
 	// 客户端隔离
 	cmds = append(cmds,
@@ -969,6 +974,13 @@ func (s *Service) SetAllowed(mac string, allowed bool) error {
 	if !validMAC(mac) {
 		return fmt.Errorf("MAC 地址格式不正确")
 	}
+	// 黑名单模式下面板上的「拒绝」就该是真的拉黑。原来不管什么模式都往
+	// 白名单里删，黑名单模式下等于什么都没做——真机上点完 HSP_ACL 是空的。
+	if normalizeACLMode(s.cfg.RouterCopy().ACLMode) == "black" {
+		s.cfg.SetBlocked(mac, !allowed)
+		_ = s.cfg.Save()
+		return s.SetRouter(s.cfg.RouterCopy())
+	}
 	if allowed {
 		s.cfg.AddAllowed(mac)
 	} else {
@@ -1046,6 +1058,9 @@ func (s *Service) AddSchedule(sc Schedule) error {
 	if len(p.Schedules) >= maxSchedules {
 		return fmt.Errorf("最多 %d 条时段规则", maxSchedules)
 	}
+	// 新建的时段默认就生效。原来的默认是 enabled=false，用户在面板上
+	// 加完一条规则看不出任何变化，还得再点一次开关——真机上就被当成"加了没反应"。
+	n.Enabled = true
 	p.Schedules = append(p.Schedules, n)
 	return s.SetRouter(p)
 }

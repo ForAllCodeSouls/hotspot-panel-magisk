@@ -263,6 +263,26 @@ check "时段已清空" "$(cfg 'len(c["router"]["schedules"])')" "0"
 
 check "清空流量账" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"mac":""}' "$BASE/api/router/traffic")" "200"
 
+# 新建的时段规则必须默认就生效，否则用户加完看不出变化
+check "新增时段默认启用" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' \
+    -d '{"action":"add","mac":"aa:bb:cc:dd:ee:01","from":"22:00","to":"23:00","days":[1,2,3]}' \
+    "$BASE/api/router/schedule")" "200"
+check "时段 enabled=true" "$(cfg 'c["router"]["schedules"][0]["enabled"]')" "True"
+check "清掉测试时段" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' \
+    -d '{"action":"remove","mac":"aa:bb:cc:dd:ee:01"}' "$BASE/api/router/schedule")" "200"
+
+# 黑名单模式下的「拒绝」要落到 blocked 名单，而不是往白名单里删
+check "切黑名单模式" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' \
+    -d '{"mode":"black","auto_macs":[]}' "$BASE/api/router/acl")" "200"
+check "黑名单下拒绝设备" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' \
+    -d '{"mac":"aa:bb:cc:dd:ee:02","allowed":false}' "$BASE/api/router/allow")" "200"
+check "设备进入封禁名单" "$(cfg '"aa:bb:cc:dd:ee:02" in c.get("blocked", [])')" "True"
+check "解除封禁" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' \
+    -d '{"mac":"aa:bb:cc:dd:ee:02","allowed":true}' "$BASE/api/router/allow")" "200"
+check "该设备已移出封禁" "$(cfg '"aa:bb:cc:dd:ee:02" not in c.get("blocked", [])')" "True"
+check "访问控制回 off" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' \
+    -d '{"mode":"off","auto_macs":[]}' "$BASE/api/router/acl")" "200"
+
 echo
 echo "[进程存活]"
 if kill -0 "$PID" 2>/dev/null; then ok "全部请求后进程仍存活"; else bad "进程已退出"; fi

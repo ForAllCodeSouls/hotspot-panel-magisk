@@ -583,8 +583,10 @@ func (s *Service) SetBlock(mac string, blocked bool) error {
 	if !s.col.caps.Capabilities.BlockMAC {
 		return errorf("当前环境 iptables 不可用，封禁已记录但未生效")
 	}
-	if errs := s.applyBlockSafe(); len(errs) > 0 {
-		return errorf(strings.Join(errs, "; "))
+	// 统一走 HSP_ACL。老链 HOTSPOT_BLOCK 只在 v1.10 之前用过，现在由
+	// applyRouterPolicy 顺手摘掉挂载，两条链各拦一半的问题不再出现。
+	if err := s.SetRouter(s.cfg.RouterCopy()); err != nil {
+		return err
 	}
 	return nil
 }
@@ -717,13 +719,6 @@ func (s *Service) cancelAutoStop() {
 	s.stopMu.Unlock()
 }
 
-// applyBlockSafe 串行化 iptables 重建，避免两个请求交叉 -F 掉对方的规则。
-func (s *Service) applyBlockSafe() []string {
-	s.blockMu.Lock()
-	defer s.blockMu.Unlock()
-	return s.applyBlockRules()
-}
-
 // applyQoSSafe 串行化 tc 操作：两次下发若并发执行会互相清掉对方刚建好的规则。
 func (s *Service) applyQoSSafe(ipByMAC map[string]string) []string {
 	s.qosRunMu.Lock()
@@ -808,11 +803,6 @@ func (s *Service) Err() string {
 func (s *Service) Reapply() {
 	if s.mock || s.col == nil {
 		return
-	}
-	if s.col.caps.Capabilities.BlockMAC {
-		if errs := s.applyBlockSafe(); len(errs) > 0 {
-			s.SetErr(strings.Join(errs, "; "))
-		}
 	}
 	if s.col.caps.Capabilities.RateLimit && s.cfg.LimitCount() > 0 {
 		if errs := s.applyQoSSafe(s.clientIPMap()); len(errs) > 0 {
