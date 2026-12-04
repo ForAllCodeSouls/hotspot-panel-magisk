@@ -98,7 +98,7 @@
 | `phone_alerts` | `enabled` / `warn` / `critical` / `emergency` / `renotify_min`，默认 开、30、15、5、15 |
 | `charge_guard` | `enabled` / `stop_at` / `resume_at`，默认 关、80、75；恢复下限必须低于停止上限 |
 | `chime` | `enabled` / `on_hour` / `on_half` / `quiet_from` / `quiet_to` / `speak_time` / `tick`，默认 开、整点、静默 23→7 |
-| `router` | `isolation` / `acl_mode`（off、black、white）/ `allowed` / `forwards` / `dns` / `notify_join`，见第九节 |
+| `router` | `isolation` / `acl_mode`（off、black、white）/ `allowed` / `forwards` / `dns` / `notify_join` / `schedules`，见第六点六节 |
 
 ---
 
@@ -310,6 +310,8 @@ POST /api/sound/speak
 
 **DNS 策略**：打开后把客户端发往 53 端口（UDP/TCP）的查询在 `nat/PREROUTING` 上 `DNAT` 到指定的 DNS（默认 `223.5.5.5`）。客户端里写死的 `114.114.114.114` 也会被改写——这是让「能连不能上网」的客人一键恢复上网的最快办法。
 
+**定时断网**：按设备配时段（`22:00→07:00` 表示跨零点，`days` 指开始那天），到点自动把设备挡在热点外，过点自动放开。走自建链 `HSP_SCH`，最多 8 条。关键点是**不在时段里就完全不建规则**——`build()` 每轮只比一次字符串，集合变了才重建 iptables，所以平时零开销。
+
 **今日流量账**：按客户端 IP 双向计数，跨零点只清今日保留累计。面板上按今日总量倒序显示前 8 台，设备行里也能直接看到「今日 ↓x ↑y」。
 
 ### 流量账的几个坑（都写在代码里了）
@@ -333,7 +335,7 @@ POST /api/sound/speak
 
 ### 接口
 
-`GET /api/router`（策略 + 流量 + 记录 + 在线时长 + 能力探测）、`POST /api/router/isolation`、`POST /api/router/acl`（`{"mode","auto_macs"}`）、`POST /api/router/allow`（`{"mac","allowed"}`）、`POST /api/router/forward`（`{"action":"add|remove",...}`）、`POST /api/router/dns`、`POST /api/router/notify`、`POST /api/router/traffic`（`{"mac":""}` 清全部）。`/api/state` 里也会带上 `router` 策略与 `traffic` 汇总，前端不必多拉一次。
+`GET /api/router`（策略 + 流量 + 记录 + 在线时长 + 能力探测）、`POST /api/router/isolation`、`POST /api/router/acl`（`{"mode","auto_macs"}`）、`POST /api/router/allow`（`{"mac","allowed"}`）、`POST /api/router/forward`（`{"action":"add|remove",...}`）、`POST /api/router/dns`、`POST /api/router/notify`、`POST /api/router/traffic`（`{"mac":""}` 清全部）、`POST /api/router/schedule`（`{"action":"add|remove|toggle"}`）。`/api/state` 里也会带上 `router` 策略与 `traffic` 汇总，前端不必多拉一次。
 
 ## 七、Magisk 操作按钮与一次性动作
 
@@ -501,7 +503,7 @@ CI 能替掉一部分真机验证，但不是全部。分三层看：
 
 ```
 .github/workflows/ci.yml     四个 job：build-test / e2e-panel / netns-rules / android-smoke
-scripts/e2e-mock.sh          面板接口端到端断言（108 项，mock 模式，本机就能跑）
+scripts/e2e-mock.sh          面板接口端到端断言（118 项，mock 模式，本机就能跑）
 scripts/netns-rules.sh       在 ap/cl 两个命名空间之间真跑限速与封禁，实测速率与丢包
 scripts/android-smoke.sh     把二进制推进模拟器跑起来，导出能力探测与诊断包
 ```

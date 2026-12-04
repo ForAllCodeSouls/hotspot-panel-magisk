@@ -50,6 +50,9 @@ type Service struct {
 	traffic *TrafficStore
 	events  *EventLog
 
+	// schedSig 记住「上一次下发的定时断网设备集合」，只在到点/过点时重建规则
+	schedSig string
+
 	stopMu      sync.Mutex
 	autoStopAt  time.Time
 	autoStopJob *time.Timer
@@ -144,6 +147,12 @@ func (s *Service) build() map[string]any {
 		ifaceIP = ""
 	}
 
+	// 有些机型的 station dump 会把 AP 自己的接口 MAC 也列进来，形成一台「没有 IP 的幽灵设备」。
+	// 它不是客户端，出现在列表里既误导又会被当成在线设备参与统计。
+	if m := ifaceHardwareAddr(iface); m != "" {
+		clients = dropClientMO(clients, m)
+	}
+
 	counters := s.col.CollectCounters()
 	s.updateRates(counters, now)
 	s.updateClientRates(raw.Stations, now)
@@ -169,6 +178,7 @@ func (s *Service) build() map[string]any {
 	}
 
 	chart := s.pushChart(now, hot.Total, len(clients))
+	s.checkSchedules(now)
 	s.trackQoS(ipByMAC)
 
 	// 流量账：先在热点接口上维护计数规则，再采样累加。
@@ -1006,5 +1016,50 @@ func (s *Service) chimeLoop() {
 	defer ticker.Stop()
 	for t := range ticker.C {
 		s.chime.Poll(t)
+	}
+}
+
+// ifaceHardwareAddr 读网卡自身的 MAC（sysfs，不需要 root 也能读）。
+func ifaceHardwareAddr(iface string) string {
+	if !validIface(iface) {
+		return ""
+	}
+	b, err := os.ReadFile("/sys/class/net/" + iface + "/address")
+	if err != nil {
+		return ""
+	}
+	addr := strings.ToLower(strings.TrimSpace(string(b)))
+	if !validMAC(addr) {
+		return ""
+	}
+	return addr
+}
+
+// dropClientMO 把与热点接口 MAC 相同的条目剔掉（幽灵 AP 条目）。
+func dropClientMO(clients []Client, mac string) []Client {
+	out := clients[:0]
+	for _, c := range clients {
+		if strings.EqualFold(c.MAC, mac) {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+// checkSchedules 每轮采样调用：只有在「到点/过点」这种集合变化时才重建 iptables，
+// 平时完全零开销（一次比较字符串）。
+func (s *Service) checkSchedules(now time.Time) {
+	if s.mock || s.col == nil {
+		return
+	}
+	active := activeScheduleMACs(s.cfg.RouterCopy().Schedules, now)
+	sig := strings.Join(active, ",")
+	if sig == s.schedSig {
+		return
+	}
+	s.schedSig = sig
+	if errs := s.applyRouterPolicy(); len(errs) > 0 {
+		s.SetErr(strings.Join(errs, "; "))
 	}
 }

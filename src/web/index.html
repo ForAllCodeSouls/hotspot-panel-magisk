@@ -383,6 +383,29 @@
                     <div class="dim" id="flow-help">按客户端 IP 在 iptables 上双向计数，只统计经过热点转发的真实流量，不包含手机自己的上网。</div>
                 </div>
 
+                <div class="phone-block">
+                    <div class="phone-block-title">定时断网 <span class="dim" id="sch-note">—</span></div>
+                    <div class="sch-list" id="sch-list">—</div>
+                    <div class="row">
+                        <select id="sch-mac"></select>
+                    </div>
+                    <div class="row">
+                        <input id="sch-from" type="time" value="22:00">
+                        <span class="dim">→</span>
+                        <input id="sch-to" type="time" value="07:00">
+                        <select id="sch-days">
+                            <option value="0,1,2,3,4,5,6">每天</option>
+                            <option value="1,2,3,4,5">工作日</option>
+                            <option value="0,6">周末</option>
+                        </select>
+                    </div>
+                    <div class="row">
+                        <button class="btn" id="btn-sch-add">添加时段</button>
+                        <button class="btn ghost" id="btn-sch-clear">清空</button>
+                    </div>
+                    <div class="dim" id="sch-help">到点直接把这台设备挡在热点外面（不踢下线，只是断网）。开始&gt;结束表示跨零点，比如 22:00→07:00 管到第二天早上。</div>
+                </div>
+
                 <div class="phone-block" style="grid-column:1/-1">
                     <div class="phone-block-title">连接记录 <span class="dim" id="event-note">—</span></div>
                     <div class="event-list" id="event-list">—</div>

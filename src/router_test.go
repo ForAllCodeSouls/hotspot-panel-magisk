@@ -224,3 +224,115 @@ func TestEventLogPresence(t *testing.T) {
 		t.Fatal("连接时长不能是负数")
 	}
 }
+
+func TestParseHM(t *testing.T) {
+	cases := map[string]int{"22:00": 1320, "7:5": 425, "0:00": 0, "23:59": 1439}
+	for in, want := range cases {
+		got, err := parseHM(in)
+		if err != nil || got != want {
+			t.Fatalf("parseHM(%q)=%d,%v，期望 %d", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"", "24:00", "12:60", "1200", "aa:bb"} {
+		if _, err := parseHM(in); err == nil {
+			t.Fatalf("非法时间被放过：%q", in)
+		}
+	}
+}
+
+func TestNormalizeSchedule(t *testing.T) {
+	sc, err := normalizeSchedule(Schedule{MAC: "AA:BB:CC:DD:EE:01", From: "7:5", To: "22:30", Enabled: true})
+	if err != nil {
+		t.Fatalf("合法规则被拒：%v", err)
+	}
+	if sc.MAC != "aa:bb:cc:dd:ee:01" || sc.From != "07:05" || sc.To != "22:30" {
+		t.Fatalf("规则没规范化：%+v", sc)
+	}
+	if len(sc.Days) != 7 {
+		t.Fatalf("未指定星期应当视为每天：%v", sc.Days)
+	}
+
+	// 星期去重 + 排序
+	sc, _ = normalizeSchedule(Schedule{MAC: "aa:bb:cc:dd:ee:01", From: "12:00", To: "13:00", Days: []int{3, 1, 3, 9}})
+	if len(sc.Days) != 2 || sc.Days[0] != 1 || sc.Days[1] != 3 {
+		t.Fatalf("星期没去重排序：%v", sc.Days)
+	}
+
+	bad := []Schedule{
+		{MAC: "zz", From: "08:00", To: "09:00"},
+		{MAC: "aa:bb:cc:dd:ee:01", From: "08:00", To: "08:00"},
+		{MAC: "aa:bb:cc:dd:ee:01", From: "08:00", To: "09:00", Days: []int{8, 9}},
+	}
+	for _, b := range bad {
+		if _, err := normalizeSchedule(b); err == nil {
+			t.Fatalf("非法规则被放过：%+v", b)
+		}
+	}
+}
+
+func TestScheduleActive(t *testing.T) {
+	all := []int{0, 1, 2, 3, 4, 5, 6}
+	night := Schedule{MAC: "aa:bb:cc:dd:ee:01", From: "22:00", To: "07:00", Days: all, Enabled: true}
+
+	cases := []struct {
+		at   time.Time
+		want bool
+		desc string
+	}{
+		{time.Date(2026, 12, 4, 23, 30, 0, 0, time.Local), true, "跨零点窗口内（晚上）"},
+		{time.Date(2026, 12, 5, 6, 0, 0, 0, time.Local), true, "跨零点窗口内（早上）"},
+		{time.Date(2026, 12, 5, 7, 0, 0, 0, time.Local), false, "刚好到结束点应解除"},
+		{time.Date(2026, 12, 4, 21, 59, 0, 0, time.Local), false, "还没开始"},
+		{time.Date(2026, 12, 4, 12, 0, 0, 0, time.Local), false, "中午"},
+	}
+	for _, c := range cases {
+		if got := scheduleActive(night, c.at); got != c.want {
+			t.Fatalf("%s：得到 %v", c.desc, got)
+		}
+	}
+
+	// 只在周五晚上断：周六凌晨算「周五开的窗」，周六晚上不算
+	fri := Schedule{MAC: "aa:bb:cc:dd:ee:01", From: "22:00", To: "07:00", Days: []int{5}, Enabled: true}
+	if !scheduleActive(fri, time.Date(2026, 12, 5, 3, 0, 0, 0, time.Local)) {
+		t.Fatal("周五的窗跨到周六凌晨应当仍然生效")
+	}
+	if scheduleActive(fri, time.Date(2026, 12, 5, 23, 0, 0, 0, time.Local)) {
+		t.Fatal("周六晚上不该断（只配了周五）")
+	}
+	if !scheduleActive(fri, time.Date(2026, 12, 4, 23, 0, 0, 0, time.Local)) {
+		t.Fatal("周五晚上应当生效")
+	}
+
+	// 白天窗口（不跨零点）
+	noon := Schedule{MAC: "aa:bb:cc:dd:ee:01", From: "12:00", To: "14:00", Days: all, Enabled: true}
+	if !scheduleActive(noon, time.Date(2026, 12, 4, 12, 0, 0, 0, time.Local)) {
+		t.Fatal("白天窗口起点应生效")
+	}
+	if scheduleActive(noon, time.Date(2026, 12, 4, 14, 0, 0, 0, time.Local)) {
+		t.Fatal("白天窗口终点应解除")
+	}
+	if scheduleActive(noon, time.Date(2026, 12, 4, 2, 0, 0, 0, time.Local)) {
+		t.Fatal("白天窗口不该在凌晨生效")
+	}
+
+	// 关掉的不生效
+	off := noon
+	off.Enabled = false
+	if scheduleActive(off, time.Date(2026, 12, 4, 13, 0, 0, 0, time.Local)) {
+		t.Fatal("关掉的规则不该生效")
+	}
+}
+
+func TestActiveScheduleMACs(t *testing.T) {
+	all := []int{0, 1, 2, 3, 4, 5, 6}
+	now := time.Date(2026, 12, 4, 23, 0, 0, 0, time.Local)
+	list := []Schedule{
+		{MAC: "aa:bb:cc:dd:ee:02", From: "22:00", To: "07:00", Days: all, Enabled: true},
+		{MAC: "aa:bb:cc:dd:ee:01", From: "22:00", To: "07:00", Days: all, Enabled: true},
+		{MAC: "aa:bb:cc:dd:ee:03", From: "12:00", To: "13:00", Days: all, Enabled: true},
+	}
+	got := activeScheduleMACs(list, now)
+	if len(got) != 2 || got[0] != "aa:bb:cc:dd:ee:01" {
+		t.Fatalf("活跃集合不对：%v", got)
+	}
+}

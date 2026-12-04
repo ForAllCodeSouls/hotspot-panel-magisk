@@ -79,6 +79,7 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("/api/router/forward", a.auth(a.handleRouterForward))
 	mux.HandleFunc("/api/router/dns", a.auth(a.handleRouterDNS))
 	mux.HandleFunc("/api/router/notify", a.auth(a.handleRouterNotify))
+	mux.HandleFunc("/api/router/schedule", a.auth(a.handleRouterSchedule))
 	mux.HandleFunc("/api/router/traffic", a.auth(a.handleRouterTraffic))
 	mux.HandleFunc("/api/sound", a.auth(a.handleSound))
 	mux.HandleFunc("/api/sound/test", a.auth(a.handleSoundTest))
@@ -1043,4 +1044,43 @@ func (a *API) handleRouterTraffic(w http.ResponseWriter, r *http.Request) {
 	}
 	a.svc.invalidateSnapshot()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": "流量账已清零"})
+}
+
+// handleRouterSchedule 定时断网：add / remove / toggle。
+func (a *API) handleRouterSchedule(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
+		return
+	}
+	var body struct {
+		Action  string `json:"action"`
+		MAC     string `json:"mac"`
+		From    string `json:"from"`
+		To      string `json:"to"`
+		Days    []int  `json:"days"`
+		Enabled bool   `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
+		return
+	}
+	var err error
+	switch body.Action {
+	case "add":
+		err = a.svc.AddSchedule(Schedule{
+			MAC: body.MAC, From: body.From, To: body.To, Days: body.Days, Enabled: body.Enabled,
+		})
+	case "remove":
+		err = a.svc.RemoveSchedule(body.MAC, body.From, body.To)
+	case "toggle":
+		err = a.svc.ToggleSchedule(body.MAC, body.From, body.To, body.Enabled)
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "action 只能是 add/remove/toggle"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "policy": a.svc.cfg.RouterCopy()})
 }

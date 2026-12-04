@@ -475,6 +475,28 @@
                 </div>`).join('')
             : '<div class="empty">还没有转发规则</div>';
 
+        // 定时断网
+        const sch = p.schedules || [];
+        $('sch-note').textContent = sch.length ? `${sch.length} 条` : '未配置';
+        $('sch-list').innerHTML = sch.length
+            ? sch.map((x) => `<div class="sch-row${x.enabled ? '' : ' off'}" data-mac="${esc(x.mac)}" data-from="${esc(x.from)}" data-to="${esc(x.to)}">
+                    <b>${esc((s.config.names || {})[x.mac] || x.mac)}</b>
+                    <span>${esc(x.from)} → ${esc(x.to)}</span>
+                    <i>${daysLabel(x.days)}</i>
+                    <button class="mini-x" data-sch-toggle="${x.enabled ? '0' : '1'}">${x.enabled ? '停' : '开'}</button>
+                    <button class="mini-x" data-sch-del="1">×</button>
+                </div>`).join('')
+            : '<div class="empty">还没有时段规则</div>';
+
+        // 设备下拉：优先在线设备，名字 + IP 便于辨认
+        const macSel = $('sch-mac');
+        const known = (s.clients || []).slice();
+        const cur = macSel.value;
+        macSel.innerHTML = known.length
+            ? known.map((c) => `<option value="${esc(c.mac)}">${esc((s.config.names || {})[c.mac] || c.name || c.mac)}${c.ip ? ' · ' + esc(c.ip) : ''}${c.state === 'online' ? '' : '（离线）'}</option>`).join('')
+            : '<option value="">当前没有设备</option>';
+        if (cur && known.some((c) => c.mac === cur)) macSel.value = cur;
+
         // 今日流量
         const items = t.items || [];
         $('flow-total').textContent = items.length
@@ -497,6 +519,13 @@
             : (t.installed === false && items.length
                 ? '计数链未安装（可能不是 root），下面的数字来自上一次成功采样'
                 : '按客户端 IP 在 iptables 上双向计数，只统计经过热点转发的真实流量，不包含手机自己的上网。');
+    }
+
+    function daysLabel(days) {
+        if (!days || days.length === 7) return '每天';
+        if (days.length === 5 && days.every((d) => d >= 1 && d <= 5)) return '工作日';
+        if (days.length === 2 && days.includes(0) && days.includes(6)) return '周末';
+        return days.map((d) => '日一二三四五六'[d]).join('');
     }
 
     function renderEvents(events) {
@@ -1386,6 +1415,49 @@
                 server: $('dns-server').value.trim(),
             });
             toast(res.ok ? 'ok' : 'err', res.ok ? 'DNS 策略已保存' : '保存失败', res.error);
+        });
+
+        $('btn-sch-add').addEventListener('click', async () => {
+            const mac = $('sch-mac').value;
+            if (!mac) {
+                toast('warn', '先连一台设备再来加时段');
+                return;
+            }
+            const res = await post('/api/router/schedule', {
+                action: 'add',
+                mac,
+                from: $('sch-from').value,
+                to: $('sch-to').value,
+                days: $('sch-days').value.split(',').map(Number),
+                enabled: true,
+            });
+            toast(res.ok ? 'ok' : 'err', res.ok ? '时段已添加' : '添加失败', res.error);
+            if (res.ok) loadEvents();
+        });
+
+        $('btn-sch-clear').addEventListener('click', async () => {
+            if (!confirm('清空所有时段规则？')) return;
+            const res = await post('/api/router/schedule', { action: 'remove', mac: '' });
+            toast(res.ok ? 'ok' : 'err', '时段已清空', res.error);
+            if (res.ok) loadEvents();
+        });
+
+        $('sch-list').addEventListener('click', async (e) => {
+            const row = e.target.closest('.sch-row');
+            if (!row) return;
+            const base = { mac: row.dataset.mac, from: row.dataset.from, to: row.dataset.to };
+            if (e.target.dataset.schDel) {
+                const res = await post('/api/router/schedule', Object.assign({ action: 'remove' }, base));
+                toast(res.ok ? 'ok' : 'err', '时段已删除', res.error);
+            } else if (e.target.dataset.schToggle) {
+                const res = await post('/api/router/schedule', Object.assign({
+                    action: 'toggle', enabled: e.target.dataset.schToggle === '1',
+                }, base));
+                toast(res.ok ? 'ok' : 'err', '时段已切换', res.error);
+            } else {
+                return;
+            }
+            loadEvents();
         });
 
         $('btn-flow-reset').addEventListener('click', async () => {

@@ -1691,3 +1691,45 @@ canvas {
         display: none;
     }
 }
+
+.sch-list {
+    margin: 6px 0 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.sch-row {
+    display: grid;
+    grid-template-columns: minmax(70px, 1fr) auto 54px 24px 24px;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 9px;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    background: var(--panel-2);
+    font-size: 12px;
+}
+
+.sch-row.off {
+    opacity: 0.45;
+}
+
+.sch-row b {
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.sch-row span {
+    font-family: var(--mono);
+    color: var(--blue);
+    font-size: 11px;
+}
+
+.sch-row i {
+    font-style: normal;
+    color: var(--muted-2);
+    font-size: 11px;
+}

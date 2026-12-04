@@ -25,6 +25,11 @@ const (
 	isoChain   = "HSP_ISO" // 客户端互相隔离
 	aclChain   = "HSP_ACL" // 白/黑名单
 	fwdChain   = "HSP_FWD" // 端口转发 + DNS 劫持（nat 表）
+	schChain   = "HSP_SCH" // 定时断网：到点封设备
+)
+
+const (
+	maxSchedules = 8
 )
 
 // ---------------------------------------------------------------- 策略
@@ -45,6 +50,16 @@ type DNSPolicy struct {
 	Server  string `json:"server"`
 }
 
+// Schedule 是「定时断网」的一条时段规则：在 days 的 from→to 之间封掉这台设备。
+// from > to 表示跨零点（比如 22:00→07:00），此时 days 指的是**开始那天**。
+type Schedule struct {
+	MAC     string `json:"mac"`
+	From    string `json:"from"` // HH:MM
+	To      string `json:"to"`
+	Days    []int  `json:"days"` // 0=周日 … 6=周六
+	Enabled bool   `json:"enabled"`
+}
+
 // RouterPolicy 是「路由器策略」的全部可调项，随配置一起落盘。
 type RouterPolicy struct {
 	Isolation  bool          `json:"isolation"` // 客户端隔离：禁止客人之间互相访问
@@ -53,6 +68,122 @@ type RouterPolicy struct {
 	Forwards   []ForwardRule `json:"forwards"`
 	DNS        DNSPolicy     `json:"dns"`
 	NotifyJoin bool          `json:"notify_join"` // 新设备接入时推系统通知
+	Schedules  []Schedule    `json:"schedules"`   // 定时断网
+}
+
+// parseHM 把 "22:00" / "7:5" 这类写法解析成当天的分钟数。
+func parseHM(v string) (int, error) {
+	parts := strings.Split(strings.TrimSpace(v), ":")
+	if len(parts) != 2 {
+		return 0, fmt.Errorf("时间格式应为 HH:MM：%s", v)
+	}
+	h, err := strconv.Atoi(strings.TrimSpace(parts[0]))
+	if err != nil || h < 0 || h > 23 {
+		return 0, fmt.Errorf("小时不合法：%s", v)
+	}
+	m, err := strconv.Atoi(strings.TrimSpace(parts[1]))
+	if err != nil || m < 0 || m > 59 {
+		return 0, fmt.Errorf("分钟不合法：%s", v)
+	}
+	return h*60 + m, nil
+}
+
+func formatHM(min int) string {
+	return fmt.Sprintf("%02d:%02d", min/60, min%60)
+}
+
+// normalizeSchedule 校验并整理一条时段规则；days 为空视为每天都生效。
+func normalizeSchedule(sc Schedule) (Schedule, error) {
+	if !validMAC(sc.MAC) {
+		return sc, fmt.Errorf("MAC 不合法")
+	}
+	from, err := parseHM(sc.From)
+	if err != nil {
+		return sc, err
+	}
+	to, err := parseHM(sc.To)
+	if err != nil {
+		return sc, err
+	}
+	if from == to {
+		return sc, fmt.Errorf("开始与结束不能相同")
+	}
+	days := make([]int, 0, 7)
+	seen := map[int]bool{}
+	if len(sc.Days) == 0 {
+		for i := 0; i < 7; i++ {
+			days = append(days, i)
+		}
+	} else {
+		for _, d := range sc.Days {
+			if d < 0 || d > 6 || seen[d] {
+				continue
+			}
+			seen[d] = true
+			days = append(days, d)
+		}
+		if len(days) == 0 {
+			return sc, fmt.Errorf("没有有效星期")
+		}
+	}
+	sort.Ints(days)
+	return Schedule{
+		MAC: strings.ToLower(sc.MAC), From: formatHM(from), To: formatHM(to),
+		Days: days, Enabled: sc.Enabled,
+	}, nil
+}
+
+// scheduleActive 判断某条规则在这一刻是否应当断网。
+func scheduleActive(sc Schedule, now time.Time) bool {
+	if !sc.Enabled {
+		return false
+	}
+	from, err1 := parseHM(sc.From)
+	to, err2 := parseHM(sc.To)
+	if err1 != nil || err2 != nil || from == to {
+		return false
+	}
+	minNow := now.Hour()*60 + now.Minute()
+	day := int(now.Weekday())
+	if from < to {
+		return containsDay(sc.Days, day) && minNow >= from && minNow < to
+	}
+	// 跨零点：今天 from 之后，或昨天 to 之前（昨天开的窗一直管到今天早上）
+	if minNow >= from && containsDay(sc.Days, day) {
+		return true
+	}
+	if minNow < to && containsDay(sc.Days, (day+6)%7) {
+		return true
+	}
+	return false
+}
+
+func containsDay(days []int, d int) bool {
+	for _, x := range days {
+		if x == d {
+			return true
+		}
+	}
+	return false
+}
+
+// activeScheduleMACs 返回此刻需要断网的 MAC 集合（去重，稳定顺序）。
+func activeScheduleMACs(list []Schedule, now time.Time) []string {
+	set := map[string]bool{}
+	var out []string
+	for _, sc := range list {
+		if !scheduleActive(sc, now) {
+			continue
+		}
+		mac := strings.ToLower(sc.MAC)
+		if set[mac] {
+			continue
+		}
+		set[mac] = true
+		out = append(out, mac)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func normalizeACLMode(mode string) string {
@@ -243,7 +374,11 @@ func (t *TrafficStore) Apply(iface string, clients []Client) []string {
 	)
 	n := 0
 	for _, c := range clients {
-		if !validMAC(c.MAC) || !validIP(c.IP) {
+		if !validMAC(c.MAC) {
+			continue
+		}
+		t.item(c.MAC)
+		if !validIP(c.IP) {
 			continue
 		}
 		// 规则挂在 FORWARD 最前面，命中后 RETURN 原路返回到 FORWARD 的下一条，
@@ -372,7 +507,7 @@ func (t *TrafficStore) Decay(online map[string]bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for mac, it := range t.items {
-		if !online[mac] && it.UpBps != 0 && it.DownBps != 0 {
+		if !online[mac] && (it.UpBps != 0 || it.DownBps != 0) {
 			it.UpBps, it.DownBps = 0, 0
 		}
 	}
@@ -586,7 +721,7 @@ func (e *EventLog) Presence() map[string]int64 {
 // resetHooks 把三条链在 FORWARD 上的挂载点清掉（每条最多 5 个重复挂载）。
 func resetHooksCmds() []string {
 	var cmds []string
-	for _, chain := range []string{countChain, aclChain, isoChain} {
+	for _, chain := range []string{countChain, aclChain, isoChain, schChain} {
 		cmds = append(cmds, fmt.Sprintf(
 			"for i in 1 2 3 4 5; do iptables -w -D FORWARD -j %s 2>/dev/null || break; done", chain))
 	}
@@ -657,6 +792,23 @@ func (s *Service) applyRouterPolicy() []string {
 			fmt.Sprintf("iptables -w -A %s -i %s -o %s -j DROP", isoChain, iface, iface),
 			"iptables -w -C FORWARD -j "+isoChain+" 2>/dev/null || iptables -w -I FORWARD 3 -j "+isoChain,
 		)
+	}
+
+	// 定时断网：只把「此刻在时段内」的设备写进链。切换由 build() 每轮检查，
+	// 到点/过点各重建一次，其余时候不动 iptables。
+	cmds = append(cmds,
+		"iptables -w -N "+schChain+" 2>/dev/null",
+		"iptables -w -F "+schChain+" 2>/dev/null",
+	)
+	now := time.Now()
+	active := activeScheduleMACs(p.Schedules, now)
+	for _, mac := range active {
+		cmds = append(cmds, fmt.Sprintf(
+			"iptables -w -A %s -i %s -m mac --mac-source %s -j DROP", schChain, iface, mac))
+	}
+	if len(active) > 0 {
+		cmds = append(cmds, "iptables -w -C FORWARD -j "+schChain+" 2>/dev/null || iptables -w -I FORWARD 2 -j "+schChain)
+		log.Printf("定时断网生效：%d 台设备（%s）", len(active), strings.Join(active, ","))
 	}
 
 	// 端口转发 + DNS 劫持（nat 表）
@@ -835,6 +987,61 @@ func (s *Service) SetDNSPolicy(on bool, server string) error {
 }
 
 // SetNotifyJoin 开关新设备通知。
+// AddSchedule 增一条定时断网。同一台设备同一时段重复添加会覆盖（改开关用 toggle）。
+func (s *Service) AddSchedule(sc Schedule) error {
+	n, err := normalizeSchedule(sc)
+	if err != nil {
+		return err
+	}
+	p := s.cfg.RouterCopy()
+	for i, old := range p.Schedules {
+		if old.MAC == n.MAC && old.From == n.From && old.To == n.To {
+			p.Schedules[i] = n
+			return s.SetRouter(p)
+		}
+	}
+	if len(p.Schedules) >= maxSchedules {
+		return fmt.Errorf("最多 %d 条时段规则", maxSchedules)
+	}
+	p.Schedules = append(p.Schedules, n)
+	return s.SetRouter(p)
+}
+
+// RemoveSchedule 删一条；mac 为空表示清空全部。
+func (s *Service) RemoveSchedule(mac, from, to string) error {
+	p := s.cfg.RouterCopy()
+	if mac == "" {
+		p.Schedules = nil
+		return s.SetRouter(p)
+	}
+	out := p.Schedules[:0]
+	hit := false
+	for _, sc := range p.Schedules {
+		if strings.EqualFold(sc.MAC, mac) && (from == "" || sc.From == from) && (to == "" || sc.To == to) {
+			hit = true
+			continue
+		}
+		out = append(out, sc)
+	}
+	if !hit {
+		return fmt.Errorf("没有匹配的时段规则")
+	}
+	p.Schedules = out
+	return s.SetRouter(p)
+}
+
+// ToggleSchedule 单独开关一条时段，不用删了重加。
+func (s *Service) ToggleSchedule(mac, from, to string, enabled bool) error {
+	p := s.cfg.RouterCopy()
+	for i, sc := range p.Schedules {
+		if strings.EqualFold(sc.MAC, mac) && (from == "" || sc.From == from) && (to == "" || sc.To == to) {
+			p.Schedules[i].Enabled = enabled
+			return s.SetRouter(p)
+		}
+	}
+	return fmt.Errorf("没有匹配的时段规则")
+}
+
 func (s *Service) SetNotifyJoin(on bool) error {
 	p := s.cfg.RouterCopy()
 	p.NotifyJoin = on

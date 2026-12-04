@@ -187,6 +187,17 @@ func LoadConfig(path string) *Config {
 	if c.Router.DNS.Server == "" {
 		c.Router.DNS.Server = "223.5.5.5"
 	}
+	// 时段规则逐条校验：改坏了就丢掉那一条，而不是让整份配置起不来
+	if len(c.Router.Schedules) > maxSchedules {
+		c.Router.Schedules = c.Router.Schedules[:maxSchedules]
+	}
+	valid := make([]Schedule, 0, len(c.Router.Schedules))
+	for _, sc := range c.Router.Schedules {
+		if n, err := normalizeSchedule(sc); err == nil {
+			valid = append(valid, n)
+		}
+	}
+	c.Router.Schedules = valid
 	if c.Chime.QuietFrom < 0 || c.Chime.QuietFrom > 23 {
 		c.Chime.QuietFrom = 23
 	}
@@ -390,6 +401,7 @@ func (c *Config) RouterCopy() RouterPolicy {
 	// 切片是引用，拷一份出去，避免调用方改到配置本体
 	out.Allowed = append([]string{}, c.Router.Allowed...)
 	out.Forwards = append([]ForwardRule{}, c.Router.Forwards...)
+	out.Schedules = append([]Schedule{}, c.Router.Schedules...)
 	return out
 }
 
@@ -398,6 +410,7 @@ func (c *Config) SetRouter(p RouterPolicy) {
 	p.ACLMode = normalizeACLMode(p.ACLMode)
 	p.Allowed = append([]string{}, p.Allowed...)
 	p.Forwards = append([]ForwardRule{}, p.Forwards...)
+	p.Schedules = append([]Schedule{}, p.Schedules...)
 	c.Router = p
 	c.mu.Unlock()
 	_ = c.Save()

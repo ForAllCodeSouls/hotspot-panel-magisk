@@ -250,6 +250,17 @@ check "非法 DNS 被拒" "$(code 409 -b "$COOKIE" -X POST -H 'Content-Type: app
 check "关新设备通知" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"enabled":false}' "$BASE/api/router/notify")" "200"
 check "通知开关落盘" "$(cfg 'c["router"]["notify_join"]')" "False"
 
+check "加定时断网" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"action":"add","mac":"3c:5a:b4:11:22:33","from":"22:00","to":"07:00","days":[1,2,3,4,5],"enabled":true}' "$BASE/api/router/schedule")" "200"
+check "时段落盘" "$(cfg 'len(c["router"]["schedules"])')" "1"
+check "时段时间已规范化" "$(cfg 'c["router"]["schedules"][0]["from"] + "-" + c["router"]["schedules"][0]["to"]')" "22:00-07:00"
+check "非法时间被拒" "$(code 409 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"action":"add","mac":"3c:5a:b4:11:22:33","from":"25:00","to":"07:00"}' "$BASE/api/router/schedule")" "409"
+check "开始等于结束被拒" "$(code 409 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"action":"add","mac":"3c:5a:b4:11:22:33","from":"12:00","to":"12:00"}' "$BASE/api/router/schedule")" "409"
+check "非法 action 被拒" "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"action":"爆炸"}' "$BASE/api/router/schedule")" "400"
+check "关掉时段" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"action":"toggle","mac":"3c:5a:b4:11:22:33","from":"22:00","to":"07:00","enabled":false}' "$BASE/api/router/schedule")" "200"
+check "时段开关落盘" "$(cfg 'c["router"]["schedules"][0]["enabled"]')" "False"
+check "删除时段" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"action":"remove","mac":"3c:5a:b4:11:22:33","from":"22:00","to":"07:00"}' "$BASE/api/router/schedule")" "200"
+check "时段已清空" "$(cfg 'len(c["router"]["schedules"])')" "0"
+
 check "清空流量账" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"mac":""}' "$BASE/api/router/traffic")" "200"
 
 echo
