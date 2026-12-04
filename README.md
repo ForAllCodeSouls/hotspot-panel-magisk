@@ -44,6 +44,12 @@
 | 充电保护 | 自动探测可写的停充节点，到上限写停、降到下限恢复 | 需要内核暴露 `charging_enabled` 等节点 |
 | 自定义播报 | `POST /api/sound/speak` 传任意文字，App 侧 TTS 念出来；没装 App 时降级为通知 | 真朗读依赖系统中文 TTS 引擎 |
 | 整点报时 | 后台 5 秒一跳看表，整点/半点触发；App 在装则走广播，否则 tinyplay/stagefright/通知音 | 朗读时间需装 App 且系统有中文 TTS |
+| 客户端隔离 | 自建链 `HSP_ISO`：`-i wlan1 -o wlan1 -j DROP`，挂在 `FORWARD` 第 3 位 | 需要 root + iptables |
+| 白 / 黑名单 | 自建链 `HSP_ACL`：黑名单逐 MAC `DROP`，白名单逐 MAC `RETURN` + 末尾整接口 `DROP` | 同上；只覆盖 IPv4 |
+| 端口转发 | `nat` 表 `HSP_FWD`：`DNAT` 到内网客户端，最多 16 条 | 同上 |
+| DNS 劫持 | 同一条链上把 UDP/TCP 53 端口改写为指定 DNS | 客户端用 DoT/DoH 时绕不过 |
+| 按客户端流量账 | 自建链 `HSP_CNT` 按 IP 双向计数，`-x` 读精确字节，跨日只清今日 | 同封禁，需 root |
+| 接入记录 | 进程内状态机 + `events.json`，首轮不刷屏、离开 45 秒宽限 | — |
 
 能力探测在启动时跑一次，拿不到的能力会在面板里置灰，不会假装成功。真机上排查优先用面板的「导出诊断」，里面带着每一项的原始报错。
 
@@ -92,6 +98,7 @@
 | `phone_alerts` | `enabled` / `warn` / `critical` / `emergency` / `renotify_min`，默认 开、30、15、5、15 |
 | `charge_guard` | `enabled` / `stop_at` / `resume_at`，默认 关、80、75；恢复下限必须低于停止上限 |
 | `chime` | `enabled` / `on_hour` / `on_half` / `quiet_from` / `quiet_to` / `speak_time` / `tick`，默认 开、整点、静默 23→7 |
+| `router` | `isolation` / `acl_mode`（off、black、white）/ `allowed` / `forwards` / `dns` / `notify_join`，见第九节 |
 
 ---
 
@@ -274,6 +281,60 @@ POST /api/sound/speak
 
 ---
 
+## 六点六、路由器策略（v1.11.0）
+
+前面几版把「热点」这一层管得比较全了：能开能关、能踢人、能限速、能看客户端。但真按路由器后台的用法去用，还缺五件东西——**谁能上、谁和谁能互访、谁能被外网访问、DNS 归谁管、谁在偷跑流量**。这一版补齐这五件，全部落在 iptables 上（没有 root 时前端会标「计数链未安装」，不会假装生效）。
+
+### 为什么安卓热点能用 iptables 管
+
+安卓的 SoftAP 是**路由式转发**，不是桥接：客户端拿到的 `192.168.43.x` 由手机分配，手机自己是 `192.168.43.1`，客户端之间互访、客户端出网都要经过内核的 `FORWARD` 链。所以在这里挂规则是**真的生效**，而不是像某些桥接 AP 那样只能靠驱动层的客户端隔离。
+
+面板建了四条自定义链，各自职责单一：
+
+| 链 | 挂点 | 作用 |
+| --- | --- | --- |
+| `HSP_CNT` | `FORWARD` 第 1 条 | 按客户端 IP 双向计数，目标 `RETURN` 只记账、不改转发结果 |
+| `HSP_ACL` | `FORWARD` 第 2 条 | 黑名单按 MAC `DROP`；白名单按 MAC `RETURN`，末尾对整接口 `DROP` |
+| `HSP_ISO` | `FORWARD` 第 3 条 | `-i wlan1 -o wlan1 -j DROP`，客户机之间互相看不见 |
+| `HSP_FWD` | `nat` 表 `PREROUTING` | DNS 劫持（`-p udp --dport 53` 改写到指定服务器）+ 端口转发 `DNAT` |
+
+挂载顺序是 `CNT@1 → ACL@2 → ISO@3`：先计数（无论最终放行还是拦截都要算到人头上），再判黑白名单，最后拦内网互访。每次改动都是「先按序号删 1~5 次再按新配置建」，所以重复下发不会堆规则。
+
+### 五块功能
+
+**客户端隔离**：一个开关。开了以后连着热点的设备互相 ping 不通、也传不了文件，但都能正常上网。适合把热点给客人用。
+
+**白 / 黑名单**：三档 `off / black / white`。黑名单是逐 MAC `DROP`；白名单是逐 MAC `RETURN`，链末尾对整接口 `DROP`——所以白名单一旦打开，**名单外的人立刻断网**。为了避免「一点白名单把自家设备全踢了」，面板切白名单时会弹确认框，并把当前在线设备的 MAC 自动塞进去（也可以点「放行当前全部」补录）。名单按 MAC 存，客户端换 IP 也不影响。
+
+**端口转发**：把手机对外暴露的端口转到某个内网客户端，比如 `8080 → 192.168.43.100:80`，用手机当跳板访问客户机上的服务。最多 16 条，端口 + 协议（tcp/udp/both）做唯一键，同端口同协议重复添加会被拒（409）。内网端口留空则等于外网端口。
+
+**DNS 策略**：打开后把客户端发往 53 端口（UDP/TCP）的查询在 `nat/PREROUTING` 上 `DNAT` 到指定的 DNS（默认 `223.5.5.5`）。客户端里写死的 `114.114.114.114` 也会被改写——这是让「能连不能上网」的客人一键恢复上网的最快办法。
+
+**今日流量账**：按客户端 IP 双向计数，跨零点只清今日保留累计。面板上按今日总量倒序显示前 8 台，设备行里也能直接看到「今日 ↓x ↑y」。
+
+### 流量账的几个坑（都写在代码里了）
+
+1. **必须 `iptables -L -x`**：不带 `-x` 时 iptables 会把 `98765432` 显示成 `98M`，精度直接丢掉，累计几十 GB 后会失真到没法看。
+2. **规则要一次下发**：8 台设备就是 16 条规则，逐条 `exec` 会 fork 16 次，在手机上每次 20~40ms，一轮轮询直接把面板拖慢。现在全部拼成一条 shell 一次执行。
+3. **重建后第一轮只记基线**：规则刚建时计数器从 0 开始，如果直接拿「当前计数 - 上次计数」会得到 0 或负值。所以重建后打 `baseline` 标记，下一次采样只记基线不累加。
+4. **注释就是索引**：每条规则带 `-m comment --comment "u:aa:bb:cc:dd:ee:ff"`，解析时从行尾注释取 key。比按行号顺序对应稳，重建规则也不会串。
+5. **签名没变就不碰 iptables**：指纹是「接口 + 排序后的 `mac=ip` 串」，顺序无关。只要客户端集合没变，每轮轮询只跑一条 `iptables -L` 读计数。
+
+**口径限制**：计数只覆盖 IPv4。安卓 11 的 SoftAP 会给客户端下发 IPv6 地址，白黑名单与隔离在 v6 链路上目前是漏的（`ip6tables` 没挂）。要严格管控就把热点的 IPv6 关掉，或等后续版本补 `ip6tables`。
+
+### 连接记录与新设备通知
+
+`events.json` 记接入/离开，上限 300 条，面板显示最近 20 条。这里有两个刻意的设计：
+
+- **首轮不刷屏**：进程刚起来时已经在线的设备记进在线表但不写 `join`，否则每次重启面板都会看到一屏「XX 接入」。
+- **离开有 45 秒宽限**：WiFi 客户端会周期性休眠、RSSI 抖动导致短暂掉线，如果一消失就记 `leave`，记录里全是没有意义的抖动。超过 `leaveGrace` 才记一条离开。
+
+`notify_join` 打开时，新设备接入会走安卓通知（和电量告警同一个通道），正文是「名称 连上了热点（MAC） · IP」。
+
+### 接口
+
+`GET /api/router`（策略 + 流量 + 记录 + 在线时长 + 能力探测）、`POST /api/router/isolation`、`POST /api/router/acl`（`{"mode","auto_macs"}`）、`POST /api/router/allow`（`{"mac","allowed"}`）、`POST /api/router/forward`（`{"action":"add|remove",...}`）、`POST /api/router/dns`、`POST /api/router/notify`、`POST /api/router/traffic`（`{"mac":""}` 清全部）。`/api/state` 里也会带上 `router` 策略与 `traffic` 汇总，前端不必多拉一次。
+
 ## 七、Magisk 操作按钮与一次性动作
 
 点「操作」默认只打印状态（进程、地址、口令、接口、在线数）。
@@ -440,7 +501,7 @@ CI 能替掉一部分真机验证，但不是全部。分三层看：
 
 ```
 .github/workflows/ci.yml     四个 job：build-test / e2e-panel / netns-rules / android-smoke
-scripts/e2e-mock.sh          面板接口端到端断言（27 项，mock 模式，本机就能跑）
+scripts/e2e-mock.sh          面板接口端到端断言（108 项，mock 模式，本机就能跑）
 scripts/netns-rules.sh       在 ap/cl 两个命名空间之间真跑限速与封禁，实测速率与丢包
 scripts/android-smoke.sh     把二进制推进模拟器跑起来，导出能力探测与诊断包
 ```

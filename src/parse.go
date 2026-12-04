@@ -156,6 +156,12 @@ type Client struct {
 	Name          string `json:"name"`
 	IsNew         bool   `json:"is_new"`
 	FirstSeenS    *int64 `json:"first_seen_s"`
+
+	// 流量账（来自 iptables 计数链，和 /sys 的瞬时速率是两套口径）
+	TodayUp   int64 `json:"today_up"`
+	TodayDown int64 `json:"today_down"`
+	TotalUp   int64 `json:"total_up"`
+	TotalDown int64 `json:"total_down"`
 }
 
 type Counter struct {

@@ -61,6 +61,7 @@ type Config struct {
 	Blocked       []string             `json:"blocked"`
 	PhoneAlerts   PhoneAlerts          `json:"phone_alerts"`
 	ChargeGuard   ChargeGuard          `json:"charge_guard"`
+	Router        RouterPolicy         `json:"router"`
 	Chime         ChimeConfig          `json:"chime"`
 	Version       string               `json:"version"`
 
@@ -101,9 +102,11 @@ func newDefaultConfig(path string) *Config {
 		Blocked:     []string{},
 		PhoneAlerts: PhoneAlerts{Enabled: true, Warn: 30, Critical: 15, Emergency: 5, RenotifyMin: 15},
 		ChargeGuard: ChargeGuard{Enabled: false, StopAt: 80, ResumeAt: 75, MinIntervalMin: 10},
-		Chime:       ChimeConfig{Enabled: true, OnHour: true, OnHalf: false, QuietFrom: 23, QuietTo: 7, SpeakTime: true, Tick: true},
-		Version:     Version,
-		path:        path,
+		Router:      RouterPolicy{ACLMode: "off", NotifyJoin: true, Allowed: []string{}},
+
+		Chime:   ChimeConfig{Enabled: true, OnHour: true, OnHalf: false, QuietFrom: 23, QuietTo: 7, SpeakTime: true, Tick: true},
+		Version: Version,
+		path:    path,
 	}
 }
 
@@ -175,6 +178,14 @@ func LoadConfig(path string) *Config {
 	}
 	if c.ChargeGuard.MinIntervalMin < 0 || c.ChargeGuard.MinIntervalMin > 180 {
 		c.ChargeGuard.MinIntervalMin = 10
+	}
+	c.Router.ACLMode = normalizeACLMode(c.Router.ACLMode)
+	if c.Router.Allowed == nil {
+		c.Router.Allowed = []string{}
+	}
+	// 老配置里没有 router 段，ACLMode 会是空串，这里统一补成 off
+	if c.Router.DNS.Server == "" {
+		c.Router.DNS.Server = "223.5.5.5"
 	}
 	if c.Chime.QuietFrom < 0 || c.Chime.QuietFrom > 23 {
 		c.Chime.QuietFrom = 23
@@ -370,4 +381,53 @@ func (c *Config) SetChime(v ChimeConfig) {
 	c.Chime = v
 	c.mu.Unlock()
 	_ = c.Save()
+}
+
+func (c *Config) RouterCopy() RouterPolicy {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := c.Router
+	// 切片是引用，拷一份出去，避免调用方改到配置本体
+	out.Allowed = append([]string{}, c.Router.Allowed...)
+	out.Forwards = append([]ForwardRule{}, c.Router.Forwards...)
+	return out
+}
+
+func (c *Config) SetRouter(p RouterPolicy) {
+	c.mu.Lock()
+	p.ACLMode = normalizeACLMode(p.ACLMode)
+	p.Allowed = append([]string{}, p.Allowed...)
+	p.Forwards = append([]ForwardRule{}, p.Forwards...)
+	c.Router = p
+	c.mu.Unlock()
+	_ = c.Save()
+}
+
+// AddAllowed 把一台设备加进白名单（同时从黑名单里拿掉，否则会自相矛盾）。
+func (c *Config) AddAllowed(mac string) {
+	valid := validMAC(mac)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !valid {
+		return
+	}
+	for _, item := range c.Router.Allowed {
+		if item == mac {
+			return
+		}
+	}
+	c.Router.Allowed = append(c.Router.Allowed, mac)
+	sort.Strings(c.Router.Allowed)
+}
+
+func (c *Config) RemoveAllowed(mac string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := c.Router.Allowed[:0]
+	for _, item := range c.Router.Allowed {
+		if item != mac {
+			out = append(out, item)
+		}
+	}
+	c.Router.Allowed = out
 }

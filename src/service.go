@@ -47,6 +47,9 @@ type Service struct {
 	phone *PhoneHub
 	chime *ChimeHub
 
+	traffic *TrafficStore
+	events  *EventLog
+
 	stopMu      sync.Mutex
 	autoStopAt  time.Time
 	autoStopJob *time.Timer
@@ -86,6 +89,8 @@ func NewService(cfg *Config, mock bool) *Service {
 	}
 	s.phone = NewPhoneHub(mock)
 	s.chime = NewChimeHub(cfg, cfg.PathDir(), mock)
+	s.traffic = NewTrafficStore(cfg.PathDir())
+	s.events = NewEventLog(cfg.PathDir())
 	go s.qosWorker()
 	go s.phoneLoop()
 	go s.chimeLoop()
@@ -166,12 +171,37 @@ func (s *Service) build() map[string]any {
 	chart := s.pushChart(now, hot.Total, len(clients))
 	s.trackQoS(ipByMAC)
 
+	// 流量账：先在热点接口上维护计数规则，再采样累加。
+	// 规则只在「设备/IP 组合变化」时重建，平时每轮只读一次 iptables。
+	if s.traffic != nil {
+		if errs := s.traffic.Apply(hot.Iface, clients); len(errs) > 0 {
+			s.SetErr(strings.Join(errs, "; "))
+		}
+		s.traffic.Sample(hot.Iface)
+		online := map[string]bool{}
+		for _, c := range clients {
+			if c.State == "online" {
+				online[c.MAC] = true
+			}
+		}
+		s.traffic.Decay(online)
+		s.traffic.Attach(clients)
+	}
+	if s.events != nil {
+		if joins := s.events.Observe(clients, s.cfg.NamesCopy()); len(joins) > 0 {
+			s.notifyJoin(joins)
+		}
+	}
+
 	state := s.baseState(now)
 	state["hotspot"] = hot
 	state["device"] = dev
 	state["upstream"] = up
 	state["clients"] = clients
 	state["chart"] = chart
+	if s.traffic != nil {
+		state["traffic"] = s.traffic.Snapshot(s.cfg.NamesCopy())
+	}
 	if s.phone != nil {
 		state["phone"] = s.phone.Snapshot(s.cfg)
 		if s.chime != nil {
@@ -238,6 +268,7 @@ func (s *Service) baseState(now time.Time) map[string]any {
 		},
 		"auto_stop_at":   stopAt,
 		"auto_stop_in_s": stopLeft,
+		"router":         s.cfg.RouterCopy(),
 		"backend": map[string]any{
 			"name":     "hotspotd",
 			"version":  Version,
@@ -771,6 +802,32 @@ func (s *Service) Reapply() {
 	if s.col.caps.Capabilities.RateLimit && s.cfg.LimitCount() > 0 {
 		if errs := s.applyQoSSafe(s.clientIPMap()); len(errs) > 0 {
 			s.SetErr(strings.Join(errs, "; "))
+		}
+	}
+	if errs := s.applyRouterPolicy(); len(errs) > 0 {
+		s.SetErr(strings.Join(errs, "; "))
+	}
+}
+
+// notifyJoin 有新设备连上时推一条系统通知。默认开，可在面板关掉。
+func (s *Service) notifyJoin(joins []Event) {
+	if !s.cfg.RouterCopy().NotifyJoin {
+		return
+	}
+	for _, ev := range joins {
+		name := ev.Name
+		if name == "" {
+			name = vendorOf(ev.MAC)
+		}
+		if name == "" {
+			name = "未知设备"
+		}
+		body := fmt.Sprintf("%s 连上了热点（%s）", name, ev.MAC)
+		if ev.IP != "" {
+			body += " · " + ev.IP
+		}
+		if err := notifyAndroid("新设备接入", body); err != nil {
+			log.Printf("新设备通知失败：%v", err)
 		}
 	}
 }

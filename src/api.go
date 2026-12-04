@@ -72,6 +72,14 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("/api/phone/charge", a.auth(a.handlePhoneCharge))
 	mux.HandleFunc("/api/phone/notify", a.auth(a.handlePhoneNotify))
 	mux.HandleFunc("/api/phone/deep", a.auth(a.handlePhoneDeep))
+	mux.HandleFunc("/api/router", a.auth(a.handleRouter))
+	mux.HandleFunc("/api/router/isolation", a.auth(a.handleRouterIsolation))
+	mux.HandleFunc("/api/router/acl", a.auth(a.handleRouterACL))
+	mux.HandleFunc("/api/router/allow", a.auth(a.handleRouterAllow))
+	mux.HandleFunc("/api/router/forward", a.auth(a.handleRouterForward))
+	mux.HandleFunc("/api/router/dns", a.auth(a.handleRouterDNS))
+	mux.HandleFunc("/api/router/notify", a.auth(a.handleRouterNotify))
+	mux.HandleFunc("/api/router/traffic", a.auth(a.handleRouterTraffic))
 	mux.HandleFunc("/api/sound", a.auth(a.handleSound))
 	mux.HandleFunc("/api/sound/test", a.auth(a.handleSoundTest))
 	mux.HandleFunc("/api/sound/speak", a.auth(a.handleSoundSpeak))
@@ -890,4 +898,149 @@ func (a *API) handlePhoneDeep(w http.ResponseWriter, r *http.Request) {
 		a.svc.phone.deep = deepCache{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deep": a.svc.phone.CollectDeep()})
+}
+
+// ---------------------------------------------------------------- 路由器策略
+
+func (a *API) handleRouter(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 GET"})
+		return
+	}
+	snap := a.svc.RouterSnapshot()
+	snap["ok"] = true
+	snap["caps"] = map[string]any{
+		"root": a.svc.col != nil && a.svc.col.caps.Level == "root",
+	}
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (a *API) handleRouterIsolation(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
+		return
+	}
+	var body struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
+		return
+	}
+	replyResult(w, "", a.svc.SetIsolation(body.Enabled))
+}
+
+func (a *API) handleRouterACL(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
+		return
+	}
+	var body struct {
+		Mode     string   `json:"mode"`
+		AutoMACs []string `json:"auto_macs"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
+		return
+	}
+	replyResult(w, "访问模式："+normalizeACLMode(body.Mode), a.svc.SetACLMode(body.Mode, body.AutoMACs))
+}
+
+func (a *API) handleRouterAllow(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
+		return
+	}
+	var body struct {
+		MAC     string `json:"mac"`
+		Allowed bool   `json:"allowed"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
+		return
+	}
+	if !validMAC(strings.ToLower(strings.TrimSpace(body.MAC))) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "MAC 地址格式不正确"})
+		return
+	}
+	replyResult(w, "", a.svc.SetAllowed(strings.ToLower(strings.TrimSpace(body.MAC)), body.Allowed))
+}
+
+func (a *API) handleRouterForward(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
+		return
+	}
+	var body struct {
+		Action string `json:"action"`
+		Proto  string `json:"proto"`
+		Port   int    `json:"port"`
+		ToIP   string `json:"to_ip"`
+		ToPort int    `json:"to_port"`
+		Note   string `json:"note"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
+		return
+	}
+	switch body.Action {
+	case "add":
+		rule := ForwardRule{Proto: body.Proto, Port: body.Port, ToIP: strings.TrimSpace(body.ToIP), ToPort: body.ToPort, Note: body.Note}
+		replyResult(w, "", a.svc.AddForward(rule))
+	case "remove":
+		replyResult(w, "", a.svc.RemoveForward(body.Proto, body.Port))
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "action 只能是 add / remove"})
+	}
+}
+
+func (a *API) handleRouterDNS(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
+		return
+	}
+	var body struct {
+		Enabled bool   `json:"enabled"`
+		Server  string `json:"server"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
+		return
+	}
+	replyResult(w, "", a.svc.SetDNSPolicy(body.Enabled, strings.TrimSpace(body.Server)))
+}
+
+func (a *API) handleRouterNotify(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
+		return
+	}
+	var body struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
+		return
+	}
+	replyResult(w, "", a.svc.SetNotifyJoin(body.Enabled))
+}
+
+func (a *API) handleRouterTraffic(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
+		return
+	}
+	var body struct {
+		MAC string `json:"mac"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	if body.MAC != "" && !validMAC(strings.ToLower(body.MAC)) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "MAC 地址格式不正确"})
+		return
+	}
+	if a.svc.traffic != nil {
+		a.svc.traffic.Reset(strings.ToLower(body.MAC))
+	}
+	a.svc.invalidateSnapshot()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": "流量账已清零"})
 }

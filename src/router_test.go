@@ -1,0 +1,226 @@
+package main
+
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+// 真机 iptables -w -L HSP_CNT -v -n -x 的输出片段（-x 才不会被缩写成 1234K）
+const counterDump = `Chain HSP_CNT (1 references)
+ pkts      bytes target     prot opt in     out     source               destination
+   12     98765432 RETURN     all  --  wlan1  *       192.168.43.100       0.0.0.0/0   /* d:aa:bb:cc:dd:ee:03 */
+    8     1234567 RETURN     all  --  *      wlan1   0.0.0.0/0            192.168.43.100      /* u:aa:bb:cc:dd:ee:03 */
+    3       4200 RETURN     all  --  wlan1  *       192.168.43.101       0.0.0.0/0   /* d:aa:bb:cc:dd:ee:04 */
+    1        900 RETURN     all  --  wlan1  *       192.168.43.102       0.0.0.0/0
+`
+
+func TestParseCounterDump(t *testing.T) {
+	got := parseCounterDump(counterDump)
+	if got["d:aa:bb:cc:dd:ee:03"] != 98765432 {
+		t.Fatalf("下行字节没解析对：%v", got)
+	}
+	if got["u:aa:bb:cc:dd:ee:03"] != 1234567 {
+		t.Fatalf("上行字节没解析对：%v", got)
+	}
+	if got["d:aa:bb:cc:dd:ee:04"] != 4200 {
+		t.Fatalf("第二台设备没解析对：%v", got)
+	}
+	// 没有注释的行必须忽略（不能把空 key 写进账本）
+	if len(got) != 3 {
+		t.Fatalf("不该出现的条目被收进账本：%v", got)
+	}
+	// 空输入不能 panic
+	if len(parseCounterDump("")) != 0 {
+		t.Fatal("空输出应返回空表")
+	}
+}
+
+func TestTrafficSignatureStable(t *testing.T) {
+	a := []Client{{MAC: "aa:bb:cc:dd:ee:01", IP: "192.168.43.101"}, {MAC: "aa:bb:cc:dd:ee:02", IP: "192.168.43.102"}}
+	b := []Client{{MAC: "aa:bb:cc:dd:ee:02", IP: "192.168.43.102"}, {MAC: "aa:bb:cc:dd:ee:01", IP: "192.168.43.101"}}
+	if trafficSignature("wlan1", a) != trafficSignature("wlan1", b) {
+		t.Fatal("顺序不同应当产生同一指纹，否则每轮都会重建 iptables")
+	}
+	if trafficSignature("wlan1", a) == trafficSignature("wlan0", a) {
+		t.Fatal("换接口必须产生新指纹")
+	}
+
+	// 非法 / 未拿到 IP 的设备不参与计数规则，但也不能让指纹抖动
+	c := append([]Client{}, a...)
+	c = append(c, Client{MAC: "bad", IP: "1.2.3"})
+	if trafficSignature("wlan1", c) != trafficSignature("wlan1", a) {
+		t.Fatal("非法条目应当被忽略")
+	}
+}
+
+func TestNormalizeACLMode(t *testing.T) {
+	cases := map[string]string{
+		"":      "off",
+		"off":   "off",
+		"BLACK": "black",
+		"white": "white",
+		"乱写":    "off",
+	}
+	for in, want := range cases {
+		if got := normalizeACLMode(in); got != want {
+			t.Fatalf("normalizeACLMode(%q)=%q，期望 %q", in, got, want)
+		}
+	}
+}
+
+func TestNormalizeForward(t *testing.T) {
+	ok := ForwardRule{Proto: "tcp", Port: 8080, ToIP: "192.168.43.100", ToPort: 80, Note: "微博"}
+	got, err := normalizeForward(ok)
+	if err != nil {
+		t.Fatalf("正常规则被拒：%v", err)
+	}
+	if got.Proto != "tcp" || got.ToPort != 80 {
+		t.Fatalf("规则被改坏：%+v", got)
+	}
+
+	// 只写外网端口时，内网端口默认同端口
+	got, err = normalizeForward(ForwardRule{Proto: "both", Port: 443, ToIP: "192.168.43.9"})
+	if err != nil || got.ToPort != 443 {
+		t.Fatalf("内网端口应默认同端口：%+v %v", got, err)
+	}
+
+	bad := []ForwardRule{
+		{Proto: "sctp", Port: 80, ToIP: "192.168.43.1"},
+		{Proto: "tcp", Port: 0, ToIP: "192.168.43.1"},
+		{Proto: "tcp", Port: 70000, ToIP: "192.168.43.1"},
+		{Proto: "tcp", Port: 80, ToIP: "1.2.3"},
+		{Proto: "tcp", Port: 80, ToIP: "192.168.43.1", ToPort: -1},
+		{Proto: "tcp", Port: 80, ToIP: "367.1.1.1"},
+	}
+	for _, r := range bad {
+		if _, err := normalizeForward(r); err == nil {
+			t.Fatalf("非法规则被放过：%+v", r)
+		}
+	}
+
+	// 备注超长要截断，不能把网关命令撑爆
+	got, _ = normalizeForward(ForwardRule{Proto: "tcp", Port: 80, ToIP: "10.0.0.2", Note: strings.Repeat("备", 40)})
+	if len([]rune(got.Note)) > 24 {
+		t.Fatalf("备注没截断：%d 字", len([]rune(got.Note)))
+	}
+}
+
+func TestTrafficStoreRollDate(t *testing.T) {
+	dir := t.TempDir()
+	st := NewTrafficStore(dir)
+	if st == nil {
+		t.Fatal("store 没建起来")
+	}
+	it := st.item("aa:bb:cc:dd:ee:01")
+	it.UpToday, it.DownToday, it.UpTotal, it.DownTotal = 5, 7, 100, 700
+	st.date = "2026-01-01"
+
+	st.rollDate(time.Date(2026, 5, 2, 0, 1, 0, 0, time.Local))
+	if it.UpToday != 0 || it.DownToday != 0 {
+		t.Fatalf("跨日今日账没清零：%+v", it)
+	}
+	if it.UpTotal != 100 || it.DownTotal != 700 {
+		t.Fatalf("跨日不能动累计账：%+v", it)
+	}
+	if st.date != "2026-05-02" {
+		t.Fatalf("日期没更新：%s", st.date)
+	}
+}
+
+func TestTrafficStoreAttachSnapshot(t *testing.T) {
+	st := NewTrafficStore(t.TempDir())
+	a := st.item("aa:bb:cc:dd:ee:01")
+	a.UpToday, a.DownToday, a.UpTotal, a.DownTotal = 1<<20, 5<<20, 10<<20, 50<<20
+	b := st.item("aa:bb:cc:dd:ee:02")
+	b.DownToday = 1 << 20
+
+	clients := []Client{
+		{MAC: "aa:bb:cc:dd:ee:01", IP: "192.168.43.101"},
+		{MAC: "aa:bb:cc:dd:ee:02", IP: "192.168.43.102"},
+	}
+	st.Attach(clients)
+	if clients[0].TodayDown != 5<<20 || clients[0].TodayUp != 1<<20 {
+		t.Fatalf("Attach 没把今日用量塞进去：%+v", clients[0])
+	}
+
+	snap := st.Snapshot(map[string]string{"aa:bb:cc:dd:ee:01": "MacBook"})
+	items, _ := snap["items"].([]TrafficItem)
+	if len(items) != 2 {
+		t.Fatalf("快照条目数不对：%d", len(items))
+	}
+	if items[0].Name != "MacBook" {
+		t.Fatalf("快照没按用量倒序或没带上名称：%v", items[0])
+	}
+
+	// 清单台不能连累别人
+	st.Reset("aa:bb:cc:dd:ee:01")
+	if st.item("aa:bb:cc:dd:ee:01").DownTotal != 0 {
+		t.Fatal("清账没清掉")
+	}
+	if st.item("aa:bb:cc:dd:ee:02").DownToday != 1<<20 {
+		t.Fatal("清单台把别的设备也清了")
+	}
+}
+
+func TestEventLogObserve(t *testing.T) {
+	e := NewEventLog(t.TempDir())
+
+	online := []Client{
+		{MAC: "aa:bb:cc:dd:ee:01", IP: "192.168.43.101", State: "online"},
+		{MAC: "aa:bb:cc:dd:ee:02", IP: "192.168.43.102", State: "online"},
+	}
+	// 首轮：已经在线的设备不该刷 join
+	if joins := e.Observe(online, nil); len(joins) != 0 {
+		t.Fatalf("首轮不该产生 join：%v", joins)
+	}
+	if len(e.Snapshot(10)) != 0 {
+		t.Fatal("首轮不该写记录")
+	}
+
+	// 新设备接入
+	online = append(online, Client{MAC: "aa:bb:cc:dd:ee:03", IP: "192.168.43.103", State: "online"})
+	joins := e.Observe(online, map[string]string{"aa:bb:cc:dd:ee:03": "iPad"})
+	if len(joins) != 1 || joins[0].Name != "iPad" {
+		t.Fatalf("新设备没记 join：%v", joins)
+	}
+
+	// 抖动期（< leaveGrace）内消失不记 leave
+	short := []Client{online[0], online[1]}
+	e.presence["aa:bb:cc:dd:ee:03"].LastSeen = time.Now().Add(-10 * time.Second)
+	e.Observe(short, nil)
+	if len(e.Snapshot(10)) != 1 {
+		t.Fatal("抖动期内不该记 leave")
+	}
+
+	// 超过 leaveGrace 才记 leave，并清掉在线表
+	e.presence["aa:bb:cc:dd:ee:03"].LastSeen = time.Now().Add(-2 * time.Minute)
+	e.Observe(short, nil)
+	evs := e.Snapshot(10)
+	if len(evs) != 2 || evs[0].Kind != "leave" {
+		t.Fatalf("超时没记 leave：%v", evs)
+	}
+	if _, ok := e.presence["aa:bb:cc:dd:ee:03"]; ok {
+		t.Fatal("leave 后应从在线表移除")
+	}
+
+	// 记录条数要有上限，不能把 events.json 写爆
+	for i := 0; i < maxEvents+20; i++ {
+		e.appendLocked(Event{At: int64(i), MAC: "aa:bb:cc:dd:ee:ff", Kind: "join"})
+	}
+	if len(e.Snapshot(maxEvents+50)) > maxEvents {
+		t.Fatal("记录没有上限")
+	}
+}
+
+func TestEventLogPresence(t *testing.T) {
+	e := NewEventLog(t.TempDir())
+	e.Observe([]Client{{MAC: "aa:bb:cc:dd:ee:01", IP: "192.168.43.101", State: "online"}}, nil)
+	p := e.Presence()
+	if _, ok := p["aa:bb:cc:dd:ee:01"]; !ok {
+		t.Fatal("在线设备应出现在在线表")
+	}
+	if p["aa:bb:cc:dd:ee:01"] < 0 {
+		t.Fatal("连接时长不能是负数")
+	}
+}

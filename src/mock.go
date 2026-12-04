@@ -188,12 +188,42 @@ func mockSnapshot(s *Service, now time.Time) map[string]any {
 		Cellular: Cellular{NetworkType: "5G", Operator: "CHN-UNICOM", Level: intPtr(4), Dbm: intPtr(-76)},
 	}
 
+	// mock 里也要有流量账：e2e 断言「设备行带今日用量」时不能是空的
+	apply := []struct {
+		i        int
+		up, down int64
+	}{{0, 42_300_000, 610_000_000}, {1, 18_400_000, 205_000_000}, {2, 5_100_000, 62_000_000}}
+	for _, a := range apply {
+		if a.i < len(clients) {
+			clients[a.i].TodayUp = a.up
+			clients[a.i].TodayDown = a.down
+			clients[a.i].TotalUp = a.up * 3
+			clients[a.i].TotalDown = a.down * 3
+		}
+	}
+	items := make([]TrafficItem, 0, len(clients))
+	for _, c := range clients {
+		items = append(items, TrafficItem{
+			MAC: c.MAC, Name: c.Hostname,
+			UpToday: c.TodayUp, DownToday: c.TodayDown,
+			UpTotal: c.TotalUp, DownTotal: c.TotalDown,
+			LastAt: now.Unix(),
+		})
+	}
+
 	state := s.baseState(now)
 	state["hotspot"] = hot
 	state["device"] = device
 	state["upstream"] = upstream
 	state["clients"] = clients
 	state["chart"] = map[string]any{"rx": chartRx, "tx": chartTx, "n": chartN}
+	state["traffic"] = map[string]any{
+		"date":       now.Format("2006-01-02"),
+		"items":      items,
+		"up_today":   int64(65_800_000),
+		"down_today": int64(877_000_000),
+		"installed":  true,
+	}
 	if s.phone != nil {
 		state["phone"] = s.phone.Snapshot(s.cfg)
 	}

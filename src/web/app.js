@@ -136,6 +136,17 @@
         return data;
     }
 
+    // post 是 api 的"不抛异常"包装：路由器这类开关动作失败时要在 toast 里报出来，
+    // 而不是把整个渲染流程打断。
+    async function post(path, body) {
+        try {
+            const data = await api(path, { method: 'POST', body: JSON.stringify(body || {}) });
+            return { ok: true, data };
+        } catch (err) {
+            return { ok: false, error: err.message };
+        }
+    }
+
     function showLogin() {
         $('app-view').classList.add('hidden');
         $('login-view').classList.remove('hidden');
@@ -408,6 +419,7 @@
         notifyNewClients(list);
         renderClients(list, cap);
 
+        renderRouter(s);
         renderCaps(capsObj);
         $('caps-note').textContent = backend.error
             ? `采样异常：${backend.error}`
@@ -415,6 +427,108 @@
 
         chartCache = s.chart || { rx: [], tx: [] };
         drawChart();
+    }
+
+    // ---------------------------------------------------------------- 路由器策略
+
+    let routerFilled = false;
+
+    function renderRouter(s) {
+        const p = s.router || {};
+        const t = s.traffic || {};
+        const ev = (s.routerEvents || []);
+
+        if (!routerFilled) {
+            $('iso-toggle').checked = !!p.isolation;
+            $('join-notify').checked = p.notify_join !== false;
+            $('dns-toggle').checked = !!(p.dns && p.dns.enabled);
+            $('dns-server').value = (p.dns && p.dns.server) || '';
+            routerFilled = true;
+        }
+
+        const mode = p.acl_mode || 'off';
+        $('acl-seg').querySelectorAll('button').forEach((btn) => {
+            btn.classList.toggle('on', btn.dataset.acl === mode);
+        });
+        $('acl-note').textContent = mode === 'white' ? '仅白名单可上网'
+            : mode === 'black' ? '黑名单生效' : '不限制';
+
+        const allowed = p.allowed || [];
+        const allowBox = $('allow-list');
+        if (mode === 'white') {
+            allowBox.textContent = allowed.length
+                ? `白名单：${allowed.map((m) => (s.config.names || {})[m] || m).join('、')}`
+                : '白名单为空，此时所有设备都上不了网';
+        } else {
+            allowBox.textContent = `白名单已存 ${allowed.length} 台，切到白名单模式才生效`;
+        }
+
+        // 端口转发列表
+        const fwd = p.forwards || [];
+        $('fwd-note').textContent = fwd.length ? `${fwd.length} 条` : '未配置';
+        $('fwd-list').innerHTML = fwd.length
+            ? fwd.map((r) => `<div class="fwd-row" data-port="${r.port}" data-proto="${esc(r.proto)}">
+                    <b>${esc(String(r.port))}</b>
+                    <span>${esc(r.proto.toUpperCase())} → ${esc(r.to_ip)}:${esc(String(r.to_port))}</span>
+                    <i>${esc(r.note || '')}</i>
+                    <button class="mini-x" data-del="${r.port}" data-proto="${esc(r.proto)}">×</button>
+                </div>`).join('')
+            : '<div class="empty">还没有转发规则</div>';
+
+        // 今日流量
+        const items = t.items || [];
+        $('flow-total').textContent = items.length
+            ? `合计 ↓${bytes(t.down_today)} ↑${bytes(t.up_today)}`
+            : '';
+        $('flow-list').innerHTML = items.length
+            ? items.slice(0, 8).map((it, i) => {
+                const max = Math.max(1, ...items.map((x) => (x.down_today || 0) + (x.up_today || 0)));
+                const w = Math.round((((it.down_today || 0) + (it.up_today || 0)) / max) * 100);
+                const label = it.name || (s.config.names || {})[it.mac] || it.mac;
+                return `<div class="flow-row">
+                        <b>${esc(label)}</b>
+                        <div class="flow-bar"><span style="width:${w}%"></span></div>
+                        <i>↓${bytes(it.down_today)} ↑${bytes(it.up_today)}</i>
+                    </div>`;
+            }).join('')
+            : '<div class="empty">今天还没有流量记录</div>';
+        $('flow-help').textContent = t.error
+            ? `计数异常：${t.error}`
+            : (t.installed === false && items.length
+                ? '计数链未安装（可能不是 root），下面的数字来自上一次成功采样'
+                : '按客户端 IP 在 iptables 上双向计数，只统计经过热点转发的真实流量，不包含手机自己的上网。');
+    }
+
+    function renderEvents(events) {
+        const box = $('event-list');
+        if (!events || !events.length) {
+            box.innerHTML = '<div class="empty">还没有接入记录</div>';
+            $('event-note').textContent = '';
+            return;
+        }
+        $('event-note').textContent = `最近 ${events.length} 条`;
+        box.innerHTML = events.slice(0, 20).map((e) => {
+            const at = new Date(e.at * 1000);
+            const hm = `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`;
+            const date = `${at.getMonth() + 1}/${at.getDate()}`;
+            const join = e.kind === 'join';
+            return `<div class="event-row ${join ? 'in' : 'out'}">
+                    <span class="dot"></span>
+                    <b>${esc(e.name || e.mac)}</b>
+                    <span class="ev-ip">${esc(e.ip || '')}</span>
+                    <i>${join ? '接入' : '离开'} · ${date} ${hm}</i>
+                </div>`;
+        }).join('');
+    }
+
+    async function loadEvents() {
+        try {
+            const data = await api('/api/router');
+            renderEvents(data.events || []);
+            renderRouter(Object.assign({}, snap || {}, { router: data.policy, routerEvents: data.events }));
+        } catch (e) {
+            // 静默：这是辅助面板，失败不该打断主面板
+        }
     }
 
     function syncForm(cfg, cap) {
@@ -465,10 +579,14 @@
         const vendor = c.vendor || OUI_FALLBACK[(c.mac || '').slice(0, 8)] || '';
         const label = c.name || c.hostname;
         node.querySelector('.name').textContent = label || '未知设备';
+        const flow = c.today_down || c.today_up
+            ? `今日 ↓${bytes(c.today_down)} ↑${bytes(c.today_up)}`
+            : '';
         node.querySelector('.sub').textContent = [
             vendor,
             c.name ? c.hostname : '',
             c.ip,
+            flow,
         ].filter(Boolean).join(' · ') || '地址未知';
         node.querySelector('.mac').textContent = c.mac;
         node.querySelector('.time').textContent = c.online_s != null ? dur(c.online_s) : '—';
@@ -1185,6 +1303,101 @@
 
     // ------------------------------------------------------------ events
 
+    // 路由器策略的按钮绑定：每个动作都是「改完立刻重新拉一次」，避免开关卡在旧值
+    function bindRouter() {
+        $('iso-toggle').addEventListener('change', async (e) => {
+            const on = e.target.checked;
+            const res = await post('/api/router/isolation', { enabled: on });
+            toast(res.ok ? 'ok' : 'err', on ? '已开启客户端隔离' : '已关闭客户端隔离', res.error);
+            if (!res.ok) e.target.checked = !on;
+        });
+
+        $('acl-seg').querySelectorAll('button').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+                const mode = btn.dataset.acl;
+                const list = (snap && snap.clients) || [];
+                const auto = list.filter((c) => c.state === 'online').map((c) => c.mac);
+                if (mode === 'white') {
+                    const ok = confirm(`切到白名单会断开名单外的所有设备。\n\n当前在线 ${auto.length} 台会自动加进白名单，确定继续？`);
+                    if (!ok) return;
+                }
+                const res = await post('/api/router/acl', { mode, auto_macs: mode === 'white' ? auto : [] });
+                toast(res.ok ? 'ok' : 'err', res.ok ? '访问模式已切换' : '切换失败', res.error);
+            });
+        });
+
+        $('btn-allow-current').addEventListener('click', async () => {
+            const list = (snap && snap.clients) || [];
+            const online = list.filter((c) => c.state === 'online');
+            if (!online.length) {
+                toast('warn', '当前没有在线设备');
+                return;
+            }
+            let done = 0;
+            for (const c of online) {
+                const res = await post('/api/router/allow', { mac: c.mac, allowed: true });
+                if (res.ok) done += 1;
+            }
+            toast('ok', `${done} 台设备已加入白名单`);
+        });
+
+        $('join-notify').addEventListener('change', async (e) => {
+            const res = await post('/api/router/notify', { enabled: e.target.checked });
+            toast(res.ok ? 'ok' : 'err', '新设备通知已更新', res.error);
+        });
+
+        $('btn-fwd-add').addEventListener('click', async () => {
+            const port = Number($('fwd-port').value);
+            const toPort = Number($('fwd-toport').value) || port;
+            const body = {
+                action: 'add',
+                proto: $('fwd-proto').value,
+                port,
+                to_ip: $('fwd-ip').value.trim(),
+                to_port: toPort,
+                note: $('fwd-note-in').value.trim(),
+            };
+            if (!port) {
+                toast('warn', '先填外网端口');
+                return;
+            }
+            const res = await post('/api/router/forward', body);
+            if (res.ok) {
+                $('fwd-port').value = '';
+                $('fwd-ip').value = '';
+                $('fwd-toport').value = '';
+                $('fwd-note-in').value = '';
+            }
+            toast(res.ok ? 'ok' : 'err', res.ok ? '转发已添加' : '添加失败', res.error);
+        });
+
+        $('fwd-list').addEventListener('click', async (e) => {
+            const btn = e.target.closest('[data-del]');
+            if (!btn) return;
+            const res = await post('/api/router/forward', {
+                action: 'remove', proto: btn.dataset.proto, port: Number(btn.dataset.del),
+            });
+            toast(res.ok ? 'ok' : 'err', res.ok ? '转发已删除' : '删除失败', res.error);
+        });
+
+        $('btn-dns-save').addEventListener('click', async () => {
+            const res = await post('/api/router/dns', {
+                enabled: $('dns-toggle').checked,
+                server: $('dns-server').value.trim(),
+            });
+            toast(res.ok ? 'ok' : 'err', res.ok ? 'DNS 策略已保存' : '保存失败', res.error);
+        });
+
+        $('btn-flow-reset').addEventListener('click', async () => {
+            if (!confirm('清空后会从 0 重新累计今日与历史流量，确定？')) return;
+            const res = await post('/api/router/traffic', { mac: '' });
+            toast(res.ok ? 'ok' : 'err', '流量账已清零', res.error);
+        });
+
+        loadEvents();
+        setInterval(loadEvents, 30000);
+    }
+
     function bind() {
         $('login-btn').addEventListener('click', doLogin);
         $('login-input').addEventListener('keydown', (event) => {
@@ -1205,6 +1418,7 @@
         $('btn-apn-refresh').addEventListener('click', loadAPN);
         $('btn-apn-diag').addEventListener('click', diagAPN);
         $('btn-deep-load').addEventListener('click', () => loadDeep(false));
+        bindRouter();
         $('btn-deep-refresh').addEventListener('click', () => loadDeep(true));
         $('btn-charge-save').addEventListener('click', saveCharge);
         $('btn-chime-save').addEventListener('click', saveChime);

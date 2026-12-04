@@ -213,6 +213,46 @@ check "只响一声也接受" "$(curl -s -b "$COOKIE" -o /dev/null -w '%{http_co
 
 
 echo
+echo "[路由器策略]"
+check "路由器接口免登录被拒" "$(code 401 "$BASE/api/router")" "401"
+# 前面的用例关过热点，mock 下客户端列表会清空；这里先重开，后面的流量断言才有数据
+check "为路由测试重开热点" \
+    "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"ssid":"MockAP","band":"2","security":"open"}' "$BASE/api/hotspot/start")" "200"
+check "路由器接口返回策略" "$(curl -s -b "$COOKIE" "$BASE/api/router" | jget 'd["policy"]["acl_mode"]')" "off"
+check "设备行带今日下行" "$(curl -s -b "$COOKIE" "$BASE/api/state" | jget 'd["clients"][0]["today_down"] > 0')" "True"
+check "状态里带今日流量合计" "$(curl -s -b "$COOKIE" "$BASE/api/state" | jget 'd["traffic"]["down_today"] > 0')" "True"
+check "流量表按用量倒序" "$(curl -s -b "$COOKIE" "$BASE/api/state" | jget 'd["traffic"]["items"][0]["down_today"] >= d["traffic"]["items"][-1]["down_today"]')" "True"
+
+check "开客户端隔离" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"enabled":true}' "$BASE/api/router/isolation")" "200"
+check "隔离落盘" "$(cfg 'c["router"]["isolation"]')" "True"
+check "关客户端隔离" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"enabled":false}' "$BASE/api/router/isolation")" "200"
+check "隔离已关闭" "$(cfg 'c["router"]["isolation"]')" "False"
+
+check "切黑名单" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"mode":"black"}' "$BASE/api/router/acl")" "200"
+check "黑名单落盘" "$(cfg 'c["router"]["acl_mode"]')" "black"
+check "切白名单自动放行在线设备" "$(curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"mode":"white","auto_macs":["3c:5a:b4:11:22:33"]}' "$BASE/api/router/acl" | jget 'len(d) >= 0')" "True"
+check "白名单模式落盘" "$(cfg 'c["router"]["acl_mode"]')" "white"
+check "自动加白名单生效" "$(cfg '"3c:5a:b4:11:22:33" in c["router"]["allowed"]')" "True"
+check "非法 MAC 加白被拒" "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"mac":"zz","allowed":true}' "$BASE/api/router/allow")" "400"
+check "关访问控制" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"mode":"off"}' "$BASE/api/router/acl")" "200"
+
+check "添加端口转发" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"action":"add","proto":"tcp","port":8080,"to_ip":"192.168.43.100","to_port":80,"note":"测试"}' "$BASE/api/router/forward")" "200"
+check "转发落盘" "$(cfg 'len(c["router"]["forwards"])')" "1"
+check "转发端口重复被拒" "$(code 409 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"action":"add","proto":"tcp","port":8080,"to_ip":"192.168.43.101","to_port":81}' "$BASE/api/router/forward")" "409"
+check "非法内网 IP 被拒" "$(code 409 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"action":"add","proto":"tcp","port":9090,"to_ip":"1.2.3","to_port":80}' "$BASE/api/router/forward")" "409"
+check "删除转发" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"action":"remove","proto":"tcp","port":8080}' "$BASE/api/router/forward")" "200"
+check "转发已清空" "$(cfg 'len(c["router"]["forwards"])')" "0"
+
+check "开 DNS 劫持" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"enabled":true,"server":"223.5.5.5"}' "$BASE/api/router/dns")" "200"
+check "DNS 落盘" "$(cfg 'c["router"]["dns"]["server"]')" "223.5.5.5"
+check "非法 DNS 被拒" "$(code 409 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"enabled":true,"server":"dns.bad"}' "$BASE/api/router/dns")" "409"
+
+check "关新设备通知" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"enabled":false}' "$BASE/api/router/notify")" "200"
+check "通知开关落盘" "$(cfg 'c["router"]["notify_join"]')" "False"
+
+check "清空流量账" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"mac":""}' "$BASE/api/router/traffic")" "200"
+
+echo
 echo "[进程存活]"
 if kill -0 "$PID" 2>/dev/null; then ok "全部请求后进程仍存活"; else bad "进程已退出"; fi
 

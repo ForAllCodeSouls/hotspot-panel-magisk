@@ -316,6 +316,80 @@
             <div id="client-list"><div class="empty">暂无设备连接</div></div>
         </article>
 
+        <article class="card span-12" id="router-card">
+            <div class="card-head">
+                <div class="card-title">路由器策略</div>
+                <span class="card-note" id="router-note">—</span>
+            </div>
+
+            <div class="phone-grid">
+                <div class="phone-block">
+                    <div class="phone-block-title">访问控制 <span class="dim" id="acl-note">—</span></div>
+                    <label class="check-row"><input type="checkbox" id="iso-toggle"><span>客户端隔离（禁止客人之间互访）</span></label>
+                    <div class="seg" id="acl-seg">
+                        <button data-acl="off">关闭</button>
+                        <button data-acl="black">黑名单</button>
+                        <button data-acl="white">白名单</button>
+                    </div>
+                    <div class="dim" id="acl-help">黑名单：被封禁的设备不能上网。白名单：只有名单内的设备能上网，其余一律断网。</div>
+                    <div class="allow-list" id="allow-list">—</div>
+                    <div class="row">
+                        <button class="btn" id="btn-allow-current">把当前在线设备加进白名单</button>
+                    </div>
+                    <label class="check-row" style="margin-top:8px">
+                        <input type="checkbox" id="join-notify"><span>新设备接入时推手机通知</span>
+                    </label>
+                </div>
+
+                <div class="phone-block">
+                    <div class="phone-block-title">端口转发 <span class="dim" id="fwd-note">—</span></div>
+                    <div class="fwd-list" id="fwd-list">—</div>
+                    <div class="row">
+                        <select id="fwd-proto">
+                            <option value="tcp">TCP</option>
+                            <option value="udp">UDP</option>
+                            <option value="both">TCP+UDP</option>
+                        </select>
+                        <input id="fwd-port" type="number" min="1" max="65535" placeholder="外网端口">
+                        <input id="fwd-ip" placeholder="内网 IP" spellcheck="false">
+                        <input id="fwd-toport" type="number" min="1" max="65535" placeholder="内网端口">
+                    </div>
+                    <div class="row">
+                        <input id="fwd-note-in" maxlength="24" placeholder="备注（可选）" spellcheck="false">
+                        <button class="btn" id="btn-fwd-add">添加</button>
+                    </div>
+                    <div class="dim" id="fwd-help">把「热点网关 IP:外网端口」映射到内网某台设备的端口，例如 8080 → 192.168.43.100:80。仅对连在本热点上的设备有效。</div>
+                </div>
+
+                <div class="phone-block">
+                    <div class="phone-block-title">DNS 与解析</div>
+                    <label class="check-row"><input type="checkbox" id="dns-toggle"><span>劫持客户端 DNS 到指定服务器</span></label>
+                    <div class="row">
+                        <div class="field grow">
+                            <label>DNS 服务器</label>
+                            <input id="dns-server" placeholder="223.5.5.5" spellcheck="false">
+                        </div>
+                        <button class="btn" id="btn-dns-save">保存</button>
+                    </div>
+                    <div class="dim" id="dns-help">开启后，客人的 53 端口请求全部转到这台服务器，用来绕开上游抽风的运营商 DNS 或做家庭过滤。只影响连热点的设备，不影响手机本身。</div>
+                </div>
+
+                <div class="phone-block">
+                    <div class="phone-block-title">今日流量 <span class="dim" id="flow-total">—</span></div>
+                    <div class="flow-list" id="flow-list">—</div>
+                    <div class="row">
+                        <button class="btn" id="btn-flow-reset">清空流量账</button>
+                    </div>
+                    <div class="dim" id="flow-help">按客户端 IP 在 iptables 上双向计数，只统计经过热点转发的真实流量，不包含手机自己的上网。</div>
+                </div>
+
+                <div class="phone-block" style="grid-column:1/-1">
+                    <div class="phone-block-title">连接记录 <span class="dim" id="event-note">—</span></div>
+                    <div class="event-list" id="event-list">—</div>
+                </div>
+            </div>
+        </article>
+
         <article class="card span-6">
             <div class="card-head">
                 <div class="card-title">模块与面板</div>

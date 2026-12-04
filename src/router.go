@@ -1,0 +1,843 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// 这一版把面板往「路由器」的方向推：每一台客人到底用了多少流量、
+// 谁能连谁不能连、客人之间能不能互访、外网端口怎么映射进来、
+// DNS 交给谁解析——这些才是路由器后台真正被打开的理由。
+//
+// 全部能力都落在 iptables 上，因为安卓的热点转发是路由式的（不是桥接），
+// 客户端流量一定会经过 FORWARD，所以按 IP 计数、按 MAC 拦截都是真的生效的。
+const (
+	countChain = "HSP_CNT" // 按客户端 IP 双向计数
+	isoChain   = "HSP_ISO" // 客户端互相隔离
+	aclChain   = "HSP_ACL" // 白/黑名单
+	fwdChain   = "HSP_FWD" // 端口转发 + DNS 劫持（nat 表）
+)
+
+// ---------------------------------------------------------------- 策略
+
+// ForwardRule 是一条端口转发：外网访问 热点IP:Port 时转到内网某台设备。
+type ForwardRule struct {
+	Proto  string `json:"proto"` // tcp / udp / both
+	Port   int    `json:"port"`
+	ToIP   string `json:"to_ip"`
+	ToPort int    `json:"to_port"`
+	Note   string `json:"note,omitempty"`
+}
+
+// DNSPolicy 把客户端的 53 端口劫持到自己指定的解析服务器。
+// 用途很实在：上游运营商 DNS 抽风、或者想让孩子走家庭 DNS 过滤。
+type DNSPolicy struct {
+	Enabled bool   `json:"enabled"`
+	Server  string `json:"server"`
+}
+
+// RouterPolicy 是「路由器策略」的全部可调项，随配置一起落盘。
+type RouterPolicy struct {
+	Isolation  bool          `json:"isolation"` // 客户端隔离：禁止客人之间互相访问
+	ACLMode    string        `json:"acl_mode"`  // off / black / white
+	Allowed    []string      `json:"allowed"`   // 白名单里的 MAC（也是黑名单之外的只读视图）
+	Forwards   []ForwardRule `json:"forwards"`
+	DNS        DNSPolicy     `json:"dns"`
+	NotifyJoin bool          `json:"notify_join"` // 新设备接入时推系统通知
+}
+
+func normalizeACLMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "black", "whitelist":
+		return "black"
+	case "white":
+		return "white"
+	}
+	return "off"
+}
+
+// normalizeForward 校验一条端口转发，挡掉会写进 iptables 的非法值。
+func normalizeForward(r ForwardRule) (ForwardRule, error) {
+	proto := strings.ToLower(strings.TrimSpace(r.Proto))
+	switch proto {
+	case "tcp", "udp":
+	case "both", "":
+		proto = "both"
+	default:
+		return r, fmt.Errorf("协议只支持 tcp / udp / both")
+	}
+	if r.Port < 1 || r.Port > 65535 {
+		return r, fmt.Errorf("外网端口要在 1~65535 之间")
+	}
+	if r.ToPort == 0 {
+		r.ToPort = r.Port
+	}
+	if r.ToPort < 1 || r.ToPort > 65535 {
+		return r, fmt.Errorf("内网端口要在 1~65535 之间")
+	}
+	if !validIP(r.ToIP) {
+		return r, fmt.Errorf("内网地址不合法")
+	}
+	r.Proto = proto
+	r.Note = strings.TrimSpace(r.Note)
+	if len([]rune(r.Note)) > 24 {
+		r.Note = string([]rune(r.Note)[:24])
+	}
+	return r, nil
+}
+
+// ---------------------------------------------------------------- 流量账本
+
+// TrafficItem 是一台客人的流量账：今天用了多少、一共用了多少。
+// 单位都是字节；Up = 客人的上行（它发出去的），Down = 它的下行（发给它的）。
+type TrafficItem struct {
+	MAC       string `json:"mac"`
+	Name      string `json:"name,omitempty"`
+	UpToday   int64  `json:"up_today"`
+	DownToday int64  `json:"down_today"`
+	UpTotal   int64  `json:"up_total"`
+	DownTotal int64  `json:"down_total"`
+	UpBps     int64  `json:"up_bps"`
+	DownBps   int64  `json:"down_bps"`
+	LastAt    int64  `json:"last_at"`
+}
+
+type trafficFile struct {
+	Date  string                  `json:"date"`
+	Items map[string]*TrafficItem `json:"items"`
+}
+
+// TrafficStore 把 iptables 的累计计数采成「今天/累计」两套账。
+// 计数链一旦重建（客户端换 IP），内核计数就从 0 开始，所以要记 baseline，
+// 重建后的第一次采样只记基线、不累加，否则会把上一轮的计数重复记一遍。
+type TrafficStore struct {
+	mu        sync.Mutex
+	path      string
+	date      string
+	items     map[string]*TrafficItem
+	last      map[string]int64
+	baseline  bool
+	sig       string
+	lastAt    time.Time
+	lastSave  time.Time
+	installed bool
+	readErr   string
+}
+
+func NewTrafficStore(dir string) *TrafficStore {
+	t := &TrafficStore{
+		path:  filepath.Join(dir, "traffic.json"),
+		items: map[string]*TrafficItem{},
+		last:  map[string]int64{},
+		date:  time.Now().Format("2006-01-02"),
+	}
+	t.load()
+	return t
+}
+
+func (t *TrafficStore) load() {
+	data, err := os.ReadFile(t.path)
+	if err != nil {
+		return
+	}
+	var f trafficFile
+	if json.Unmarshal(data, &f) != nil {
+		return
+	}
+	if f.Items == nil {
+		return
+	}
+	t.items = f.Items
+	if f.Date != "" {
+		t.date = f.Date
+	}
+	t.rollDate(time.Now())
+}
+
+func (t *TrafficStore) saveLocked() {
+	now := time.Now()
+	if now.Sub(t.lastSave) < 30*time.Second {
+		return
+	}
+	t.lastSave = now
+	if err := os.MkdirAll(filepath.Dir(t.path), 0o755); err != nil {
+		return
+	}
+	data, err := json.MarshalIndent(trafficFile{Date: t.date, Items: t.items}, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp := t.path + ".tmp"
+	if os.WriteFile(tmp, data, 0o600) == nil {
+		_ = os.Rename(tmp, t.path)
+	}
+}
+
+func (t *TrafficStore) rollDate(now time.Time) {
+	today := now.Format("2006-01-02")
+	if t.date == today {
+		return
+	}
+	// 跨零点：今日账清零，累计账保留
+	for _, item := range t.items {
+		item.UpToday = 0
+		item.DownToday = 0
+	}
+	t.date = today
+	t.lastSave = time.Time{} // 强制立刻落盘
+	t.saveLocked()
+	log.Printf("流量账跨日，今日用量已清零（%s）", today)
+}
+
+func (t *TrafficStore) item(mac string) *TrafficItem {
+	if it, ok := t.items[mac]; ok {
+		return it
+	}
+	it := &TrafficItem{MAC: mac}
+	t.items[mac] = it
+	return it
+}
+
+// Sign 把「接口 + 每台设备 IP」拍成一个指纹，变了才需要重建计数规则。
+func trafficSignature(iface string, clients []Client) string {
+	var parts []string
+	for _, c := range clients {
+		if validMAC(c.MAC) && validIP(c.IP) {
+			parts = append(parts, c.MAC+"="+c.IP)
+		}
+	}
+	sort.Strings(parts)
+	return iface + "|" + strings.Join(parts, ",")
+}
+
+// Apply 按当前客户端表重建计数规则。IP 集合没变时直接返回，不碰 iptables。
+func (t *TrafficStore) Apply(iface string, clients []Client) []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	sig := trafficSignature(iface, clients)
+	if sig == t.sig {
+		return nil
+	}
+	if !validIface(iface) {
+		t.sig = sig
+		t.installed = false
+		return nil
+	}
+
+	var errs []string
+	var cmds []string
+	cmds = append(cmds,
+		"iptables -w -N "+countChain+" 2>/dev/null",
+		"iptables -w -F "+countChain+" 2>/dev/null",
+		"iptables -w -C FORWARD -j "+countChain+" 2>/dev/null || iptables -w -I FORWARD 1 -j "+countChain,
+	)
+	n := 0
+	for _, c := range clients {
+		if !validMAC(c.MAC) || !validIP(c.IP) {
+			continue
+		}
+		// 规则挂在 FORWARD 最前面，命中后 RETURN 原路返回到 FORWARD 的下一条，
+		// 只计数、不改任何转发结果。
+		up := fmt.Sprintf("iptables -w -A %s -i %s -s %s -m comment --comment %s -j RETURN",
+			countChain, iface, c.IP, shellQuote("u:"+c.MAC))
+		down := fmt.Sprintf("iptables -w -A %s -o %s -d %s -m comment --comment %s -j RETURN",
+			countChain, iface, c.IP, shellQuote("d:"+c.MAC))
+		cmds = append(cmds, up, down)
+		n++
+	}
+	// 一条命令下发全表，避免 N 台设备 × 2 条规则 × 一次 fork
+	res := runCmd(strings.Join(cmds, "; "), 20*time.Second)
+	if res.Code != 0 && !res.Denied() {
+		errs = append(errs, firstLine(res.Text()))
+	}
+
+	t.sig = sig
+	t.installed = n > 0
+	t.last = map[string]int64{}
+	t.lastAt = time.Time{}
+	t.baseline = true
+	if n == 0 {
+		t.readErr = ""
+	}
+	if len(errs) > 0 {
+		t.readErr = strings.Join(errs, "; ")
+		t.installed = false
+	}
+	return errs
+}
+
+var reCounterComment = regexp.MustCompile(`/\*\s*([ud]:[0-9a-fA-F:]{17})\s*\*/`)
+
+// parseCounterDump 解析 `iptables -L HSP_CNT -v -n -x` 的行。
+// 必须带 -x，否则 iptables 会把大数显示成 1234K/5M，精度直接丢掉。
+func parseCounterDump(text string) map[string]int64 {
+	out := map[string]int64{}
+	for _, line := range strings.Split(text, "\n") {
+		f := strings.Fields(line)
+		if len(f) < 3 || f[2] != "RETURN" {
+			continue
+		}
+		// 注释在行尾，形如 /* u:aa:bb:cc:dd:ee:ff */
+		m := reCounterComment.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		bytes, err := strconv.ParseInt(f[1], 10, 64)
+		if err != nil {
+			continue
+		}
+		out[m[1]] = bytes
+	}
+	return out
+}
+
+// Sample 读一次计数并累加进账本。每次面板轮询都会调，所以只允许一条 iptables。
+func (t *TrafficStore) Sample(iface string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	now := time.Now()
+	t.rollDate(now)
+	if !t.installed {
+		return
+	}
+	out := runText("iptables -w -L "+countChain+" -v -n -x 2>/dev/null", 6*time.Second)
+	if out == "" {
+		t.readErr = "读取流量计数失败（iptables 无输出）"
+		return
+	}
+	t.readErr = ""
+	cur := parseCounterDump(out)
+
+	dt := now.Sub(t.lastAt).Seconds()
+	if t.lastAt.IsZero() || dt <= 0 || dt > 60 {
+		dt = 0
+	}
+
+	upDelta := map[string]int64{}
+	downDelta := map[string]int64{}
+	for key, value := range cur {
+		last, seen := t.last[key]
+		var delta int64
+		if seen && !t.baseline && value >= last {
+			delta = value - last
+		}
+		t.last[key] = value
+		if delta == 0 {
+			continue
+		}
+		mac := strings.TrimSpace(key[2:])
+		if strings.HasPrefix(key, "u:") {
+			upDelta[mac] += delta
+		} else {
+			downDelta[mac] += delta
+		}
+	}
+	t.baseline = false
+	t.lastAt = now
+
+	for mac, delta := range upDelta {
+		it := t.item(mac)
+		it.UpToday += delta
+		it.UpTotal += delta
+		it.LastAt = now.Unix()
+		if dt > 0 {
+			it.UpBps = int64(float64(delta) / dt)
+		}
+	}
+	for mac, delta := range downDelta {
+		it := t.item(mac)
+		it.DownToday += delta
+		it.DownTotal += delta
+		it.LastAt = now.Unix()
+		if dt > 0 {
+			it.DownBps = int64(float64(delta) / dt)
+		}
+	}
+	t.saveLocked()
+}
+
+// Decay 把不在线设备的瞬时速率归零，否则断开后还显示最后一次的速率。
+func (t *TrafficStore) Decay(online map[string]bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for mac, it := range t.items {
+		if !online[mac] && it.UpBps != 0 && it.DownBps != 0 {
+			it.UpBps, it.DownBps = 0, 0
+		}
+	}
+}
+
+// Attach 把今日/累计塞进客户端结构体，设备列表直接显示。
+func (t *TrafficStore) Attach(clients []Client) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for i := range clients {
+		if it, ok := t.items[clients[i].MAC]; ok {
+			clients[i].TodayUp = it.UpToday
+			clients[i].TodayDown = it.DownToday
+			clients[i].TotalUp = it.UpTotal
+			clients[i].TotalDown = it.DownTotal
+		}
+	}
+}
+
+// Snapshot 返回面板用的流量表（按今日下行倒序，永远把吃带宽的排前面）。
+func (t *TrafficStore) Snapshot(names map[string]string) map[string]any {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	list := make([]TrafficItem, 0, len(t.items))
+	var upToday, downToday int64
+	for _, it := range t.items {
+		if name, ok := names[it.MAC]; ok {
+			it.Name = name
+		}
+		list = append(list, *it)
+		upToday += it.UpToday
+		downToday += it.DownToday
+	}
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].DownToday+list[i].UpToday > list[j].DownToday+list[j].UpToday
+	})
+	if len(list) > 24 {
+		list = list[:24]
+	}
+	return map[string]any{
+		"date":       t.date,
+		"items":      list,
+		"up_today":   upToday,
+		"down_today": downToday,
+		"error":      t.readErr,
+		"installed":  t.installed,
+	}
+}
+
+// Reset 清掉某台设备（mac 为空则全部）的累计账。
+func (t *TrafficStore) Reset(mac string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if mac == "" {
+		t.items = map[string]*TrafficItem{}
+	} else {
+		delete(t.items, mac)
+	}
+	t.lastSave = time.Time{}
+	t.saveLocked()
+}
+
+// ---------------------------------------------------------------- 连接记录
+
+// Event 是一条上下线记录，路由器后台的「谁什么时候来过」。
+type Event struct {
+	At   int64  `json:"at"`
+	MAC  string `json:"mac"`
+	Name string `json:"name,omitempty"`
+	IP   string `json:"ip,omitempty"`
+	Kind string `json:"kind"` // join / leave
+}
+
+type EventLog struct {
+	mu       sync.Mutex
+	path     string
+	events   []Event
+	presence map[string]*presenceRec
+	seeded   bool
+}
+
+type presenceRec struct {
+	IP       string
+	Name     string
+	JoinedAt time.Time
+	LastSeen time.Time
+}
+
+// leaveGrace：设备消失多久才算「下线」。手机上 WiFi 会短暂掉线又回来，
+// 2 秒的采样间隔下如果立刻记一条 leave，记录会被噪声塞满。
+const leaveGrace = 45 * time.Second
+
+const maxEvents = 300
+
+func NewEventLog(dir string) *EventLog {
+	e := &EventLog{
+		path:     filepath.Join(dir, "events.json"),
+		presence: map[string]*presenceRec{},
+	}
+	if data, err := os.ReadFile(e.path); err == nil {
+		_ = json.Unmarshal(data, &e.events)
+	}
+	if len(e.events) > maxEvents {
+		e.events = e.events[len(e.events)-maxEvents:]
+	}
+	return e
+}
+
+func (e *EventLog) saveLocked() {
+	if err := os.MkdirAll(filepath.Dir(e.path), 0o755); err != nil {
+		return
+	}
+	data, err := json.MarshalIndent(e.events, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp := e.path + ".tmp"
+	if os.WriteFile(tmp, data, 0o600) == nil {
+		_ = os.Rename(tmp, e.path)
+	}
+}
+
+func (e *EventLog) appendLocked(ev Event) {
+	e.events = append(e.events, ev)
+	if len(e.events) > maxEvents {
+		e.events = e.events[len(e.events)-maxEvents:]
+	}
+	e.saveLocked()
+}
+
+// Observe 用当前的在线设备表推进状态机：首次出现记 join，超时不见记 leave。
+// 返回本轮新接入的设备，交给上层去推通知。
+func (e *EventLog) Observe(clients []Client, names map[string]string) []Event {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	now := time.Now()
+	var joins []Event
+	online := map[string]bool{}
+
+	for _, c := range clients {
+		if c.State != "online" {
+			continue
+		}
+		online[c.MAC] = true
+		name := names[c.MAC]
+		if rec, ok := e.presence[c.MAC]; ok {
+			rec.LastSeen = now
+			if c.IP != "" {
+				rec.IP = c.IP
+			}
+			rec.Name = name
+			continue
+		}
+		// 首轮采样把所有已经在线的设备当成「本来就连着」，不刷一屏 join。
+		if !e.seeded {
+			e.presence[c.MAC] = &presenceRec{IP: c.IP, Name: name, JoinedAt: now, LastSeen: now}
+			continue
+		}
+		ev := Event{At: now.Unix(), MAC: c.MAC, Name: name, IP: c.IP, Kind: "join"}
+		e.presence[c.MAC] = &presenceRec{IP: c.IP, Name: name, JoinedAt: now, LastSeen: now}
+		e.appendLocked(ev)
+		joins = append(joins, ev)
+	}
+	e.seeded = true
+
+	for mac, rec := range e.presence {
+		if online[mac] {
+			continue
+		}
+		if now.Sub(rec.LastSeen) < leaveGrace {
+			continue
+		}
+		e.appendLocked(Event{
+			At: rec.LastSeen.Unix(), MAC: mac, Name: rec.Name, IP: rec.IP, Kind: "leave",
+		})
+		delete(e.presence, mac)
+	}
+	return joins
+}
+
+// Snapshot 返回最近的连接记录（新的在前）。
+func (e *EventLog) Snapshot(limit int) []Event {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if limit <= 0 || limit > len(e.events) {
+		limit = len(e.events)
+	}
+	out := make([]Event, 0, limit)
+	for i := len(e.events) - 1; i >= 0 && len(out) < limit; i-- {
+		out = append(out, e.events[i])
+	}
+	return out
+}
+
+// Presence 返回当前在线的连接时长，给「谁连了多久」用。
+func (e *EventLog) Presence() map[string]int64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := map[string]int64{}
+	now := time.Now()
+	for mac, rec := range e.presence {
+		out[mac] = int64(now.Sub(rec.JoinedAt).Seconds())
+	}
+	return out
+}
+
+// ---------------------------------------------------------------- 策略下发
+
+// resetHooks 把三条链在 FORWARD 上的挂载点清掉（每条最多 5 个重复挂载）。
+func resetHooksCmds() []string {
+	var cmds []string
+	for _, chain := range []string{countChain, aclChain, isoChain} {
+		cmds = append(cmds, fmt.Sprintf(
+			"for i in 1 2 3 4 5; do iptables -w -D FORWARD -j %s 2>/dev/null || break; done", chain))
+	}
+	return cmds
+}
+
+// applyRouterPolicy 把白/黑名单、客户端隔离、端口转发、DNS 劫持全部重建。
+// 全部是「先清后建」，所以调用方不需要关心旧规则长什么样。
+func (s *Service) applyRouterPolicy() []string {
+	if s.mock || s.col == nil {
+		return nil
+	}
+	iface := s.ifaceName()
+	p := s.cfg.RouterCopy()
+
+	if !validIface(iface) {
+		if p.ACLMode != "off" || p.Isolation || len(p.Forwards) > 0 || p.DNS.Enabled {
+			return []string{"未识别热点接口，策略未下发"}
+		}
+		return nil
+	}
+
+	var cmds []string
+	cmds = append(cmds, resetHooksCmds()...)
+
+	// 计数链始终挂第一位：被拦下来的设备也照样记流量，否则「封了但不知道封了多少」
+	cmds = append(cmds,
+		"iptables -w -N "+countChain+" 2>/dev/null",
+		"iptables -w -C FORWARD -j "+countChain+" 2>/dev/null || iptables -w -I FORWARD 1 -j "+countChain,
+	)
+
+	// 访问控制
+	cmds = append(cmds,
+		"iptables -w -N "+aclChain+" 2>/dev/null",
+		"iptables -w -F "+aclChain+" 2>/dev/null",
+	)
+	mode := normalizeACLMode(p.ACLMode)
+	switch mode {
+	case "black":
+		for _, mac := range s.cfg.BlockedCopy() {
+			if !validMAC(mac) {
+				continue
+			}
+			cmds = append(cmds, fmt.Sprintf(
+				"iptables -w -A %s -i %s -m mac --mac-source %s -j DROP", aclChain, iface, mac))
+		}
+	case "white":
+		for _, mac := range p.Allowed {
+			if !validMAC(mac) {
+				continue
+			}
+			cmds = append(cmds, fmt.Sprintf(
+				"iptables -w -A %s -i %s -m mac --mac-source %s -j RETURN", aclChain, iface, mac))
+		}
+		cmds = append(cmds, fmt.Sprintf("iptables -w -A %s -i %s -j DROP", aclChain, iface))
+	}
+	if mode != "off" {
+		cmds = append(cmds, "iptables -w -C FORWARD -j "+aclChain+" 2>/dev/null || iptables -w -I FORWARD 2 -j "+aclChain)
+	}
+
+	// 客户端隔离
+	cmds = append(cmds,
+		"iptables -w -N "+isoChain+" 2>/dev/null",
+		"iptables -w -F "+isoChain+" 2>/dev/null",
+	)
+	if p.Isolation {
+		cmds = append(cmds,
+			fmt.Sprintf("iptables -w -A %s -i %s -o %s -j DROP", isoChain, iface, iface),
+			"iptables -w -C FORWARD -j "+isoChain+" 2>/dev/null || iptables -w -I FORWARD 3 -j "+isoChain,
+		)
+	}
+
+	// 端口转发 + DNS 劫持（nat 表）
+	cmds = append(cmds,
+		"iptables -t nat -N "+fwdChain+" 2>/dev/null",
+		"iptables -t nat -F "+fwdChain+" 2>/dev/null",
+	)
+	if p.DNS.Enabled && validIP(p.DNS.Server) {
+		for _, proto := range []string{"udp", "tcp"} {
+			cmds = append(cmds, fmt.Sprintf(
+				"iptables -t nat -A %s -i %s -p %s --dport 53 -j DNAT --to-destination %s:53",
+				fwdChain, iface, proto, p.DNS.Server))
+		}
+	}
+	for _, rule := range p.Forwards {
+		normalized, err := normalizeForward(rule)
+		if err != nil {
+			continue
+		}
+		protos := []string{normalized.Proto}
+		if normalized.Proto == "both" {
+			protos = []string{"tcp", "udp"}
+		}
+		for _, proto := range protos {
+			cmds = append(cmds, fmt.Sprintf(
+				"iptables -t nat -A %s -i %s -p %s --dport %d -j DNAT --to-destination %s:%d",
+				fwdChain, iface, proto, normalized.Port, normalized.ToIP, normalized.ToPort))
+		}
+	}
+	if p.DNS.Enabled || len(p.Forwards) > 0 {
+		cmds = append(cmds, fmt.Sprintf(
+			"iptables -t nat -C PREROUTING -i %s -j %s 2>/dev/null || iptables -t nat -I PREROUTING 1 -i %s -j %s",
+			iface, fwdChain, iface, fwdChain))
+	} else {
+		cmds = append(cmds, fmt.Sprintf(
+			"for i in 1 2 3; do iptables -t nat -D PREROUTING -i %s -j %s 2>/dev/null || break; done",
+			iface, fwdChain))
+	}
+
+	res := runCmd(strings.Join(cmds, "; "), 25*time.Second)
+	if res.Code != 0 && !res.Denied() {
+		msg := firstLine(res.Text())
+		if msg == "" {
+			msg = fmt.Sprintf("iptables 退出码 %d", res.Code)
+		}
+		log.Printf("下发路由器策略失败：%s", msg)
+		return []string{msg}
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------- 服务侧入口
+
+// RouterSnapshot 给面板一次性拿全：策略 + 流量账 + 连接记录。
+func (s *Service) RouterSnapshot() map[string]any {
+	p := s.cfg.RouterCopy()
+	out := map[string]any{"policy": p}
+	if s.traffic != nil {
+		out["traffic"] = s.traffic.Snapshot(s.cfg.NamesCopy())
+	}
+	if s.events != nil {
+		out["events"] = s.events.Snapshot(60)
+		out["presence"] = s.events.Presence()
+	}
+	out["blocked"] = s.cfg.BlockedCopy()
+	return out
+}
+
+// SetRouter 落盘并立即下发；返回下发时的错误，让面板能显示「策略存了但没生效」。
+func (s *Service) SetRouter(p RouterPolicy) error {
+	s.cfg.SetRouter(p)
+	errs := s.applyRouterPolicy()
+	s.invalidateSnapshot()
+	if len(errs) > 0 {
+		s.SetErr(strings.Join(errs, "; "))
+		return fmt.Errorf("%s", strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+// SetIsolation 开关客户端隔离。
+func (s *Service) SetIsolation(on bool) error {
+	p := s.cfg.RouterCopy()
+	p.Isolation = on
+	return s.SetRouter(p)
+}
+
+// SetACLMode 切访问控制模式。白名单模式会把当前在线设备自动加进名单，
+// 否则一开白名单，正在用的人立刻全断——那是很糟的体验。
+func (s *Service) SetACLMode(mode string, autoAllow []string) error {
+	p := s.cfg.RouterCopy()
+	p.ACLMode = normalizeACLMode(mode)
+	if p.ACLMode == "white" {
+		for _, mac := range autoAllow {
+			if validMAC(mac) {
+				exists := false
+				for _, a := range p.Allowed {
+					if a == mac {
+						exists = true
+						break
+					}
+				}
+				if !exists {
+					p.Allowed = append(p.Allowed, mac)
+				}
+			}
+		}
+		sort.Strings(p.Allowed)
+	}
+	return s.SetRouter(p)
+}
+
+// SetAllowed 增删白名单成员。
+func (s *Service) SetAllowed(mac string, allowed bool) error {
+	if !validMAC(mac) {
+		return fmt.Errorf("MAC 地址格式不正确")
+	}
+	if allowed {
+		s.cfg.AddAllowed(mac)
+	} else {
+		s.cfg.RemoveAllowed(mac)
+	}
+	_ = s.cfg.Save()
+	return s.SetRouter(s.cfg.RouterCopy())
+}
+
+// AddForward 增加一条端口转发。
+func (s *Service) AddForward(rule ForwardRule) error {
+	normalized, err := normalizeForward(rule)
+	if err != nil {
+		return err
+	}
+	p := s.cfg.RouterCopy()
+	for _, old := range p.Forwards {
+		if old.Port == normalized.Port && (old.Proto == normalized.Proto || old.Proto == "both" || normalized.Proto == "both") {
+			return fmt.Errorf("外网端口 %d 已经有转发了", normalized.Port)
+		}
+	}
+	if len(p.Forwards) >= 16 {
+		return fmt.Errorf("最多 16 条转发规则")
+	}
+	p.Forwards = append(p.Forwards, normalized)
+	return s.SetRouter(p)
+}
+
+// RemoveForward 按「协议 + 外网端口」删一条转发。
+func (s *Service) RemoveForward(proto string, port int) error {
+	p := s.cfg.RouterCopy()
+	out := p.Forwards[:0]
+	removed := false
+	for _, old := range p.Forwards {
+		if old.Port == port && (old.Proto == proto || proto == "" || proto == "both") {
+			removed = true
+			continue
+		}
+		out = append(out, old)
+	}
+	if !removed {
+		return fmt.Errorf("没有找到这条转发")
+	}
+	p.Forwards = out
+	return s.SetRouter(p)
+}
+
+// SetDNSPolicy 开关 DNS 劫持。
+func (s *Service) SetDNSPolicy(on bool, server string) error {
+	p := s.cfg.RouterCopy()
+	if on && !validIP(server) {
+		return fmt.Errorf("DNS 服务器地址不合法")
+	}
+	p.DNS.Enabled = on
+	if server != "" {
+		p.DNS.Server = server
+	}
+	return s.SetRouter(p)
+}
+
+// SetNotifyJoin 开关新设备通知。
+func (s *Service) SetNotifyJoin(on bool) error {
+	p := s.cfg.RouterCopy()
+	p.NotifyJoin = on
+	s.cfg.SetRouter(p)
+	return nil
+}
