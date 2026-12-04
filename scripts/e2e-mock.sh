@@ -315,6 +315,23 @@ esac
 check "唤醒接口" "$(code 200 -b "$COOKIE" -X POST "$BASE/api/screen/wake")" "200"
 
 echo
+echo "[推送通道]"
+NT() { curl -s -b "$COOKIE" "$BASE/api/notify/channels"; }
+check "读通道列表" "$(code 200 -b "$COOKIE" "$BASE/api/notify/channels")" "200"
+check "默认只有一条通道" "$(NT | jget 'len(d["channels"])')" "1"
+check "默认通道是 system" "$(NT | jget 'd["channels"][0]["type"]')" "system"
+NPOST() { curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d "$1" "$BASE/api/notify/channels"; }
+check "保存两条通道" "$(NPOST '{"channels":[{"type":"system","enabled":true},{"type":"ntfy","enabled":true,"topic":"hotspot"}]}' | jget 'len(d["channels"])')" "2"
+check "ntfy 主题被保留" "$(NT | jget 'd["channels"][1]["topic"]')" "hotspot"
+check "重复 system 被压成一条" "$(NPOST '{"channels":[{"type":"system","enabled":true},{"type":"system","enabled":true}]}' | jget 'len(d["channels"])')" "1"
+check "非法类型被丢弃并回退 system" "$(NPOST '{"channels":[{"type":"sms","enabled":true}]}' | jget 'd["channels"][0]["type"]')" "system"
+check "空列表回退 system" "$(NPOST '{"channels":[]}' | jget 'len(d["channels"])')" "1"
+check "测试通知接口可用" "$(code 200 -b "$COOKIE" -X POST -d '{}' "$BASE/api/notify/test")" "200"
+check "测试结果带逐条状态" "$(curl -s -b "$COOKIE" -X POST -d '{}' "$BASE/api/notify/test" | jget 'len(d["results"])')" "1"
+# 恢复成默认单条，别让后续断言看到 ntfy
+NPOST '{"channels":[{"type":"system","enabled":true}]}' > /dev/null
+
+echo
 echo "[进程存活]"
 if kill -0 "$PID" 2>/dev/null; then ok "全部请求后进程仍存活"; else bad "进程已退出"; fi
 

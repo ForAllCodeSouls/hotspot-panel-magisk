@@ -253,6 +253,21 @@
             </div>
         </article>
 
+        <article class="card span-12" id="notify-card">
+            <div class="card-head">
+                <div class="card-title">推送通道</div>
+                <span class="card-note" id="notify-note">电量告警、插拔电源、充电保护都走这里；可以同时开多条</span>
+            </div>
+            <div id="notify-list" class="notify-list"></div>
+            <div class="row">
+                <select id="notify-add-type"></select>
+                <button class="btn" id="btn-notify-add">添加通道</button>
+                <button class="btn" id="btn-notify-save">保存</button>
+                <button class="btn" id="btn-notify-test">测试全部启用</button>
+            </div>
+            <div class="alert-log" id="notify-result">—</div>
+        </article>
+
         <article class="card span-12" id="screen-card">
             <div class="card-head">
                 <div class="card-title">手机画面</div>

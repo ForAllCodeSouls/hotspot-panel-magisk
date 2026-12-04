@@ -433,3 +433,43 @@ func TestDiagnoseAPNMock(t *testing.T) {
 		t.Fatal("mock 诊断应带一条说明")
 	}
 }
+
+// carriers 表是全运营商模板库，一加 8T 上整表 4000+ 行。
+// 这里固定住"按卡筛 + 去重"的语义，防止以后又退回整表直出。
+func TestAPNDedupeAndFilter(t *testing.T) {
+	if got := apnNumeric(APN{Numeric: "46006"}); got != "46006" {
+		t.Fatalf("应优先用 numeric，实际 %s", got)
+	}
+	if got := apnNumeric(APN{Mcc: "460", Mnc: "06"}); got != "46006" {
+		t.Fatalf("numeric 缺失时应拼 mcc+mnc，实际 %s", got)
+	}
+
+	list := []APN{
+		{ID: 1, Name: "3GNET", APN: "3gnet", Type: "default", Numeric: "46006", SubID: 3},
+		// 同接点同类型的重复模板，应被压掉
+		{ID: 2, Name: "3GNET", APN: "3gnet", Type: "default", Numeric: "46006", SubID: 3},
+		// 类型不同，是另一个 APN，要留着
+		{ID: 3, Name: "3GNET", APN: "3gnet", Type: "mms", Numeric: "46006", SubID: 3},
+		// 名字不同，用户自己加的，也要留
+		{ID: 4, Name: "联通优选", APN: "3gnet", Type: "default", Numeric: "46006", SubID: 3},
+		// 别的运营商
+		{ID: 5, Name: "CMNET", APN: "cmnet", Type: "default", Numeric: "46000", SubID: 3},
+	}
+	got := dedupeAPNs(list)
+	if len(got) != 4 {
+		t.Fatalf("去重后应是 4 条，实际 %d 条 %+v", len(got), got)
+	}
+
+	// current 的那条应当作为代表留下来
+	list[1].Current = true
+	got = dedupeAPNs(list)
+	found := false
+	for _, a := range got {
+		if a.ID == 2 && a.Current {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("同键重复时应保留 current=1 的那条")
+	}
+}

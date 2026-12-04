@@ -60,6 +60,7 @@ type Config struct {
 	Names         map[string]string    `json:"names"`
 	Blocked       []string             `json:"blocked"`
 	PhoneAlerts   PhoneAlerts          `json:"phone_alerts"`
+	Notify        []NotifyChannel      `json:"notify_channels"`
 	ChargeGuard   ChargeGuard          `json:"charge_guard"`
 	Router        RouterPolicy         `json:"router"`
 	Chime         ChimeConfig          `json:"chime"`
@@ -101,6 +102,7 @@ func newDefaultConfig(path string) *Config {
 		Names:       map[string]string{},
 		Blocked:     []string{},
 		PhoneAlerts: PhoneAlerts{Enabled: true, Warn: 30, Critical: 15, Emergency: 5, RenotifyMin: 15},
+		Notify:      []NotifyChannel{{Type: "system", Enabled: true}},
 		ChargeGuard: ChargeGuard{Enabled: false, StopAt: 80, ResumeAt: 75, MinIntervalMin: 10},
 		Router:      RouterPolicy{ACLMode: "off", NotifyJoin: true, Allowed: []string{}},
 
@@ -179,6 +181,7 @@ func LoadConfig(path string) *Config {
 	if c.ChargeGuard.MinIntervalMin < 0 || c.ChargeGuard.MinIntervalMin > 180 {
 		c.ChargeGuard.MinIntervalMin = 10
 	}
+	c.Notify = normalizeNotifyChannels(c.Notify)
 	c.Router.ACLMode = normalizeACLMode(c.Router.ACLMode)
 	if c.Router.Allowed == nil {
 		c.Router.Allowed = []string{}
@@ -366,6 +369,24 @@ func (c *Config) SetPhoneAlerts(a PhoneAlerts) {
 	c.PhoneAlerts = a
 	c.mu.Unlock()
 	_ = c.Save()
+}
+
+func (c *Config) NotifyCopy() []NotifyChannel {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]NotifyChannel, len(c.Notify))
+	copy(out, c.Notify)
+	return out
+}
+
+// SetNotify 落盘前先清洗：类型非法、重复 system、超量都在这里被挡掉。
+func (c *Config) SetNotify(ch []NotifyChannel) []NotifyChannel {
+	clean := normalizeNotifyChannels(ch)
+	c.mu.Lock()
+	c.Notify = clean
+	c.mu.Unlock()
+	_ = c.Save()
+	return clean
 }
 
 func (c *Config) ChargeGuardCopy() ChargeGuard {

@@ -65,23 +65,25 @@ type blackoutState struct {
 	Setting int    `json:"setting"`
 	Mode    int    `json:"mode"`
 	StayOn  int    `json:"stay_on"`
+	Timeout int    `json:"timeout"`
 }
 
 type ScreenHub struct {
 	mock bool
 	dir  string
 
-	mu         sync.Mutex
-	blackout   bool
-	node       string
-	nodeMax    int
-	savedRaw   int
-	savedSet   int
-	savedMode  int
-	savedStay  int
-	lastErr    string
-	blackoutAt time.Time
-	tickStop   chan struct{}
+	mu           sync.Mutex
+	blackout     bool
+	node         string
+	nodeMax      int
+	savedRaw     int
+	savedSet     int
+	savedMode    int
+	savedStay    int
+	savedTimeout int
+	lastErr      string
+	blackoutAt   time.Time
+	tickStop     chan struct{}
 
 	frameMu  sync.Mutex
 	frame    []byte
@@ -354,6 +356,13 @@ func (h *ScreenHub) enableLocked() (string, error) {
 	setting := getSettingInt("system", "screen_brightness")
 	mode := getSettingInt("system", "screen_brightness_mode")
 	stay := getSettingInt("global", "stay_on_while_plugged_in")
+	timeout := getSettingInt("system", "screen_off_timeout")
+	if timeout <= 0 {
+		timeout = 30000
+	}
+	// stayon 只对「插电」生效。没插电时系统照旧按息屏超时灭屏，
+	// Display Power 一变 OFF，画面就成了全黑图。所以黑屏期间把超时拉长。
+	putSettingInt("system", "screen_off_timeout", 1800000)
 
 	// 顺序不能反：先让屏幕逻辑上亮着，再关背光。
 	// Display Power 是 OFF 的时候 screencap 只有一张黑图。
@@ -380,6 +389,7 @@ func (h *ScreenHub) enableLocked() (string, error) {
 	h.blackout = true
 	h.node, h.nodeMax = node, max
 	h.savedRaw, h.savedSet, h.savedMode, h.savedStay = raw, setting, mode, stay
+	h.savedTimeout = timeout
 	h.blackoutAt = time.Now()
 	h.lastErr = ""
 
@@ -413,6 +423,9 @@ func (h *ScreenHub) disableLocked() (string, error) {
 	}
 	putSettingInt("system", "screen_brightness", h.savedSet)
 	putSettingInt("system", "screen_brightness_mode", h.savedMode)
+	if h.savedTimeout > 0 {
+		putSettingInt("system", "screen_off_timeout", h.savedTimeout)
+	}
 	setStayOn(h.savedStay != 0)
 	h.blackout = false
 	return fmt.Sprintf("已恢复亮屏（背光 %d）", h.savedRaw), nil
@@ -444,7 +457,7 @@ func (h *ScreenHub) blackoutLoop(stop chan struct{}) {
 			h.mu.Unlock()
 		}
 		n++
-		if n%5 == 0 {
+		if n%2 == 0 {
 			state, _ := displayPower()
 			if state != "ON" {
 				runText("input keyevent 224", 2*time.Second)
@@ -479,6 +492,7 @@ func (h *ScreenHub) saveState() {
 		Setting: h.savedSet,
 		Mode:    h.savedMode,
 		StayOn:  h.savedStay,
+		Timeout: h.savedTimeout,
 	}
 	b, _ := json.Marshal(st)
 	if err := os.WriteFile(h.statePath(), b, 0o600); err != nil {
@@ -511,6 +525,9 @@ func (h *ScreenHub) RestoreFromDisk() {
 	}
 	putSettingInt("system", "screen_brightness", st.Setting)
 	putSettingInt("system", "screen_brightness_mode", st.Mode)
+	if st.Timeout > 0 {
+		putSettingInt("system", "screen_off_timeout", st.Timeout)
+	}
 	setStayOn(st.StayOn != 0)
 	_ = os.Remove(path)
 }

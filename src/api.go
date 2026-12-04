@@ -71,6 +71,8 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("/api/phone/alerts", a.auth(a.handlePhoneAlerts))
 	mux.HandleFunc("/api/phone/charge", a.auth(a.handlePhoneCharge))
 	mux.HandleFunc("/api/phone/notify", a.auth(a.handlePhoneNotify))
+	mux.HandleFunc("/api/notify/channels", a.auth(a.handleNotifyChannels))
+	mux.HandleFunc("/api/notify/test", a.auth(a.handleNotifyTest))
 	mux.HandleFunc("/api/phone/deep", a.auth(a.handlePhoneDeep))
 	mux.HandleFunc("/api/router", a.auth(a.handleRouter))
 	mux.HandleFunc("/api/router/isolation", a.auth(a.handleRouterIsolation))
@@ -768,12 +770,72 @@ func (a *API) handlePhoneNotify(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "手机信息还没就绪"})
 		return
 	}
-	msg, err := a.svc.phone.TestNotify(a.svc.cfg.PhoneAlertsCopy())
+	msg, err := a.svc.phone.TestNotify(a.svc.cfg.NotifyCopy())
 	if err != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": msg})
+}
+
+// handleNotifyChannels：GET 读通道列表，POST 保存（会先清洗再落盘）。
+func (a *API) handleNotifyChannels(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":       true,
+			"channels": a.svc.cfg.NotifyCopy(),
+			"types":    notifyTypeList(),
+		})
+	case http.MethodPost:
+		var body struct {
+			Channels []NotifyChannel `json:"channels"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体不是合法 JSON"})
+			return
+		}
+		clean := a.svc.cfg.SetNotify(body.Channels)
+		enabled := 0
+		for _, c := range clean {
+			if c.Enabled {
+				enabled++
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":       true,
+			"channels": clean,
+			"output":   fmt.Sprintf("已保存 %d 条通道，其中 %d 条启用", len(clean), enabled),
+		})
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 GET/POST"})
+	}
+}
+
+// handleNotifyTest 给指定通道（或全部启用通道）发一条测试通知，
+// 返回逐条结果——哪条通了、哪条为什么没通，面板上直接能看到。
+func (a *API) handleNotifyTest(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
+		return
+	}
+	var body struct {
+		Index *int `json:"index"`
+	}
+	// 允许空 body：不传 index 就是全场测试。
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&body)
+
+	ch := a.svc.cfg.NotifyCopy()
+	probe := ch
+	if body.Index != nil && *body.Index >= 0 && *body.Index < len(ch) {
+		probe = []NotifyChannel{ch[*body.Index]}
+	}
+	res := sendNotifications(probe, "热点管理面板", "这是一条测试通知：电量告警、插拔电源、充电保护都走这些通道")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"results": res,
+		"output":  notifySummary(res),
+	})
 }
 
 // handleSound：GET 读报时配置与状态，POST 改配置。

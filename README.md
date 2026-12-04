@@ -358,6 +358,32 @@ dbg: n=3 code=0 bytes=851 keys=6 text=ok
 
 顺带把「下发失败」的错误描述统一成带退出码的文本，`backend.error` 每轮采集前清空，不再挂着历史红字。
 
+### v1.13.0：多渠道推送 + 充电插拔通知 + APN 列表修复
+
+通知原来只有一条出口（手机通知栏）。这版把它拆成「通道列表」，一条事件可以同时投到多条通道，任意一条通了就不算丢：
+
+| 类型 | 要填 | 说明 |
+|------|------|------|
+| `system` | 无 | 走 root 的 `cmd notification`，锁屏也能看到 |
+| `ntfy` | 主题（可选令牌） | 服务器留空即 ntfy.sh；走 JSON publish，中文标题不乱码 |
+| `bark` | 设备 key | 点对点推 iPhone |
+| `serverchan` | SendKey | 推到微信 |
+| `telegram` | bot token + chat_id | |
+| `wecom` | webhook 地址 | 企业微信群机器人 |
+| `webhook` | 地址（可选令牌） | 任意接收端，令牌以 Bearer 放进 Authorization |
+
+接口：`GET/POST /api/notify/channels`、`POST /api/notify/test`（返回**逐条**结果，哪条通、哪条为什么没通都显示在面板上）。最多 8 条通道，`system` 只留一条，非法类型直接丢弃；全丢光时自动回退一条 `system`，保证通知链路永远有出口。
+
+新增两类事件通知，都带当时电量：
+
+- **插上电源**：`开始充电，当前电量 N%`
+- **拔掉电源**：`停止充电，当前电量 N%`
+- 另外充电保护主动动手时也推一条：`充电保护：已停充 / 已恢复充电`
+
+插拔靠 `PhoneBattery.Plugged` 的前后变化判断，进程刚启动时只记基准不补发。充电保护停充不会改变 `Plugged`，所以这两件事不会混成一条。
+
+**APN 列表从 4000+ 条回到几十条**。根因是 `content query --where numeric=46006` 在部分 ROM 的 telephony provider 上被直接忽略，把整张 carriers 模板表（全运营商共享，一加 8T 上 4000+ 行）原样吐回来。改成一次查全表、在 Go 侧按「`sub_id` 指向本机已知卡 + 运营商编码对得上」筛，再按「编码+接点+类型+名字」去重，`current=1` 的那条优先作为代表。真实 APN 也被写成 `sub_id=-1` 的 ROM 会退回只按编码挑，靠去重压回合理数量。
+
 ### v1.12.0：手机画面投屏 + 「黑屏但画面照常」
 
 面板里加了一张卡，直接把手机屏幕画出来，点画面就等于点手机。核心难点不是截屏，是**不想让手机亮着**：
@@ -553,7 +579,7 @@ CI 能替掉一部分真机验证，但不是全部。分三层看：
 
 ```
 .github/workflows/ci.yml     四个 job：build-test / e2e-panel / netns-rules / android-smoke
-scripts/e2e-mock.sh          面板接口端到端断言（146 项，mock 模式，本机就能跑）
+scripts/e2e-mock.sh          面板接口端到端断言（156 项，mock 模式，本机就能跑）
 scripts/netns-rules.sh       在 ap/cl 两个命名空间之间真跑限速与封禁，实测速率与丢包
 scripts/android-smoke.sh     把二进制推进模拟器跑起来，导出能力探测与诊断包
 ```
@@ -578,4 +604,4 @@ sudo ./scripts/netns-rules.sh
 
 测法细节：用一对 veth 把两个命名空间连起来，cl 侧网卡 MAC 写成模块里用的那个地址，然后在 ap 侧下与模块**完全相同**的 `htb + u32 police`（下行）和 `ingress + flower src_mac police`（上行），用 curl 下载与裸 socket 上传测实际字节速率；封禁则是建 `HOTSPOT_BLOCK` 链按 MAC DROP，ping 观察丢包从 0% 到 ~100%，删规则后再看恢复。
 
-截至这版的实际状态：`e2e-mock.sh` 146 项在本机全过；`netns-rules.sh` 在本地容器里因为缺 `CAP_NET_ADMIN` 只跑到 SKIP，**没有真跑过**，第一次 CI 结果要以日志为准；`android-smoke` 同样还没跑过。
+截至这版的实际状态：`e2e-mock.sh` 156 项在本机全过；`netns-rules.sh` 在本地容器里因为缺 `CAP_NET_ADMIN` 只跑到 SKIP，**没有真跑过**，第一次 CI 结果要以日志为准；`android-smoke` 同样还没跑过。

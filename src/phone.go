@@ -411,33 +411,55 @@ func listAPNs() ([]APN, string) {
 		return nil, "读不到 SIM 卡信息，无法定位 APN"
 	}
 
-	denied := false
-	merged := []APN{}
-	seen := map[int]bool{}
-	for _, card := range cards {
-		query := "content query --uri content://telephony/carriers"
-		if len(card.Numeric) >= 5 {
-			query += " --where numeric=" + card.Numeric
+	// carriers 表是「全运营商共享的模板库」，一加 8T 上整表 4000+ 行。
+	// 原来按卡拼 `--where numeric=46006` 查，但这个 where 在部分 ROM 的
+	// telephony provider 上会被直接忽略，把整表原样吐回来——面板一次列四千
+	// 个 APN 就是这么来的。所以这里不再依赖 SQL 过滤：一次查全表，在 Go 里
+	// 按本机卡筛，再按「APN 名+类型」去重。
+	res := runCmd("content query --uri content://telephony/carriers --projection _id:numeric:name:apn:type:mcc:mnc:current:sub_id", 20*time.Second)
+	if res.Denied() {
+		return nil, "没有读取 APN 列表的权限（需要 root 或 MODIFY_APN 权限）"
+	}
+	all := parseAPNs(res.Out)
+	if len(all) == 0 {
+		return nil, "查询 APN 没有返回可解析的行"
+	}
+
+	nums := map[string]bool{}
+	ids := map[int]bool{}
+	for _, c := range cards {
+		if len(c.Numeric) >= 5 {
+			nums[c.Numeric] = true
 		}
-		query += " --projection _id:numeric:name:apn:type:mcc:mnc:current:sub_id"
-		res := runCmd(query, 8*time.Second)
-		if res.Denied() {
-			denied = true
+		if c.ID > 0 {
+			ids[c.ID] = true
+		}
+	}
+
+	// 第一轮：只留 sub_id 指向本机已知卡、且运营商编码对得上的行。
+	merged := []APN{}
+	for _, a := range all {
+		if a.SubID <= 0 || !ids[a.SubID] {
 			continue
 		}
-		for _, a := range parseAPNs(res.Out) {
-			if seen[a.ID] {
+		if len(nums) > 0 && !nums[apnNumeric(a)] {
+			continue
+		}
+		merged = append(merged, a)
+	}
+	// 有的 ROM 把真实 APN 也写成 sub_id=-1，这时退回只按运营商编码挑，
+	// 后面那一步去重会把模板里重复的同名 APN 压成一条。
+	if len(merged) == 0 {
+		for _, a := range all {
+			if len(nums) > 0 && !nums[apnNumeric(a)] {
 				continue
 			}
-			seen[a.ID] = true
 			merged = append(merged, a)
 		}
 	}
-	if denied && len(merged) == 0 {
-		return nil, "没有读取 APN 列表的权限（需要 root 或 MODIFY_APN 权限）"
-	}
+	merged = dedupeAPNs(merged)
 	if len(merged) == 0 {
-		return nil, "查询 APN 没有返回可解析的行"
+		return nil, "该运营商编码下没有可用的 APN"
 	}
 
 	names := map[int]string{}
@@ -456,15 +478,55 @@ func listAPNs() ([]APN, string) {
 		}
 	}
 	sort.SliceStable(merged, func(i, j int) bool {
-		if merged[i].SubID != merged[j].SubID {
-			return merged[i].SubID < merged[j].SubID
-		}
 		if merged[i].Current != merged[j].Current {
 			return merged[i].Current
+		}
+		if merged[i].SubID != merged[j].SubID {
+			return merged[i].SubID < merged[j].SubID
 		}
 		return merged[i].ID < merged[j].ID
 	})
 	return merged, ""
+}
+
+// apnNumeric 返回一行 APN 的运营商编码：优先 numeric 字段，
+// 缺了再用 mcc+mnc 拼——模板行常常只有 mcc/mnc。
+func apnNumeric(a APN) string {
+	if n := strings.TrimSpace(a.Numeric); n != "" {
+		return n
+	}
+	return strings.TrimSpace(a.Mcc + a.Mnc)
+}
+
+// dedupeAPNs 把模板里重复的同一档 APN 压掉。
+// 判重键是「运营商编码 + APN 接入点 + 类型」，名字不同的保留——
+// 用户自己加的 "联通优选" 和系统自带的 "3GNET" 指向同一个接点但名字不同，
+// 两个都得留着让人挑。current=1 的那条优先作为代表。
+func dedupeAPNs(list []APN) []APN {
+	type key struct{ num, apn, typ, name string }
+	out := []APN{}
+	idx := map[key]int{}
+	for _, a := range list {
+		k := key{
+			num:  apnNumeric(a),
+			apn:  strings.ToLower(strings.TrimSpace(a.APN)),
+			typ:  strings.ToLower(strings.TrimSpace(a.Type)),
+			name: strings.ToLower(strings.TrimSpace(a.Name)),
+		}
+		if k.apn == "" {
+			// 少数模板行没有 apn 字段，退回用名字当键，别全部并成一条
+			k.apn = k.name
+		}
+		if pos, ok := idx[k]; ok {
+			if a.Current && !out[pos].Current {
+				out[pos] = a
+			}
+			continue
+		}
+		idx[k] = len(out)
+		out = append(out, a)
+	}
+	return out
 }
 
 // currentAPNID 读当前生效的 APN id。
@@ -1013,22 +1075,23 @@ func (a *alerter) setLevel(lv alertLevel) {
 
 // PhoneHub 负责采集手机状态、执行充电保护、触发告警。
 type PhoneHub struct {
-	mock       bool
-	mu         sync.Mutex
-	at         time.Time
-	data       map[string]any
-	node       chargeNode
-	nodeOK     bool
-	nodeOnce   sync.Once
-	stopped    bool
-	lastStop   time.Time // 上次真正停充的时刻
-	lastResume time.Time // 上次真正恢复充电的时刻
-	lastVerify time.Time // 上次核对节点实际值
-	rewrites   int       // 系统把停充改回去、被我们重写的次数
-	lastTick   time.Time // 上次轮询心跳，用于判断轮询有没有卡住
-	deep       deepCache // 深度诊断结果缓存
-	alerts     *alerter
-	mockAPN    int
+	mock        bool
+	mu          sync.Mutex
+	at          time.Time
+	data        map[string]any
+	node        chargeNode
+	nodeOK      bool
+	nodeOnce    sync.Once
+	stopped     bool
+	lastStop    time.Time // 上次真正停充的时刻
+	lastResume  time.Time // 上次真正恢复充电的时刻
+	lastVerify  time.Time // 上次核对节点实际值
+	rewrites    int       // 系统把停充改回去、被我们重写的次数
+	lastTick    time.Time // 上次轮询心跳，用于判断轮询有没有卡住
+	lastPlugged string    // 上次看到的供电状态，用于识别"插上/拔掉电源"那一刻
+	deep        deepCache // 深度诊断结果缓存
+	alerts      *alerter
+	mockAPN     int
 }
 
 func NewPhoneHub(mock bool) *PhoneHub {
@@ -1206,8 +1269,45 @@ func (h *PhoneHub) Tick(cfg *Config) {
 	if !b.OK {
 		return
 	}
+	h.notifyPlugChange(b, cfg.NotifyCopy())
 	h.applyChargeGuard(cfg, b)
-	h.fireAlerts(cfg.PhoneAlertsCopy(), b)
+	h.fireAlerts(cfg.PhoneAlertsCopy(), b, cfg.NotifyCopy())
+}
+
+// notifyPlugChange 只在插上/拔掉电源那一刻发一次通知，带上当时的电量。
+// 充电保护主动停充不会改变 Plugged，所以两件事不会混成一条。
+func (h *PhoneHub) notifyPlugChange(b PhoneBattery, channels []NotifyChannel) {
+	h.mu.Lock()
+	prev := h.lastPlugged
+	h.lastPlugged = b.Plugged
+	h.mu.Unlock()
+
+	// 首次只记基准：进程刚起来时不该补发一条"正在充电"。
+	if prev == "" || prev == b.Plugged {
+		return
+	}
+
+	plugged := b.Plugged != "" && b.Plugged != "none"
+	var title, body string
+	if plugged {
+		title = "开始充电"
+		body = fmt.Sprintf("已接上电源，当前电量 %d%%", b.Level)
+	} else {
+		title = "停止充电"
+		body = fmt.Sprintf("电源已断开，当前电量 %d%%", b.Level)
+	}
+	now := time.Now()
+	h.alerts.record(now, title, body)
+	if h.mock {
+		return
+	}
+	go func() {
+		for _, r := range sendNotifications(channels, title, body) {
+			if !r.OK {
+				h.alerts.record(time.Now(), "通知失败", r.Label+"："+r.Error)
+			}
+		}
+	}()
 }
 
 // chargeAction 是充电保护这一轮该做的事。
@@ -1326,7 +1426,9 @@ func (h *PhoneHub) applyChargeGuard(cfg *Config, b PhoneBattery) {
 		h.lastStop = now
 		h.lastVerify = now
 		h.mu.Unlock()
-		h.alerts.record(now, "充电保护", fmt.Sprintf("电量 %d%%，已停止充电（上限 %d%%）", b.Level, guard.StopAt))
+		msg := fmt.Sprintf("电量 %d%%，已停止充电（上限 %d%%）", b.Level, guard.StopAt)
+		h.alerts.record(now, "充电保护", msg)
+		h.notifyGuard("充电保护：已停充", msg, cfg.NotifyCopy())
 
 	case actResume:
 		if !h.mock {
@@ -1340,7 +1442,9 @@ func (h *PhoneHub) applyChargeGuard(cfg *Config, b PhoneBattery) {
 		h.lastResume = now
 		h.lastVerify = now
 		h.mu.Unlock()
-		h.alerts.record(now, "充电保护", fmt.Sprintf("电量 %d%%，恢复充电（下限 %d%%）", b.Level, guard.ResumeAt))
+		msg := fmt.Sprintf("电量 %d%%，恢复充电（下限 %d%%）", b.Level, guard.ResumeAt)
+		h.alerts.record(now, "充电保护", msg)
+		h.notifyGuard("充电保护：已恢复充电", msg, cfg.NotifyCopy())
 
 	case actNone:
 		// 停充状态下定期核对节点实际值：OPPO/华为的充电服务看到
@@ -1370,18 +1474,33 @@ func (h *PhoneHub) applyChargeGuard(cfg *Config, b PhoneBattery) {
 	}
 }
 
-func (h *PhoneHub) fireAlerts(cfg PhoneAlerts, b PhoneBattery) {
-	should, title, body, lv := h.alerts.next(b, cfg, time.Now())
-	h.alerts.setLevel(lv)
-	if !should {
-		return
-	}
+// notifyGuard 把充电保护的主动动作也推出去——用户设了保护，就该知道它什么时候动了手。
+func (h *PhoneHub) notifyGuard(title, body string, channels []NotifyChannel) {
 	if h.mock {
 		return
 	}
-	if err := notifyAndroid(title, body); err != nil {
-		h.alerts.record(time.Now(), "通知失败", err.Error())
+	go func() {
+		for _, r := range sendNotifications(channels, title, body) {
+			if !r.OK {
+				h.alerts.record(time.Now(), "通知失败", r.Label+"："+r.Error)
+			}
+		}
+	}()
+}
+
+func (h *PhoneHub) fireAlerts(cfg PhoneAlerts, b PhoneBattery, channels []NotifyChannel) {
+	should, title, body, lv := h.alerts.next(b, cfg, time.Now())
+	h.alerts.setLevel(lv)
+	if !should || h.mock {
+		return
 	}
+	go func() {
+		for _, r := range sendNotifications(channels, title, body) {
+			if !r.OK {
+				h.alerts.record(time.Now(), "通知失败", r.Label+"："+r.Error)
+			}
+		}
+	}()
 }
 
 // ListAPN 供 /api/phone/apn 使用。
@@ -1462,14 +1581,20 @@ func (h *PhoneHub) SetChargeGuard(cfg *Config, enabled bool, stopAt, resumeAt, m
 }
 
 // TestNotify 发一条测试通知，用来验证手机上通知权限是否正常。
-func (h *PhoneHub) TestNotify(cfg PhoneAlerts) (string, error) {
+func (h *PhoneHub) TestNotify(channels []NotifyChannel) (string, error) {
 	if h.mock {
 		return "mock 模式：跳过真实通知", nil
 	}
-	if err := notifyAndroid("热点管理面板", "这是一条测试通知：电量告警与充电保护都走这个通道"); err != nil {
-		return "", err
+	res := sendNotifications(channels, "热点管理面板", "这是一条测试通知：电量告警、插拔电源、充电保护都走这些通道")
+	if len(res) == 0 {
+		return "", fmt.Errorf("没有启用的推送通道")
 	}
-	return "测试通知已发送", nil
+	for _, r := range res {
+		if !r.OK {
+			return "", fmt.Errorf("%s", notifySummary(res))
+		}
+	}
+	return notifySummary(res), nil
 }
 
 // chargeNodePath 返回探测到的停充节点路径，没有则为空串。

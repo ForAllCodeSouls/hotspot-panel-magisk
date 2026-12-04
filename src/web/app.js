@@ -165,6 +165,7 @@
         loadAPN();
         loadChime();
         loadScreen();
+        loadNotify();
         api('/api/state').then(render).catch(() => {});
     }
 
@@ -1493,6 +1494,7 @@
         $('btn-deep-load').addEventListener('click', () => loadDeep(false));
         bindRouter();
         bindScreen();
+        bindNotify();
         $('btn-deep-refresh').addEventListener('click', () => loadDeep(true));
         $('btn-charge-save').addEventListener('click', saveCharge);
         $('btn-chime-save').addEventListener('click', saveChime);
@@ -1956,6 +1958,145 @@
         } finally {
             btn.disabled = false;
         }
+    }
+
+    // ------------------------------------------------------------ 推送通道
+
+    const notifyState = { channels: [], types: [] };
+
+    const NOTIFY_URL_HINT = {
+        ntfy: '服务器，留空即 ntfy.sh',
+        bark: '服务器，留空即 api.day.app',
+        wecom: '群机器人 webhook 完整地址',
+        webhook: '接收端地址',
+    };
+
+    async function loadNotify() {
+        try {
+            const data = await api('/api/notify/channels');
+            notifyState.channels = data.channels || [];
+            notifyState.types = data.types || [];
+            renderNotify();
+        } catch (err) {
+            $('notify-result').textContent = '读取通道失败：' + err.message;
+        }
+    }
+
+    function notifyTypeInfo(type) {
+        return notifyState.types.find((t) => t.type === type) || { name: type, hint: '' };
+    }
+
+    function renderNotify() {
+        const list = $('notify-list');
+        const addSel = $('notify-add-type');
+        if (!addSel.options.length) {
+            notifyState.types.forEach((t) => {
+                const option = document.createElement('option');
+                option.value = t.type;
+                option.textContent = t.name;
+                addSel.appendChild(option);
+            });
+        }
+        list.innerHTML = '';
+        if (!notifyState.channels.length) {
+            list.innerHTML = '<div class="dim">还没有通道，先加一条「手机通知栏」</div>';
+            return;
+        }
+        notifyState.channels.forEach((ch, i) => {
+            const info = notifyTypeInfo(ch.type);
+            const fields = [];
+            if (ch.type !== 'system') {
+                if (ch.type === 'ntfy' || ch.type === 'bark' || ch.type === 'wecom' || ch.type === 'webhook') {
+                    fields.push(`<div class="field grow"><label>地址</label><input data-f="url" value="${esc(ch.url)}" placeholder="${esc(NOTIFY_URL_HINT[ch.type] || '')}"></div>`);
+                }
+                if (ch.type === 'ntfy' || ch.type === 'bark' || ch.type === 'serverchan' || ch.type === 'telegram' || ch.type === 'webhook') {
+                    const label = ch.type === 'serverchan' ? 'SendKey' : ch.type === 'bark' ? '设备 key' : ch.type === 'telegram' ? 'bot token' : '令牌（可选）';
+                    fields.push(`<div class="field grow"><label>${label}</label><input data-f="token" value="${esc(ch.token)}"></div>`);
+                }
+                if (ch.type === 'ntfy') {
+                    fields.push(`<div class="field"><label>主题</label><input data-f="topic" value="${esc(ch.topic)}"></div>`);
+                }
+                if (ch.type === 'telegram') {
+                    fields.push(`<div class="field"><label>chat_id</label><input data-f="chat_id" value="${esc(ch.chat_id)}"></div>`);
+                }
+            }
+            const row = document.createElement('div');
+            row.className = 'notify-row';
+            row.innerHTML = `
+                <div class="notify-row-head">
+                    <label class="check-row"><input type="checkbox" data-f="enabled" ${ch.enabled ? 'checked' : ''}><span>${esc(info.name)}</span></label>
+                    <span class="dim grow">${esc(info.hint || '')}</span>
+                    <button class="btn small" data-act="del">删除</button>
+                </div>
+                <div class="row">${fields.join('')}</div>`;
+            row.querySelector('[data-act="del"]').addEventListener('click', () => {
+                collectNotify();
+                notifyState.channels.splice(i, 1);
+                renderNotify();
+            });
+            list.appendChild(row);
+        });
+    }
+
+    // 把界面上正在编辑的值收回内存，避免保存前切走丢改动。
+    function collectNotify() {
+        const rows = $('notify-list').querySelectorAll('.notify-row');
+        rows.forEach((row, i) => {
+            const ch = notifyState.channels[i];
+            if (!ch) return;
+            row.querySelectorAll('[data-f]').forEach((el) => {
+                const field = el.dataset.f;
+                if (field === 'enabled') {
+                    ch.enabled = el.checked;
+                } else {
+                    ch[field] = el.value.trim();
+                }
+            });
+        });
+        return notifyState.channels;
+    }
+
+    async function saveNotify() {
+        const channels = collectNotify();
+        const res = await post('/api/notify/channels', { channels });
+        if (!res.ok) {
+            toast('err', res.error);
+            return;
+        }
+        notifyState.channels = res.data.channels || [];
+        renderNotify();
+        toast('ok', res.data.output || '已保存');
+    }
+
+    async function testNotifyChannels() {
+        collectNotify();
+        const button = $('btn-notify-test');
+        button.disabled = true;
+        try {
+            const data = await api('/api/notify/test', { method: 'POST', body: '{}' });
+            const lines = (data.results || []).map((r) => `${r.ok ? '✓' : '✗'} ${r.label}${r.ok ? '' : '：' + r.error}`);
+            $('notify-result').textContent = lines.join('\n') || data.output || '—';
+            toast(lines.some((line) => line.startsWith('✗')) ? 'err' : 'ok', data.output || '测试完成');
+        } catch (err) {
+            $('notify-result').textContent = '测试失败：' + err.message;
+            toast('err', err.message);
+        } finally {
+            button.disabled = false;
+        }
+    }
+
+    function bindNotify() {
+        $('btn-notify-add').addEventListener('click', () => {
+            collectNotify();
+            if (notifyState.channels.length >= 8) {
+                toast('err', '最多 8 条通道');
+                return;
+            }
+            notifyState.channels.push({ type: $('notify-add-type').value, enabled: true, url: '', token: '', topic: '', chat_id: '' });
+            renderNotify();
+        });
+        $('btn-notify-save').addEventListener('click', saveNotify);
+        $('btn-notify-test').addEventListener('click', testNotifyChannels);
     }
 
     // ------------------------------------------------------------ 屏幕画面

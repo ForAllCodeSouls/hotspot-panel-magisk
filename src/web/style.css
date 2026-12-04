@@ -1801,3 +1801,39 @@ canvas {
         max-height: 58vh;
     }
 }
+
+/* ---------------------------------------------------------------- 推送通道 */
+.notify-list {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    margin-bottom: 4px;
+}
+
+.notify-row {
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 10px 12px;
+    background: rgba(255, 255, 255, 0.02);
+}
+
+.notify-row-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 6px;
+}
+
+.notify-row-head .grow {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.btn.small {
+    padding: 3px 10px;
+    font-size: 12px;
+    line-height: 1.4;
+}
