@@ -553,7 +553,7 @@ CI 能替掉一部分真机验证，但不是全部。分三层看：
 
 ```
 .github/workflows/ci.yml     四个 job：build-test / e2e-panel / netns-rules / android-smoke
-scripts/e2e-mock.sh          面板接口端到端断言（143 项，mock 模式，本机就能跑）
+scripts/e2e-mock.sh          面板接口端到端断言（146 项，mock 模式，本机就能跑）
 scripts/netns-rules.sh       在 ap/cl 两个命名空间之间真跑限速与封禁，实测速率与丢包
 scripts/android-smoke.sh     把二进制推进模拟器跑起来，导出能力探测与诊断包
 ```
@@ -578,4 +578,4 @@ sudo ./scripts/netns-rules.sh
 
 测法细节：用一对 veth 把两个命名空间连起来，cl 侧网卡 MAC 写成模块里用的那个地址，然后在 ap 侧下与模块**完全相同**的 `htb + u32 police`（下行）和 `ingress + flower src_mac police`（上行），用 curl 下载与裸 socket 上传测实际字节速率；封禁则是建 `HOTSPOT_BLOCK` 链按 MAC DROP，ping 观察丢包从 0% 到 ~100%，删规则后再看恢复。
 
-截至这版的实际状态：`e2e-mock.sh` 143 项在本机全过；`netns-rules.sh` 在本地容器里因为缺 `CAP_NET_ADMIN` 只跑到 SKIP，**没有真跑过**，第一次 CI 结果要以日志为准；`android-smoke` 同样还没跑过。
+截至这版的实际状态：`e2e-mock.sh` 146 项在本机全过；`netns-rules.sh` 在本地容器里因为缺 `CAP_NET_ADMIN` 只跑到 SKIP，**没有真跑过**，第一次 CI 结果要以日志为准；`android-smoke` 同样还没跑过。

@@ -304,7 +304,10 @@ check "黑屏状态为真" "$(SC blackout)" "True"
 check "关黑屏" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"enabled":false}' "$BASE/api/screen/blackout")" "200"
 check "黑屏状态为假" "$(SC blackout)" "False"
 check "缺 enabled 被拒" "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{}' "$BASE/api/screen/blackout")" "400"
-stream_ct=$(curl -s -b "$COOKIE" --max-time 3 -o /dev/null -D - "$BASE/api/screen/stream" | grep -i '^content-type' | tr -d '\r' | head -1)
+# 流不会自己结束，curl 到点必然返回 28；pipefail 下这会让整个脚本退出，
+# 所以这里显式兜住退出码，只看抓到的头。
+stream_ct="$(curl -s -b "$COOKIE" --max-time 2 -o /dev/null -D - "$BASE/api/screen/stream" 2>/dev/null \
+    | tr -d '\r' | grep -i '^content-type' | head -1 || true)"
 case "$stream_ct" in
   *multipart/x-mixed-replace*) ok "画面流是 multipart" ;;
   *) bad "画面流类型不对：$stream_ct" ;;
