@@ -39,8 +39,8 @@
 | 上行网络 | `cmd wifi status` / `dumpsys wifi`（WiFi 中继）、`gsm.network.type`（蜂窝） | — |
 | 电量分级告警 | 后台 30 秒采样 `dumpsys battery`，按偏低/很低/告急三档分级推系统通知 | `cmd notification post` |
 | 移动信号 | `dumpsys telephony.registry` 解 LTE 段 RSRP/RSRQ/SINR + `getprop` 运营商与制式 | — |
-| APN 查看与切换 | 四条写入路径依次试（update/insert preferapn、多卡 subId、settings），每步回读校验，切完重启数据 | Android 10+ 限制跨运营商查询；部分 ROM 只认 settings |
-| 系统热点对照 | 从 `dumpsys wifi` 的 `SoftApConfiguration` 抠出系统实际 SSID/频段/加密/通道，与面板配置对比 | 依赖 dumpsys 里的段名，个别 ROM 格式不同 |
+| APN 查看与切换 | 按卡分组列出 APN（带 subId 与卡名）；切换是把目标 APN 的字段抄进 preferapn 那一行，回读后再重拨，用 `dumpsys connectivity` 的 `extra` 二次校验 | `preferapn` 是只读视图，直接 update 会被静默丢弃；Android 10+ 跨运营商查不到 |
+| 系统热点对照 | 优先读 `WifiConfigStoreSoftAp.xml`（含明文密码、最大客户端、自动关闭），读不到再解析 dumpsys（兼容大块与逐行两种格式） | Android 12+ 若 XML 被加密，只能拿到 dumpsys 那部分字段 |
 | 充电保护 | 自动探测可写的停充节点，到上限写停、降到下限恢复 | 需要内核暴露 `charging_enabled` 等节点 |
 | 自定义播报 | `POST /api/sound/speak` 传任意文字，App 侧 TTS 念出来；没装 App 时降级为通知 | 真朗读依赖系统中文 TTS 引擎 |
 | 整点报时 | 后台 5 秒一跳看表，整点/半点触发；App 在装则走广播，否则 tinyplay/stagefright/通知音 | 朗读时间需装 App 且系统有中文 TTS |
@@ -105,20 +105,32 @@
 
 **移动信号。** 从 `dumpsys telephony.registry` 的 `mSignalStrength` 行解 LTE 段，面板显示 5 格信号条和 RSRP/RSRQ/SINR 原始值，配个运营商、制式、数据连接状态、SIM 状态。解析时先定位 `mLte=` 段再匹配，否则会先命中同一行里 CDMA 的空值。
 
-**APN 查看与切换。** 只查当前 PLMN（从 `getprop gsm.operator.numeric` 拆 mcc/mnc）下的 APN，这是 Android 10+ 的硬限制：跨运营商查不到，硬查会返回空。
+**APN 查看与切换。** 多卡机按卡查：先读 `siminfo` 拿每张卡的 subId 与卡名，再按 `numeric` 逐卡查 `carriers`，合并后按下拉框里的 `[卡名] APN` 前缀显示。这样不会把另一张卡的 APN 混进来——同一运营商两张卡时，只按 numeric 查必然选错卡。
 
-切换不是一条命令的事，AOSP 与各家 ROM 的写入点不一样，所以按四条路径依次试，**每条写完都回读 `currentAPNID()` 校验**（写命令返回 0 不代表生效，这是最常见的假成功）：
+切换的写法是在真机上试出来的，原来的四条路径全部被证伪（一加 8T / ColorOS / Android 11）：
 
-1. `content update --uri content://telephony/carriers/preferapn --bind apn_id:i:<id>`
-2. `content insert` 同一 URI（preferapn 表为空时 update 会「成功但没写进去」）
-3. 多卡机器：`content update .../preferapn/subId/<subId>`（subId 从 `siminfo` 读）
-4. `settings put global preferred_apn <id>`（部分 ROM 只认这个）
+1. `content update .../carriers/preferapn`：**静默丢弃**，无输出、无异常、数据不变
+2. `content insert` 同一 URI：同上
+3. `content update .../preferapn/subId/<id>`：同上
+4. `settings put global preferred_apn`：该机这项本来读出来就是 `null`，系统根本不读
 
-全部失败才报错，并把每条命令的退出码与首行输出一起返回，面板直接展示；点「诊断」还能拉到 preferapn 原文、settings 值、siminfo、运营商数值、数据连接状态和一串针对性建议。这样在真机上失败时不用猜——信息自己会说明卡在哪一步。
+`content call --method setPreferredApn` 返回 `null`；直接改 `current` 字段也会被 DataConnection 在运行时改回去。
+
+真正生效的做法：`preferapn` 就是 `carriers` 表里 `current=1` 的那一行，**把目标 APN 的字段（apn/name/type/protocol/roaming_protocol/user/password/proxy/port/server）抄进这一行**。写完 `preferapn` 立刻跟着变，再 `svc data disable/enable` 触发重拨，最后从 `dumpsys connectivity` 里读 `extra:` 确认拨号真的换成了新 APN——这条证据比「命令返回 0」硬得多。
+
+全部失败时把每一步的命令、退出码、首行输出一起返回，面板直接展示；点「诊断」还能拿到 preferapn 原文、settings 值、siminfo、运营商数值、数据连接状态和一串针对性建议（例如「preferapn 是只读视图，别直接 update」）。
 
 ![APN 诊断](docs/apn-diag.png)
 
-**系统热点对照。** 面板上的「热点配置」是模块自己的 `config.json`，系统实际跑的是 `SoftApConfiguration`，两者可能不一致（比如改了 SSID 但没点保存、或者系统侧被别人改过）。所以从 `dumpsys wifi` 里抠出系统实际的 SSID、频段、加密、通道、是否隐藏、客户端上限，直接显示在配置卡顶部，不一致时标黄提示「保存一次才会写进系统」。密码不回显明文，只给一个 4 字节指纹，用来判断系统侧密码有没有被动过。
+**系统热点对照。** 面板上的「热点配置」是模块自己的 `config.json`，系统实际跑的是另一套配置，两者可能不一致（改了没保存、或者系统侧被别人改过）。读取分三档，按可信度从高到低：
+
+1. `WifiConfigStoreSoftAp.xml`：Android 11+ 的明文落点，路径依次试 `apexdata`、`/data/misc/wifi`、`/data/vendor/wifi`。里面 SSID、**明文密码**、频段、信道、最大客户端、自动关闭、闲置超时全都有，是最准的一路。
+2. `dumpsys wifi` 的逐行格式：ColorOS 一类 ROM 用这种（`mApConfig.SoftApConfiguration.SSID: xxx`、`mBand: 1`、`SoftApInfo{frequency= 2462}`），没有密码，但 SSID/频段/信道准；中心频率会换算成信道号。
+3. `dumpsys wifi` 的 `SoftApConfiguration{...}` 大块格式：AOSP 原生与模拟器用这种。
+
+另外修正了 `SecurityType` 的映射：`1` 是 WPA2_PSK 而不是 WPA3（旧版本写错了），真机上「SecurityType=1 且有密码」就是 WPA2。
+
+面板顶部显示系统实际配置，不一致标黄提示「保存一次才会写进系统」。密码默认掩码，点一下才显示明文——这是本机面板，密码本来就属于机主。
 
 ![系统热点对照](docs/softap-sys.png)
 

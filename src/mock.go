@@ -88,13 +88,19 @@ func mockSnapshot(s *Service, now time.Time) map[string]any {
 		Clients:  3,
 		UptimeS:  int64Ptr(uptime),
 		Sys: &SoftapDetail{
-			SSID:        ssid,
-			Band:        "2.4 GHz",
-			Security:    s.cfg.Hotspot.Security,
-			HasPass:     s.cfg.Hotspot.Password != "",
-			Channel:     6,
-			MaxClients:  8,
-			Fingerprint: "9f2c1a3b",
+			SSID:         ssid,
+			Band:         "2.4 GHz",
+			BandCode:     1,
+			Security:     s.cfg.Hotspot.Security,
+			SecCode:      1,
+			Pass:         mockPass(),
+			HasPass:      true,
+			Channel:      6,
+			MaxClients:   8,
+			AutoShutdown: true,
+			ShutdownSec:  300,
+			Source:       "xml",
+			Fingerprint:  "9f2c1a3b",
 		},
 		Total: Total{
 			RxBps:   int64Ptr(up),
@@ -195,4 +201,9 @@ func mockSnapshot(s *Service, now time.Time) map[string]any {
 		state["chime"] = s.chime.Snapshot()
 	}
 	return state
+}
+
+// mockPass 给 mock 热点一个固定密码，让「读系统配置」这条链路在假数据下也有内容。
+func mockPass() string {
+	return "mock12345"
 }

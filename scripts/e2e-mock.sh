@@ -143,6 +143,10 @@ check "mock 信号有 level" "$(curl -s -b "$COOKIE" "$BASE/api/phone" | jget 'd
 check "状态里有系统热点配置" "$(curl -s -b "$COOKIE" "$BASE/api/state" | jget 'bool(d["hotspot"]["sys"])')" "True"
 check "系统热点 SSID 可读" "$(curl -s -b "$COOKIE" "$BASE/api/state" | jget 'len(d["hotspot"]["sys"]["ssid"]) > 0')" "True"
 check "系统热点频段可读" "$(curl -s -b "$COOKIE" "$BASE/api/state" | jget 'd["hotspot"]["sys"]["band"]')" "2.4 GHz"
+check "系统热点密码可读" "$(curl -s -b "$COOKIE" "$BASE/api/state" | jget 'len(d["hotspot"]["sys"]["pass"]) > 0')" "True"
+check "系统热点配置来源是 XML" "$(curl -s -b "$COOKIE" "$BASE/api/state" | jget 'd["hotspot"]["sys"]["source"]')" "xml"
+check "系统热点带自动关闭" "$(curl -s -b "$COOKIE" "$BASE/api/state" | jget 'bool(d["hotspot"]["sys"]["auto_shutdown"])')" "True"
+check "系统热点带最大客户端" "$(curl -s -b "$COOKIE" "$BASE/api/state" | jget 'int(d["hotspot"]["sys"]["max_clients"])')" "8"
 
 check "mock APN 有 3 条" "$(curl -s -b "$COOKIE" "$BASE/api/phone/apn" | jget 'len(d["list"])')" "3"
 check "默认当前 APN 是 1" "$(curl -s -b "$COOKIE" "$BASE/api/phone/apn" | jget 'next((a["id"] for a in d["list"] if a["current"]), 0)')" "1"

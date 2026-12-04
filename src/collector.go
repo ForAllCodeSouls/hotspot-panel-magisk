@@ -174,6 +174,21 @@ func (c *Collector) CollectRawClients(iface string) RawClients {
 	return raw
 }
 
+// readSoftapXML 优先从系统明文 XML 读热点配置：
+// SSID / 密码 / 频段 / 最大客户端 / 自动关闭都在这里，比 dumpsys 全得多。
+func readSoftapXML() *SoftapDetail {
+	for _, p := range softapXMLPaths {
+		raw := runText("cat "+p+" 2>/dev/null", 6*time.Second)
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		if d := parseSoftapXML(raw); d != nil {
+			return d
+		}
+	}
+	return nil
+}
+
 func (c *Collector) CollectHotspot(iface, ifaceIP string, clientCount int) Hotspot {
 	hot := Hotspot{Iface: iface, IP: ifaceIP, Clients: clientCount}
 
@@ -181,7 +196,13 @@ func (c *Collector) CollectHotspot(iface, ifaceIP string, clientCount int) Hotsp
 		return runText("dumpsys wifi", 12*time.Second)
 	})
 	state, ssid, bandCode, apIface := parseSoftap(dump)
-	hot.Sys = parseSoftapDetail(dump)
+	// 热点配置优先读系统明文 XML（真机上信息最全，含密码与自动关闭）；
+	// 读不到再退回解析 dumpsys（大块或逐行格式）。
+	if sys := readSoftapXML(); sys != nil {
+		hot.Sys = sys
+	} else {
+		hot.Sys = parseSoftapDetail(dump)
+	}
 	if ssid != "" {
 		hot.SSID = ssid
 	}

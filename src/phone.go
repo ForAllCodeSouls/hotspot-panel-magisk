@@ -283,6 +283,7 @@ func collectSignal() Signal {
 // ---------------------------------------------------------------- APN
 
 // APN 是一条运营商接入点配置。
+// 多卡机必须带 SubID：同一个 numeric 可能对应多张卡，不区分就会切错卡。
 type APN struct {
 	ID      int    `json:"id"`
 	Name    string `json:"name"`
@@ -290,6 +291,9 @@ type APN struct {
 	Type    string `json:"type"`
 	Mcc     string `json:"mcc"`
 	Mnc     string `json:"mnc"`
+	Numeric string `json:"numeric"`
+	SubID   int    `json:"sub_id"`
+	SubName string `json:"sub_name"`
 	Current bool   `json:"current"`
 }
 
@@ -309,12 +313,14 @@ func parseAPNs(text string) []APN {
 			fields[strings.ToLower(kv[1])] = strings.TrimSpace(kv[2])
 		}
 		apn := APN{
-			ID:   atoiSafe(fields["_id"]),
-			Name: fields["name"],
-			APN:  fields["apn"],
-			Type: fields["type"],
-			Mcc:  fields["mcc"],
-			Mnc:  fields["mnc"],
+			ID:      atoiSafe(fields["_id"]),
+			Name:    fields["name"],
+			APN:     fields["apn"],
+			Type:    fields["type"],
+			Mcc:     fields["mcc"],
+			Mnc:     fields["mnc"],
+			Numeric: fields["numeric"],
+			SubID:   atoiSafe(fields["sub_id"]),
 		}
 		if apn.ID == 0 && apn.APN == "" {
 			continue
@@ -330,38 +336,119 @@ func parseAPNs(text string) []APN {
 	return list
 }
 
-// listAPNs 只列当前 SIM 的 mcc/mnc（安卓 10 之后跨运营商查询会被拒）。
+// rowFields 把 content query 的一行拆成字段表。
+func rowFields(line string) map[string]string {
+	line = strings.TrimSpace(line)
+	if !strings.HasPrefix(line, "Row:") {
+		return nil
+	}
+	m := map[string]string{}
+	for _, kv := range reRowField.FindAllStringSubmatch(line, -1) {
+		m[strings.ToLower(kv[1])] = strings.TrimSpace(kv[2])
+	}
+	return m
+}
+
+// simEntry 是一张 SIM 卡的基本信息。
+type simEntry struct {
+	ID      int
+	Name    string
+	Numeric string
+}
+
+// simEntries 读 siminfo，拿到每张卡的 subId、卡名与运营商编码。
+func simEntries() []simEntry {
+	out := []simEntry{}
+	res := runCmd("content query --uri content://telephony/siminfo --projection _id:display_name:mcc:mnc", 6*time.Second)
+	if !res.OK() {
+		return out
+	}
+	for _, line := range strings.Split(res.Out, "\n") {
+		f := rowFields(line)
+		if f == nil {
+			continue
+		}
+		id := atoiSafe(f["_id"])
+		if id <= 0 {
+			continue
+		}
+		e := simEntry{ID: id, Name: f["display_name"], Numeric: f["mcc"] + f["mnc"]}
+		if e.Name == "" {
+			e.Name = fmt.Sprintf("卡%d", id)
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+// listAPNs 按卡分别查 APN 表。
+// 多卡机不能只查一个 numeric：同运营商的两张卡会混在一起，用户一选就切错卡。
 func listAPNs() ([]APN, string) {
-	mcc := strings.TrimSpace(runText("getprop gsm.operator.numeric", 4*time.Second))
-	plmn := ""
-	if len(mcc) >= 5 {
-		plmn = mcc
+	cards := simEntries()
+	if len(cards) == 0 {
+		// 拿不到 siminfo 就退回默认数据卡的运营商编码
+		if num := strings.TrimSpace(runText("getprop gsm.operator.numeric", 4*time.Second)); len(num) >= 5 {
+			cards = []simEntry{{ID: 0, Numeric: num}}
+		}
+	}
+	if len(cards) == 0 {
+		return nil, "读不到 SIM 卡信息，无法定位 APN"
 	}
 
-	query := "content query --uri content://telephony/carriers"
-	if len(plmn) == 5 {
-		query += fmt.Sprintf(" --where \"mcc='%s' AND mnc='%s'\"", plmn[:3], plmn[3:])
+	denied := false
+	merged := []APN{}
+	seen := map[int]bool{}
+	for _, card := range cards {
+		query := "content query --uri content://telephony/carriers"
+		if len(card.Numeric) >= 5 {
+			query += " --where numeric=" + card.Numeric
+		}
+		query += " --projection _id:numeric:name:apn:type:mcc:mnc:current:sub_id"
+		res := runCmd(query, 8*time.Second)
+		if res.Denied() {
+			denied = true
+			continue
+		}
+		for _, a := range parseAPNs(res.Out) {
+			if seen[a.ID] {
+				continue
+			}
+			seen[a.ID] = true
+			merged = append(merged, a)
+		}
 	}
-	query += " --projection _id:name:apn:type:mcc:mnc"
-	res := runCmd(query, 8*time.Second)
-	if res.Denied() {
+	if denied && len(merged) == 0 {
 		return nil, "没有读取 APN 列表的权限（需要 root 或 MODIFY_APN 权限）"
 	}
-	list := parseAPNs(res.Out)
-	if len(list) == 0 {
-		if res.Text() == "" {
-			return nil, "查询 APN 没有返回内容"
-		}
+	if len(merged) == 0 {
 		return nil, "查询 APN 没有返回可解析的行"
 	}
 
-	currentID := currentAPNID()
-	for i := range list {
-		if currentID > 0 && list[i].ID == currentID {
-			list[i].Current = true
+	names := map[int]string{}
+	for _, c := range cards {
+		names[c.ID] = c.Name
+	}
+	curID := currentAPNID()
+	for i := range merged {
+		if n, ok := names[merged[i].SubID]; ok {
+			merged[i].SubName = n
+		} else if merged[i].SubID > 0 {
+			merged[i].SubName = fmt.Sprintf("卡%d", merged[i].SubID)
+		}
+		if curID > 0 && merged[i].ID == curID {
+			merged[i].Current = true
 		}
 	}
-	return list, ""
+	sort.SliceStable(merged, func(i, j int) bool {
+		if merged[i].SubID != merged[j].SubID {
+			return merged[i].SubID < merged[j].SubID
+		}
+		if merged[i].Current != merged[j].Current {
+			return merged[i].Current
+		}
+		return merged[i].ID < merged[j].ID
+	})
+	return merged, ""
 }
 
 // currentAPNID 读当前生效的 APN id。
@@ -392,94 +479,196 @@ type APNAttempt struct {
 	Output   string `json:"output"`
 }
 
-// currentSubID 取当前数据卡的 subscription id（多卡机器切换 APN 必须带它）。
+// currentSubID 取当前数据卡的 subId。
+// 直接从 preferapn 行读：siminfo 的第一行不一定是数据卡，三卡机上这样取必错
+// （真机实测：siminfo 第一行是电信 subId=1，实际数据卡是联通 subId=3）。
 func currentSubID() int {
-	if res := runCmd("content query --uri content://telephony/siminfo --projection _id:sim_id:display_name", 6*time.Second); res.OK() {
+	res := runCmd("content query --uri content://telephony/carriers/preferapn --projection sub_id", 6*time.Second)
+	if res.OK() {
 		for _, line := range strings.Split(res.Out, "\n") {
-			if !strings.HasPrefix(strings.TrimSpace(line), "Row:") {
-				continue
-			}
-			if m := reRowField.FindStringSubmatch(line); m != nil {
-				if id := atoiSafe(m[2]); id > 0 {
+			if f := rowFields(line); f != nil {
+				if id := atoiSafe(f["sub_id"]); id > 0 {
 					return id
 				}
 			}
 		}
 	}
-	if v := strings.TrimSpace(runText("settings get global multi_sim_data_call", 4*time.Second)); v != "" && v != "null" {
-		return atoiSafe(v)
-	}
 	return 0
 }
 
-// restartData 重启数据连接，多数 ROM 只有这一步之后才会重读 APN。
+// restartData 重启数据连接，多数 ROM 只有这一步之后才会按新 APN 重拨。
 func restartData() {
 	_ = runCmd("svc data disable", 6*time.Second)
+	time.Sleep(2 * time.Second)
 	_ = runCmd("svc data enable", 6*time.Second)
 }
 
-// switchAPN 切首选 APN：按四条路径依次试，每步都用 currentAPNID 回读校验。
-// 写完不校验等于没写——很多 ROM 的 content update 返回 0 行却什么也没改。
+// APNRow 是 carriers 表里一行的字段。切换时要把目标行照抄进 preferapn 那一行。
+type APNRow struct {
+	ID              int
+	APN             string
+	Name            string
+	Type            string
+	User            string
+	Password        string
+	Proxy           string
+	Port            string
+	Server          string
+	Protocol        string
+	RoamingProtocol string
+	SubID           int
+}
+
+// queryAPNRow 读 carriers 表里指定 id 的一行。
+func queryAPNRow(id int) (*APNRow, error) {
+	res := runCmd(fmt.Sprintf("content query --uri content://telephony/carriers --where _id=%d", id), 8*time.Second)
+	if !res.OK() {
+		return nil, fmt.Errorf("查询 APN %d 失败：%s", id, firstLine(res.Text()))
+	}
+	for _, line := range strings.Split(res.Out, "\n") {
+		f := rowFields(line)
+		if f == nil || atoiSafe(f["_id"]) != id {
+			continue
+		}
+		return &APNRow{
+			ID:              id,
+			APN:             f["apn"],
+			Name:            f["name"],
+			Type:            f["type"],
+			User:            f["user"],
+			Password:        f["password"],
+			Proxy:           f["proxy"],
+			Port:            f["port"],
+			Server:          f["server"],
+			Protocol:        f["protocol"],
+			RoamingProtocol: f["roaming_protocol"],
+			SubID:           atoiSafe(f["sub_id"]),
+		}, nil
+	}
+	return nil, fmt.Errorf("APN %d 在 carriers 表里查不到", id)
+}
+
+// buildAPNCopyArgs 拼出「把目标行抄进当前行」的 --bind 参数。
+// 只抄数据连接会读的字段；含冒号/空格的字段跳过（--bind 本身用冒号分隔）。
+func buildAPNCopyArgs(t *APNRow) []string {
+	pairs := [][2]string{
+		{"apn", t.APN},
+		{"name", t.Name},
+		{"type", t.Type},
+		{"protocol", t.Protocol},
+		{"roaming_protocol", t.RoamingProtocol},
+		{"user", t.User},
+		{"password", t.Password},
+		{"proxy", t.Proxy},
+		{"port", t.Port},
+		{"server", t.Server},
+	}
+	args := []string{}
+	for _, p := range pairs {
+		v := p[1]
+		if v == "" || strings.ContainsAny(v, ": ") {
+			continue
+		}
+		args = append(args, "--bind", p[0]+":s:"+v)
+	}
+	return args
+}
+
+// dataConnExtra 从 dumpsys connectivity 里抠出当前蜂窝网络实际拨号用的 APN。
+// 真机输出形如：extra: 5gnet, failover: false。
+func dataConnExtra() string {
+	res := runCmd("dumpsys connectivity", 10*time.Second)
+	if !res.OK() {
+		return ""
+	}
+	for _, line := range strings.Split(res.Out, "\n") {
+		if !strings.Contains(line, "type: MOBILE") || !strings.Contains(line, "extra: ") {
+			continue
+		}
+		rest := line[strings.Index(line, "extra: ")+len("extra: "):]
+		if i := strings.Index(rest, ","); i > 0 {
+			return strings.TrimSpace(rest[:i])
+		}
+		return strings.TrimSpace(rest)
+	}
+	return ""
+}
+
+// switchAPN 切首选 APN。
+//
+// 真机实测（一加 8T / ColorOS / Android 11）推翻了原来的四条路径：
+//   - update/insert content://telephony/carriers/preferapn：静默丢弃，无输出、无异常、数据不变
+//   - settings put global preferred_apn：该机 preferapn 为 null，系统根本不读
+//   - content call --method setPreferredApn：返回 null
+//   - 改 current 字段：DataConnection 运行时立刻改回来
+//
+// 唯一真正生效的做法：preferapn 就是 carriers 表里 current=1 的那一行，
+// 把目标 APN 的字段抄进这一行即可，preferapn 立刻跟着变；再 svc data disable/enable
+// 触发重拨，dumpsys connectivity 的 extra 会显示新 APN。
 func switchAPN(id int) (string, []APNAttempt, error) {
 	if id <= 0 {
 		return "", nil, fmt.Errorf("APN id 不合法")
 	}
-
 	attempts := []APNAttempt{}
-	strategies := []struct{ name, cmd string }{
-		{"update preferapn",
-			fmt.Sprintf("content update --uri content://telephony/carriers/preferapn --bind apn_id:i:%d", id)},
-		{"insert preferapn",
-			fmt.Sprintf("content insert --uri content://telephony/carriers/preferapn --bind apn_id:i:%d", id)},
+
+	curID := currentAPNID()
+	if curID <= 0 {
+		return "", attempts, fmt.Errorf("读不到当前首选 APN（preferapn 为空），无法切换")
 	}
-	if subID := currentSubID(); subID > 0 {
-		strategies = append(strategies, struct{ name, cmd string }{
-			fmt.Sprintf("update preferapn(subId=%d)", subID),
-			fmt.Sprintf("content update --uri content://telephony/carriers/preferapn/subId/%d --bind apn_id:i:%d", subID, id),
-		})
+	if curID == id {
+		return fmt.Sprintf("当前已经是 APN id=%d，无需切换", id), attempts, nil
 	}
-	strategies = append(strategies, struct{ name, cmd string }{
-		"settings put preferred_apn",
-		fmt.Sprintf("settings put global preferred_apn %d", id),
+
+	target, err := queryAPNRow(id)
+	if err != nil {
+		return "", attempts, err
+	}
+	if target.APN == "" {
+		return "", attempts, fmt.Errorf("APN id=%d 的 apn 字段为空，拒绝切换", id)
+	}
+
+	bindArgs := buildAPNCopyArgs(target)
+	cmd := fmt.Sprintf("content update --uri content://telephony/carriers --where _id=%d %s",
+		curID, strings.Join(bindArgs, " "))
+	res := runCmd(cmd, 12*time.Second)
+	attempts = append(attempts, APNAttempt{
+		Strategy: "copy into preferapn row",
+		Command:  cmd,
+		Code:     res.Code,
+		OK:       res.OK(),
+		Output:   firstLine(res.Text()),
 	})
 
-	for _, st := range strategies {
-		res := runCmd(st.cmd, 10*time.Second)
-		attempts = append(attempts, APNAttempt{
-			Strategy: st.name,
-			Command:  st.cmd,
-			Code:     res.Code,
-			OK:       res.OK(),
-			Output:   firstLine(res.Text()),
-		})
-		if !res.OK() {
-			continue
+	// 回读校验：preferapn 那一行的 apn 必须已经等于目标 apn
+	cur, _ := queryAPNRow(curID)
+	if cur == nil || cur.APN != target.APN {
+		curAPN := ""
+		if cur != nil {
+			curAPN = cur.APN
 		}
-		// 命令成功不代表生效，回读一次再决定是否收工
-		if cur := currentAPNID(); cur == id {
-			restartData()
-			time.Sleep(1200 * time.Millisecond)
-			if cur2 := currentAPNID(); cur2 == id {
-				return fmt.Sprintf("已切换 APN（id=%d，路径「%s」）并重启数据连接", id, st.name), attempts, nil
-			}
-		}
+		return "", attempts, fmt.Errorf("切换 APN 失败：目标 %s，写后当前行仍是 %s。这台 ROM 可能锁了 APN 写入", target.APN, curAPN)
 	}
 
 	restartData()
-	time.Sleep(1500 * time.Millisecond)
-	cur := currentAPNID()
-
-	hint := ""
-	for i := len(attempts) - 1; i >= 0; i-- {
-		if attempts[i].Output != "" {
-			hint = attempts[i].Strategy + "：" + attempts[i].Output
+	deadline := time.Now().Add(15 * time.Second)
+	state := ""
+	for {
+		state = dataConnExtra()
+		if state == target.APN || time.Now().After(deadline) {
 			break
 		}
+		time.Sleep(2 * time.Second)
 	}
-	if hint == "" {
-		hint = "四条路径都没能写入首选 APN"
+	attempts = append(attempts, APNAttempt{
+		Strategy: "verify after data restart",
+		Command:  "dumpsys connectivity | extra:",
+		OK:       state == target.APN,
+		Output:   "拨号 APN：" + state,
+	})
+	if state == target.APN {
+		return fmt.Sprintf("已切换 APN 为 %s（id=%d，改的是 preferapn 行 id=%d）并重拨成功", target.APN, id, curID), attempts, nil
 	}
-	return "", attempts, fmt.Errorf("切换 APN 失败（目标 id=%d，系统当前 id=%d，%s）。点「诊断」看完整命令输出", id, cur, hint)
+	return fmt.Sprintf("数据库里已切换为 %s，但拨号仍显示 %s，稍等一会再看", target.APN, state), attempts, nil
 }
 
 // APNDiag 是 APN 排障快照：每一行都是真机上跑出来的原文。
@@ -543,7 +732,13 @@ func DiagnoseAPN() APNDiag {
 	case !d.Root:
 		d.Hints = append(d.Hints, "当前不是 root：content update 基本会被拒，请用模块或 su 启动 hotspotd")
 	case d.PreferRaw == "" || strings.Contains(d.PreferRaw, "Row: 0 _id=0") || strings.Contains(d.PreferRaw, "No result found"):
-		d.Hints = append(d.Hints, "preferapn 表是空的：先试 content insert 一条 apn_id，再重启数据")
+		d.Hints = append(d.Hints, "preferapn 读不到内容：确认数据卡已启用，APN 表才有行")
+	}
+	if d.PreferRaw != "" && !strings.Contains(d.PreferRaw, "No result found") {
+		d.Hints = append(d.Hints, "切换原理：改 preferapn 指向那一行的字段（preferapn 本身是只读视图，直接 update 会被静默丢弃）")
+	}
+	if d.SettingsVal == "null" {
+		d.Hints = append(d.Hints, "settings.preferred_apn 为 null：这台 ROM 不靠 settings 记 APN，切 APN 不要走 settings 路径")
 	}
 	if d.SettingsVal != "null" && d.SettingsVal != "" {
 		if cur := currentAPNID(); cur > 0 && atoiSafe(d.SettingsVal) != cur {

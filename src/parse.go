@@ -111,17 +111,28 @@ type Hotspot struct {
 	Total    Total         `json:"total"`
 }
 
-// SoftapDetail 是从 dumpsys 里抠出来的「系统当前热点配置」。
+// SoftapDetail 是「系统当前热点配置」。
 // 它和面板上的模块配置是两回事：模块写 config，系统按自己的表跑。
+//
+// 数据来源有三个，优先级从高到低：
+//  1. WifiConfigStoreSoftAp.xml —— Android 11+ 的明文配置，字段最全（含密码、自动关闭）
+//  2. dumpsys wifi 的逐行格式（ColorOS/一加等 ROM 用这种：mApConfig.SoftApConfiguration.SSID: xxx）
+//  3. dumpsys wifi 的 SoftApConfiguration{...} 大块格式（AOSP 原生/模拟器）
 type SoftapDetail struct {
-	SSID        string `json:"ssid"`
-	Band        string `json:"band"`
-	Security    string `json:"security"`
-	HasPass     bool   `json:"has_password"`
-	Hidden      bool   `json:"hidden"`
-	Channel     int    `json:"channel"`
-	MaxClients  int    `json:"max_clients"`
-	Fingerprint string `json:"fingerprint"` // 密码指纹：不落明文，但能看出系统侧密码变没变
+	SSID         string `json:"ssid"`
+	Band         string `json:"band"`
+	BandCode     int    `json:"band_code"`
+	Security     string `json:"security"`
+	SecCode      int    `json:"security_code"`
+	Pass         string `json:"pass,omitempty"` // 明文密码，仅本机面板可见
+	HasPass      bool   `json:"has_password"`
+	Hidden       bool   `json:"hidden"`
+	Channel      int    `json:"channel"`
+	MaxClients   int    `json:"max_clients"`
+	AutoShutdown bool   `json:"auto_shutdown"`
+	ShutdownSec  int64  `json:"shutdown_sec"`
+	Source       string `json:"source"`      // xml / lines / block
+	Fingerprint  string `json:"fingerprint"` // 密码指纹：能看出系统侧密码变没变
 }
 
 type Client struct {
@@ -606,15 +617,159 @@ var (
 	reSoftapSecType    = regexp.MustCompile(`securityType=(\d+)`)
 )
 
-// parseSoftapDetail 从 dumpsys wifi/tethering 里抠出系统当前的 SoftAp 配置。
-// 找不到 SoftApConfiguration 段就返回 nil——这比返回一堆空字段更诚实。
-func parseSoftapDetail(text string) *SoftapDetail {
+// 真机（Android 11 厂商 ROM）把 SoftAp 配置打成逐行 key: value，例如：
+//
+//	mApConfig.SoftApConfiguration.SSID: lilikuaihuijia2
+//	mApConfig.SoftApConfiguration.mBand: 1
+//	mCurrentSoftApInfo SoftApInfo{bandwidth= 2,frequency= 2462}
+//
+// 这种格式里没有密码，但 SSID / 频段 / 信道是准的，比什么都没有强。
+var (
+	reLineSSID   = regexp.MustCompile(`(?m)^\s*mApConfig\.SoftApConfiguration\.SSID:\s*(.+?)\s*$`)
+	reLineBand   = regexp.MustCompile(`(?m)^\s*mApConfig\.SoftApConfiguration\.mBand:\s*(\d+)`)
+	reLineHidden = regexp.MustCompile(`(?m)^\s*mApConfig\.SoftApConfiguration\.hiddenSSID:\s*(true|false)`)
+	reLineSec    = regexp.MustCompile(`(?m)^\s*mApConfig\.SoftApConfiguration\.(?:mSecurityType|SecurityType):\s*(\d+)`)
+	reLineFreq   = regexp.MustCompile(`SoftApInfo\{[^}]*?frequency=\s*(\d+)`)
+	reLineMax    = regexp.MustCompile(`max_num_clients_setting_in_softap_configuration=(\d+)`)
+
+	reXMLStr  = regexp.MustCompile(`<string name="([^"]+)">([^<]*)</string>`)
+	reXMLInt  = regexp.MustCompile(`<int name="([^"]+)" value="(-?\d+)"\s*/>`)
+	reXMLLong = regexp.MustCompile(`<long name="([^"]+)" value="(-?\d+)"\s*/>`)
+	reXMLBool = regexp.MustCompile(`<boolean name="([^"]+)" value="(true|false)"\s*/>`)
+)
+
+// softapXMLPaths 是真机热点配置的明文落点。Android 11 起在 apexdata 下，
+// 老版本在 /data/misc/wifi，厂商定制偶尔放 /data/vendor/wifi。
+var softapXMLPaths = []string{
+	"/data/misc/apexdata/com.android.wifi/WifiConfigStoreSoftAp.xml",
+	"/data/misc/wifi/WifiConfigStoreSoftAp.xml",
+	"/data/vendor/wifi/WifiConfigStoreSoftAp.xml",
+}
+
+// securityLabel 把 AOSP 的 SecurityType 整数翻成面板标识。
+// 映射：0=OPEN 1=WPA2_PSK 2=WPA3_SAE 3=WPA3_SAE_TRANSITION 4=OWE 5=OWE_TRANSITION。
+// 真机实测 SecurityType=1 且带 Passphrase，就是 WPA2——旧实现把 1 当 wpa3，是错的。
+func securityLabel(code int, hasPass bool) string {
+	switch code {
+	case 2:
+		return "wpa3"
+	case 3:
+		return "wpa3-transition"
+	case 4:
+		return "owe"
+	case 5:
+		return "owe-transition"
+	}
+	if hasPass {
+		return "wpa2"
+	}
+	return "open"
+}
+
+// freqToChannel 把中心频率换算成信道号：2462MHz -> 11。
+func freqToChannel(freq int) int {
+	switch {
+	case freq >= 2412 && freq <= 2472:
+		return (freq-2412)/5 + 1
+	case freq == 2484:
+		return 14
+	case freq >= 5180 && freq <= 5825:
+		return (freq-5180)/5 + 1
+	}
+	return 0
+}
+
+// parseSoftapXML 解析 WifiConfigStoreSoftAp.xml。
+// 这是最准的一路：SSID、密码明文、频段、最大客户端、自动关闭全都在里面。
+func parseSoftapXML(raw string) *SoftapDetail {
+	if !strings.Contains(raw, "<SoftAp>") {
+		return nil
+	}
+	strs := map[string]string{}
+	nums := map[string]int{}
+	bools := map[string]bool{}
+	for _, m := range reXMLStr.FindAllStringSubmatch(raw, -1) {
+		strs[m[1]] = m[2]
+	}
+	for _, m := range reXMLInt.FindAllStringSubmatch(raw, -1) {
+		if v, ok := atoi(m[2]); ok {
+			nums[m[1]] = v
+		}
+	}
+	for _, m := range reXMLLong.FindAllStringSubmatch(raw, -1) {
+		if v, ok := atoi(m[2]); ok {
+			nums[m[1]] = v
+		}
+	}
+	for _, m := range reXMLBool.FindAllStringSubmatch(raw, -1) {
+		bools[m[1]] = m[2] == "true"
+	}
+
+	d := &SoftapDetail{Source: "xml"}
+	d.SSID = strs["SSID"]
+	d.BandCode = nums["ApBand"]
+	d.Band = bandLabel(intPtr(d.BandCode), nil)
+	d.Channel = nums["Channel"]
+	d.Hidden = bools["HiddenSSID"]
+	d.MaxClients = nums["MaxNumberOfClients"]
+	d.AutoShutdown = bools["AutoShutdownEnabled"]
+	d.ShutdownSec = int64(nums["ShutdownTimeoutMillis"]) / 1000
+	d.SecCode = nums["SecurityType"]
+	d.Pass = strs["Passphrase"]
+	d.HasPass = d.Pass != ""
+	d.Security = securityLabel(d.SecCode, d.HasPass)
+	if d.HasPass {
+		sum := sha256.Sum256([]byte(d.Pass))
+		d.Fingerprint = hex.EncodeToString(sum[:4])
+	}
+	if d.SSID == "" && d.Band == "" {
+		return nil
+	}
+	return d
+}
+
+// parseSoftapLines 解析真机 dumpsys wifi 的逐行格式。
+func parseSoftapLines(text string) *SoftapDetail {
+	m := reLineSSID.FindStringSubmatch(text)
+	if m == nil {
+		return nil
+	}
+	d := &SoftapDetail{Source: "lines", SSID: strings.TrimSpace(m[1])}
+	if mm := reLineBand.FindStringSubmatch(text); mm != nil {
+		d.BandCode, _ = atoi(mm[1])
+		d.Band = bandLabel(intPtr(d.BandCode), nil)
+	}
+	if mm := reLineHidden.FindStringSubmatch(text); mm != nil {
+		d.Hidden = mm[1] == "true"
+	}
+	if mm := reLineFreq.FindStringSubmatch(text); mm != nil {
+		if freq, ok := atoi(mm[1]); ok {
+			d.Channel = freqToChannel(freq)
+			if d.Band == "" {
+				d.Band = bandLabel(nil, intPtr(freq))
+			}
+		}
+	}
+	for _, mm := range reLineMax.FindAllStringSubmatch(text, -1) {
+		if v, _ := atoi(mm[1]); v > 0 && d.MaxClients == 0 {
+			d.MaxClients = v
+		}
+	}
+	if mm := reLineSec.FindStringSubmatch(text); mm != nil {
+		d.SecCode, _ = atoi(mm[1])
+	}
+	d.Security = securityLabel(d.SecCode, false)
+	_ = d.Channel
+	return d
+}
+
+// parseSoftapBlock 解析 AOSP 原生的大块格式 SoftApConfiguration{ssid=..., band=...}。
+func parseSoftapBlock(text string) *SoftapDetail {
 	loc := reSoftapBlock.FindStringIndex(text)
 	if loc == nil {
 		return nil
 	}
 	body := text[loc[0]:]
-	// 截到配对的右括号附近即可，整段 dumpsys 太长没必要全扫
 	if close := strings.Index(body, "}"); close > 0 {
 		body = body[:close+1]
 	}
@@ -622,7 +777,7 @@ func parseSoftapDetail(text string) *SoftapDetail {
 		body = body[:4000]
 	}
 
-	d := &SoftapDetail{}
+	d := &SoftapDetail{Source: "block"}
 	if m := reSoftapQuotedSSID.FindStringSubmatch(body); m != nil {
 		d.SSID = strings.TrimSpace(m[2])
 		if d.SSID == "" {
@@ -631,6 +786,7 @@ func parseSoftapDetail(text string) *SoftapDetail {
 	}
 	if m := reSoftapBand.FindStringSubmatch(body); m != nil {
 		if v, ok := atoi(m[1]); ok {
+			d.BandCode = v
 			d.Band = bandLabel(intPtr(v), nil)
 		}
 	}
@@ -645,31 +801,27 @@ func parseSoftapDetail(text string) *SoftapDetail {
 	}
 	if m := reSoftapPass.FindStringSubmatch(body); m != nil && m[1] != "" && m[1] != "null" {
 		d.HasPass = true
+		d.Pass = m[1]
 		sum := sha256.Sum256([]byte(m[1]))
 		d.Fingerprint = hex.EncodeToString(sum[:4])
 	}
 	if m := reSoftapSecType.FindStringSubmatch(body); m != nil {
-		switch m[1] {
-		case "1":
-			d.Security = "wpa3"
-		case "2":
-			d.Security = "wpa3-sae-transition"
-		case "3":
-			d.Security = "owe"
-		}
+		d.SecCode, _ = atoi(m[1])
 	}
-	if d.Security == "" {
-		switch {
-		case d.HasPass:
-			d.Security = "wpa2"
-		case body != "":
-			d.Security = "open"
-		}
-	}
+	d.Security = securityLabel(d.SecCode, d.HasPass)
 	if d.SSID == "" && d.Band == "" && d.Security == "" {
 		return nil
 	}
 	return d
+}
+
+// parseSoftapDetail 是纯文本兜底入口：先当大块格式，再当逐行格式。
+// XML 优先的那一路在 collector 里（要读文件）。
+func parseSoftapDetail(text string) *SoftapDetail {
+	if d := parseSoftapBlock(text); d != nil {
+		return d
+	}
+	return parseSoftapLines(text)
 }
 
 func parseTetherState(text string) *bool {

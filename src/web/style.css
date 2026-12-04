@@ -1392,3 +1392,10 @@ canvas {
     max-height: 200px;
     overflow: auto;
 }
+
+/* 热点密码：默认掩码，点击显示明文 */
+.pw-chip {
+    cursor: pointer;
+    border-bottom: 1px dashed currentColor;
+    user-select: none;
+}

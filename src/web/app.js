@@ -842,7 +842,8 @@
                 return;
             }
             select.innerHTML = list.map((a) => {
-                const label = `${a.name || a.apn}${a.type ? ' · ' + a.type : ''}${a.current ? '（当前）' : ''}`;
+                const card = a.sub_name ? `[${a.sub_name}] ` : '';
+                const label = `${card}${a.name || a.apn}${a.type ? ' · ' + a.type : ''}${a.current ? '（当前）' : ''}`;
                 return `<option value="${a.id}"${a.current ? ' selected' : ''}>${esc(label)}</option>`;
             }).join('');
         } catch (err) {
@@ -904,10 +905,12 @@
         if (sys.ssid) parts.push(`SSID ${sys.ssid}`);
         if (sys.band) parts.push(sys.band);
         if (sys.security) parts.push(String(sys.security).toUpperCase());
-        parts.push(sys.has_password ? '有密码' : '无密码');
         if (sys.channel) parts.push(`通道 ${sys.channel}`);
         if (sys.max_clients) parts.push(`上限 ${sys.max_clients} 台`);
         if (sys.hidden) parts.push('隐藏 SSID');
+        if (sys.auto_shutdown && sys.shutdown_sec > 0) {
+            parts.push(`闲置 ${Math.round(sys.shutdown_sec / 60)} 分钟自关`);
+        }
 
         const diffs = [];
         if (!cfg.ssid && sys.ssid) {
@@ -925,6 +928,28 @@
         el.className = diffs.length ? 'dim warn-text' : 'dim';
         el.textContent = `系统实际：${parts.join(' · ')}` +
             (diffs.length ? `（与面板配置不一致：${diffs.join('、')}，保存一次才会写进系统）` : '');
+
+        // 密码：默认掩码，点一下才显示明文（这是本机面板，密码本来就属于机主）
+        if (sys.has_password && sys.pass) {
+            const chip = document.createElement('span');
+            chip.className = 'pw-chip';
+            chip.textContent = ' · 密码 ●●●●●●';
+            chip.title = '点击查看明文密码';
+            chip.addEventListener('click', () => {
+                if (chip.dataset.shown === '1') {
+                    chip.textContent = ' · 密码 ●●●●●●';
+                    chip.dataset.shown = '0';
+                } else {
+                    chip.textContent = ' · 密码 ' + sys.pass;
+                    chip.dataset.shown = '1';
+                }
+            });
+            el.appendChild(chip);
+        } else if (sys.has_password) {
+            el.appendChild(document.createTextNode(' · 有密码（系统侧没给明文）'));
+        } else {
+            el.appendChild(document.createTextNode(' · 无密码'));
+        }
     }
 
     function renderAPNAttempts(attempts) {
