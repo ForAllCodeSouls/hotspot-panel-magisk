@@ -211,6 +211,7 @@ func int64Ptr(v int64) *int64     { return &v }
 var (
 	reBatteryKV        = regexp.MustCompile(`^\s+(.+?)\s*:\s*(.*)$`)
 	reThermal          = regexp.MustCompile(`^(.+):(\d+)$`)
+	reNonTempZone      = regexp.MustCompile(`(^|[-_])(vbat|ibat|bcl|vph|soc)`)
 	reStorageUse       = regexp.MustCompile(`(\d+)%\s+/data`)
 	reIfaceStart       = regexp.MustCompile(`^\d+:\s+([\w@.\-]+):`)
 	reWifiSSID         = regexp.MustCompile(`SSID:\s*("([^"]*)"|([^,\s]+))`)
@@ -443,6 +444,12 @@ func parseThermal(text string) Thermal {
 		if match == nil {
 			continue
 		}
+		// 这批 zone 名是电池的电压/电流/电量档位（vbat / ibat / bcl / vph / soc），
+		// 值根本不是温度：ppm8150b-vbat-lvl0 的 3836 若按温度除以 10 就成了
+		// 383.6℃，soc=74 还会被当成 74℃ 抢走「最高温」。
+		if reNonTempZone.MatchString(strings.ToLower(match[1])) {
+			continue
+		}
 		raw, err := strconv.ParseFloat(match[2], 64)
 		if err != nil || raw < 0 {
 			continue
@@ -453,6 +460,11 @@ func parseThermal(text string) Thermal {
 			temp = raw / 1000
 		case raw >= 200:
 			temp = raw / 10
+		}
+		// 手机任何一颗传感器的合理区间都是 -40~120℃；
+		// 单位猜错的值（例：3836→383.6）在这里被挡掉，避免污染最高温。
+		if temp < -40 || temp > 120 {
+			continue
 		}
 		thermal.Zones = append(thermal.Zones, ThermalZone{Zone: match[1], Temp: round1(temp)})
 	}
@@ -473,8 +485,29 @@ func parseThermal(text string) Thermal {
 	return thermal
 }
 
+// parseStorage 不认挂载点。大部分机型 `df -k /data` 的 Mounted on 是 /data，
+// 但 overlay / A-B 分区或改过挂载的 ROM 会显示别的路径（真机上出现过
+// /system/etc/hosts），按 "/data" 匹配就会得到空值。这里只认数据行本身：
+// 第一列是 /dev/ 设备、六个字段以上、第五列带 %。
 func parseStorage(text string) Storage {
 	storage := Storage{}
+	for _, line := range strings.Split(text, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 6 || !strings.HasPrefix(fields[0], "/dev/") {
+			continue
+		}
+		totalKB, okTotal := atoi(fields[1])
+		usedKB, okUsed := atoi(fields[2])
+		percent, okPct := atoi(strings.TrimSuffix(fields[4], "%"))
+		if !okTotal || !okUsed || !okPct || totalKB <= 0 {
+			continue
+		}
+		storage.TotalGB = floatPtr(round1(float64(totalKB) / 1024 / 1024))
+		storage.UsedGB = floatPtr(round1(float64(usedKB) / 1024 / 1024))
+		storage.Percent = intPtr(percent)
+		return storage
+	}
+	// 兜底：老式一行一条、Mounted on 就是 /data 的 df 输出
 	for _, line := range strings.Split(text, "\n") {
 		if !strings.Contains(line, "/data") {
 			continue

@@ -266,18 +266,34 @@ func collectSignal() Signal {
 			}
 		}
 	}
-	s.Operator = strings.TrimSpace(runText("getprop gsm.operator.alpha", 4*time.Second))
+	s.Operator = firstProp(runText("getprop gsm.operator.alpha", 4*time.Second))
 	if s.Operator == "" {
-		s.Operator = strings.TrimSpace(runText("getprop gsm.sim.operator.alpha", 4*time.Second))
+		s.Operator = firstProp(runText("getprop gsm.sim.operator.alpha", 4*time.Second))
 	}
-	s.NetworkType = strings.TrimSpace(runText("getprop gsm.network.type", 4*time.Second))
-	s.DataState = strings.TrimSpace(runText("getprop gsm.data.state", 4*time.Second))
-	s.SimState = strings.TrimSpace(runText("getprop gsm.sim.state", 4*time.Second))
+	s.NetworkType = firstProp(runText("getprop gsm.network.type", 4*time.Second))
+	s.DataState = firstProp(runText("getprop gsm.data.state", 4*time.Second))
+	s.SimState = firstProp(runText("getprop gsm.sim.state", 4*time.Second))
 	if s.Operator == "" && s.SimState == "" && s.NetworkType == "" && !s.OK {
 		s.Err = "当前环境读不到移动网络信息（可能是模拟器或 WiFi 平板）"
 	}
 	s.Raw = ""
 	return s
+}
+
+// firstProp 取多卡属性的第一个有效值。
+// 安卓把每张卡的同一属性按逗号并成一个字符串：三卡机 getprop gsm.operator.alpha
+// 返回 "CHN-UNICOM,,"，gsm.network.type 返回 "LTE,Unknown"，直接 TrimSpace
+// 会把逗号和空槽一起塞进界面（手机上就显示成「CHN-UNICOM,」）。
+func firstProp(value string) string {
+	value = strings.TrimSpace(strings.Trim(strings.TrimSpace(value), "[]"))
+	for _, part := range strings.Split(value, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" || part == "null" || part == "unknown" {
+			continue
+		}
+		return part
+	}
+	return ""
 }
 
 // ---------------------------------------------------------------- APN

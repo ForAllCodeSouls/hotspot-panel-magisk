@@ -290,7 +290,10 @@
         }
 
         const active = h.active;
-        $('hero-ssid').textContent = h.ssid || (active === true ? '未命名热点' : '热点未开启');
+        // 面板配置可能是空的（从没在面板里改过），此时用系统实际 SSID，
+        // 否则首次打开只会看到"未命名热点"，跟手机上网热点名对不上。
+        const sysSsid = (h.sys && h.sys.ssid) ? h.sys.ssid : '';
+        $('hero-ssid').textContent = h.ssid || sysSsid || (active === true ? '未命名热点' : '热点未开启');
         const badge = $('hero-state');
         if (active === true) {
             badge.className = 'state-badge';

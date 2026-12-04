@@ -134,6 +134,14 @@
 
 ![系统热点对照](docs/softap-sys.png)
 
+**设备信息的三处实测修正（1.8.0）。** 在 OnePlus 8T / Android 11 上，原实现读出来的值都是错的：
+
+- **存储全空**：`df -k /data` 的 Mounted on 一列未必是 `/data`（overlay 设备上会显示 `/system/etc/hosts`），按 `/data` 匹配一条都命中不了，总量/用量/百分比全 `null`。改成只认「第一列是 `/dev/` 设备、第五列带 `%`」的数据行，老格式保留兜底。
+- **温度 383.6℃**：`/sys/class/thermal` 里混着电池的电压、电流、电量档位——`pm8150b-vbat-lvl0:3836` 按温度除以 10 就是 383.6℃，`soc:74` 会被当成 74℃ 抢走「最高温」。现在按 zone 名排除 `vbat/ibat/bcl/vph/soc`，再按 -40~120℃ 过滤，真机最高温回到 39.8℃（`pm8150l_tz`）。
+- **运营商带逗号**：多卡机的属性是逗号拼成的一串（`CHN-UNICOM,` / `LTE,Unknown` / `LOADED,NOT_READY`），直接 `TrimSpace` 会把逗号和空槽一起塞进界面。现在取第一个有效段，三卡机显示 `CHN-UNICOM · LTE`。
+
+另外顶部标题在面板配置为空时会退回系统实际 SSID，不再显示「未命名热点」。
+
 **充电保护。** 停充的方式各家 ROM 不一样，所以启动时依次探测 `charging_enabled`（0=停）、`input_suspend`（1=停）、`batt_slate_mode`、`charge_disable` 四个候选节点，探测时读写回原值验证真的可写，不改实际状态。到上限写停充值、降到下限恢复，当前有没有被停记在状态里给面板显示。一个可写节点都探测不到时面板直接显示「本机没有可写的停充节点」，不会假装生效。
 
 接口：`GET /api/phone`（电量/信号/告警状态）、`GET|POST /api/phone/apn`（列表与 `{"id":n}` 切换）、`GET /api/phone/apn/diag`（APN 排障快照）、`POST /api/phone/alerts`、`POST /api/phone/charge`、`POST /api/phone/notify`（测试通知）。采集带 3 秒缓存，`/api/state` 每秒推送不会把 dumpsys 拉爆。
