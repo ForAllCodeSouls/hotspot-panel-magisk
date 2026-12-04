@@ -98,6 +98,7 @@ type ZoneTemp struct {
 type DeepThermal struct {
 	Status  *int       `json:"status"`
 	StatusT string     `json:"status_text,omitempty"`
+	Source  string     `json:"source,omitempty"`
 	Zones   []ZoneTemp `json:"zones"`
 	Hint    string     `json:"hint,omitempty"`
 }
@@ -870,9 +871,13 @@ func collectThermalDeep() (*DeepThermal, error) {
 				t.Zones = append(t.Zones, ZoneTemp{Name: name, Value: round1(val)})
 			}
 			if len(t.Zones) > 0 {
+				t.Source = "sysfs"
 				t.Hint = "分区温度取自 /sys/class/thermal（这台机的 thermalservice 没缓存温度）"
 			}
 		}
+	}
+	if t.Source == "" {
+		t.Source = "thermalservice"
 	}
 	// 74 个 zone 里同名传感器有一堆（usr/step/max-step 各一份）。
 	// 只按温度排会把重复项顶到最前，所以先按重要性分级，同级再按温度。
@@ -889,51 +894,59 @@ func collectThermalDeep() (*DeepThermal, error) {
 	t.Zones = groupZones(t.Zones)
 
 	if t.Status != nil && *t.Status >= 2 {
-		t.Hint = "系统已进入节流（" + t.StatusT + "），热点和定速会一起变慢"
+		if t.Hint != "" {
+			t.Hint += " · "
+		}
+		t.Hint += "系统已进入节流（" + t.StatusT + "），热点和限速会一起变慢"
 	}
 	return t, nil
 }
 
-// zonePriority 越小越重要。CPU/GPU/电池/充电这几类才是排查热点卡顿要看的。
-func zonePriority(name string) int {
-	n := strings.ToLower(name)
-	switch {
-	case strings.Contains(n, "cpu"):
-		return 0
-	case strings.Contains(n, "gpu"):
-		return 1
-	case strings.Contains(n, "bat") || strings.Contains(n, "batt"):
-		return 2
-	case strings.Contains(n, "charg") || strings.Contains(n, "chg"):
-		return 3
-	case strings.Contains(n, "quiet") || strings.Contains(n, "skin"):
-		return 4
-	}
-	return 6
+// 温度归并规则：词根 -> 面板上的名字。数组顺序就是展示顺序。
+// 真机 64 个 zone 里同一颗传感器有 usr / step / max-step 多份采样，
+// 还有 apc / cpuss / bms 这些别名，铺开在面板上根本没法看。
+var zoneRules = []struct {
+	keys []string
+	name string
+}{
+	{[]string{"cpu-0", "cpuss-0"}, "CPU 0"},
+	{[]string{"cpu-1", "cpuss-1"}, "CPU 1"},
+	{[]string{"cpu", "cpuss", "apc-"}, "CPU"},
+	{[]string{"gpu"}, "GPU"},
+	{[]string{"batt", "bms", "vbat", "pm8150b"}, "电池"},
+	{[]string{"charg", "chg"}, "充电"},
+	{[]string{"skin", "shell", "quiet", "conn-therm", "board"}, "机身"},
+	{[]string{"modem", "mmw", "rffe", "pa-"}, "射频"},
+	{[]string{"ddr", "pop-mem"}, "内存"},
+	{[]string{"camera"}, "摄像头"},
+	{[]string{"npu"}, "NPU"},
+	{[]string{"video"}, "视频"},
+	{[]string{"wlan", "wifi"}, "WiFi"},
 }
 
-// zoneGroup 把 zone 名映射成给人看的分组名。
+const zoneGroupOther = "SoC"
+
+// zoneGroup 把 zone 名映射成给人看的分组名；没命中的归到 SoC。
 func zoneGroup(name string) string {
 	n := strings.ToLower(strings.TrimSpace(name))
-	switch {
-	case strings.HasPrefix(n, "cpu"):
-		parts := strings.Split(n, "-")
-		if len(parts) >= 2 && isAllDigits(parts[1]) {
-			return "CPU " + parts[1]
+	for _, r := range zoneRules {
+		for _, k := range r.keys {
+			if strings.Contains(n, k) {
+				return r.name
+			}
 		}
-		return "CPU"
-	case strings.Contains(n, "gpu"):
-		return "GPU"
-	case strings.Contains(n, "batt"):
-		return "电池"
-	case strings.Contains(n, "charg") || strings.Contains(n, "chg"):
-		return "充电"
-	case strings.Contains(n, "quiet") || strings.Contains(n, "skin") || strings.Contains(n, "shell"):
-		return "机身"
-	case strings.Contains(n, "modem") || strings.Contains(n, "pa-") || strings.Contains(n, "rffe"):
-		return "射频"
 	}
-	return name
+	return zoneGroupOther
+}
+
+// zonePriority 越小越重要。顺序跟着 zoneRules 走，SoC 垫底。
+func zonePriority(name string) int {
+	for i, r := range zoneRules {
+		if r.name == name {
+			return i
+		}
+	}
+	return len(zoneRules)
 }
 
 func isAllDigits(s string) bool {
@@ -953,6 +966,11 @@ func groupZones(in []ZoneTemp) []ZoneTemp {
 	idx := map[string]int{}
 	var out []ZoneTemp
 	for _, z := range in {
+		// 没数据的传感器会返回 0（真机 pm8150l_tz 就是），
+		// 留着只会让人以为有个「0℃ 的部件」。
+		if z.Value <= 0 || z.Value > 130 {
+			continue
+		}
 		g := zoneGroup(z.Name)
 		if i, ok := idx[g]; ok {
 			if z.Value > out[i].Value {

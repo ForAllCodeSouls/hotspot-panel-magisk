@@ -1510,10 +1510,12 @@
             if (th.status != null) {
                 rows.push(dRow('节流等级', `${th.status_text}（${th.status}）`, th.status >= 2 ? 'deep-bad' : 'deep-good'));
             }
-            (th.zones || []).slice(0, 6).forEach((z) => {
+            (th.zones || []).slice(0, 14).forEach((z) => {
                 rows.push(dRow(z.name || '分区', `${z.value.toFixed(1)} °C`, z.value >= 45 ? 'deep-bad' : ''));
             });
-            parts.push(dGroup('分区温度', rows, { hint: th.hint, tag: 'CPU / 电池分开看' }));
+            const srcTag = th.source === 'sysfs' ? '取自 sysfs'
+                : th.source === 'thermalservice' ? '取自 thermalservice' : '同类传感器已合并';
+            parts.push(dGroup('分区温度', rows, { hint: th.hint, tag: srcTag }));
         }
 
         if (d.battery) {

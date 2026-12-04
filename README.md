@@ -238,6 +238,29 @@ POST /api/sound/speak
 8. **多卡属性带逗号**：`getprop gsm.network.type` 返回 `LTE,Unknown`，运营商是 `CHN-UNICOM,`，直接展示很难看，现在取第一段非空值。
 9. **勿扰读错位置**：`settings get secure zen_mode` 是 `null`，真实值在 `global` 里。
 
+### 温度为什么只剩十几行
+
+`/sys/class/thermal` 在一加 8T 上摊开是 **64 个 zone**，而且同一颗传感器有三份采样：`cpu-1-2-usr`、`cpu-1-2-step`、`apc-1-max-step` 各自占一行，温度差 0.4℃。直接列出来，面板上要滚三屏，还看不出哪里热。
+
+现在按词根归并成一组一行的「部件视角」，每组取该组最高温，并按重要性排序（CPU 0 → CPU 1 → CPU → GPU → 电池 → 充电 → 机身 → 射频 → 内存 → 摄像头 → NPU → 视频 → WiFi → SoC）：
+
+| 分组 | 吸收的词根 |
+| --- | --- |
+| CPU 0 / CPU 1 | `cpu-0-*`、`cpu-1-*`、`cpuss-0-*`、`cpuss-1-*` |
+| CPU | `apc-*`、其余 `cpu*` |
+| GPU | `gpu*`、`gpuss-*` |
+| 电池 | `batt*`、`bms`、`vbat*`、`pm8150b*` |
+| 充电 | `charg*`、`chg*` |
+| 机身 | `skin-*`、`shell*`、`quiet*`、`conn-therm`、`board*` |
+| 射频 | `modem*`、`mmw*`、`rffe*`、`pa-*` |
+| 内存 | `ddr*`、`pop-mem*` |
+| 摄像头 / NPU / 视频 / WiFi | `camera*` / `npu*` / `video*` / `wlan*`、`wifi*` |
+| SoC | 以上都不沾的（`aoss*`、`q6-hvx*`、`cmpss*`、`xo-*` 等） |
+
+顺带把返回 0 的传感器丢掉——真机的 `pm8150l_tz` 一直是 0，留着只会让人以为有个 0℃ 的部件。一加 8T 实测从 64 行收到 **13 行**，最高温仍是 CPU 集群 38 度左右。
+
+卡片那行的标签会标温度来源：`取自 sysfs` 表示这台机的 thermalservice 没缓存（走 `/sys/class/thermal`），`取自 thermalservice` 则相反。
+
 ### 性能：从 7.3 秒压到 2.2 秒
 
 第一版整套跑完要 7.3 秒，面板上转半天。加了逐项计时（响应里的 `timing` 字段）才看清瓶颈：
