@@ -1960,7 +1960,7 @@
 
     // ------------------------------------------------------------ 屏幕画面
 
-    const screenUI = { info: null, live: false };
+    const screenUI = { info: null, live: false, touched: false };
 
     function screenMsg(text, kind) {
         const el = $('screen-msg');
@@ -1983,6 +1983,20 @@
         if (d.frame_error) row('取帧', d.frame_error);
         $('screen-kv').innerHTML = kv.join('');
         $('btn-screen-blackout').textContent = d.blackout ? '恢复亮屏' : '黑屏（画面保留）';
+
+        // 熄屏时截出来就是一张黑图。不提示的话，用户会以为投屏坏了。
+        const cover = $('screen-cover');
+        if (screenUI.live) {
+            cover.hidden = true;
+        } else if (d.display_state !== 'ON' && !d.blackout) {
+            cover.hidden = false;
+            cover.textContent = '屏幕已熄灭，画面是黑的 · 点「唤醒」';
+        } else if (!screenUI.touched) {
+            cover.hidden = false;
+            cover.textContent = '画面未开始 · 点「实时画面」或「刷新一帧」';
+        } else {
+            cover.hidden = true;
+        }
     }
 
     async function loadScreen() {
@@ -1999,6 +2013,7 @@
     function screenLive(on) {
         const img = $('screen-frame');
         screenUI.live = on;
+        screenUI.touched = true;
         $('screen-cover').hidden = on;
         if (on) {
             img.src = `/api/screen/stream?ts=${Date.now()}`;
