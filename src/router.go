@@ -262,6 +262,14 @@ type TrafficStore struct {
 	lastSave  time.Time
 	installed bool
 	readErr   string
+
+	// 诊断用：最近一轮 Apply/Sample 的真实结果。面板 /api/router 会带出来，
+	// 出问题时不用再猜"到底哪一步断了"。
+	dbgN     int
+	dbgCode  int
+	dbgText  string
+	dbgBytes int
+	dbgKeys  int
 }
 
 func NewTrafficStore(dir string) *TrafficStore {
@@ -360,8 +368,10 @@ func (t *TrafficStore) Apply(iface string, clients []Client) []string {
 		return nil
 	}
 	if !validIface(iface) {
-		t.sig = sig
+		// 不能把 sig 记下来：热点接口读空只是这一次采集的瞬时状态，
+		// 记住之后下一轮签名相同就会直接 return，installed 永远回不来。
 		t.installed = false
+		t.readErr = "热点接口未知，流量计数未挂载"
 		return nil
 	}
 
@@ -393,16 +403,24 @@ func (t *TrafficStore) Apply(iface string, clients []Client) []string {
 	// 一条命令下发全表，避免 N 台设备 × 2 条规则 × 一次 fork
 	res := runCmd(strings.Join(cmds, "; "), 20*time.Second)
 	if res.Code != 0 && !res.Denied() {
-		errs = append(errs, firstLine(res.Text()))
+		errs = append(errs, res.Fail())
 	}
 
 	t.sig = sig
+	t.dbgN = n
+	t.dbgCode = res.Code
+	t.dbgText = res.Text()
+	if t.dbgText == "" {
+		t.dbgText = "ok"
+	} else {
+		t.dbgText = firstLine(t.dbgText)
+	}
 	t.installed = n > 0
 	t.last = map[string]int64{}
 	t.lastAt = time.Time{}
 	t.baseline = true
 	if n == 0 {
-		t.readErr = ""
+		t.readErr = "没有可计数的客户端（缺 IPv4 地址）"
 	}
 	if len(errs) > 0 {
 		t.readErr = strings.Join(errs, "; ")
@@ -443,16 +461,31 @@ func (t *TrafficStore) Sample(iface string) {
 
 	now := time.Now()
 	t.rollDate(now)
-	if !t.installed {
-		return
-	}
+	// 这里不再用 installed 当闸门。installed 只是"上一轮重建成功"的标志，
+	// 一旦它因为某次瞬时失败被置 false，就再也没机会置回来——
+	// 真机上表现为流量永远是 0、面板 error 却为空。宁可每轮多跑一条
+	// iptables -L（约 30ms），也不能让一个布尔位把整条链路锁死。
 	out := runText("iptables -w -L "+countChain+" -v -n -x 2>/dev/null", 6*time.Second)
 	if out == "" {
 		t.readErr = "读取流量计数失败（iptables 无输出）"
 		return
 	}
-	t.readErr = ""
+	t.ingestLocked(out, now)
+}
+
+// ingestLocked 把一次 iptables 计数快照折算成增量并累加。
+// 拆出来是为了能脱离真机做单测：Sample 只负责"跑命令"，这里负责"算账"。
+// 调用方必须持有 t.mu。
+func (t *TrafficStore) ingestLocked(out string, now time.Time) {
 	cur := parseCounterDump(out)
+	t.dbgBytes = len(out)
+	t.dbgKeys = len(cur)
+	if len(cur) == 0 {
+		t.readErr = "计数链为空或未挂载"
+	} else {
+		t.readErr = ""
+		t.installed = true
+	}
 
 	dt := now.Sub(t.lastAt).Seconds()
 	if t.lastAt.IsZero() || dt <= 0 || dt > 60 {
@@ -462,16 +495,22 @@ func (t *TrafficStore) Sample(iface string) {
 	upDelta := map[string]int64{}
 	downDelta := map[string]int64{}
 	for key, value := range cur {
+		mac := strings.TrimSpace(key[2:])
+		if !validMAC(mac) {
+			continue
+		}
 		last, seen := t.last[key]
 		var delta int64
 		if seen && !t.baseline && value >= last {
 			delta = value - last
 		}
 		t.last[key] = value
+		// 先建条目再判断增量：规则先挂上、流量后到的情况下，
+		// 原来 delta==0 直接 continue，条目永远不出现，面板上这台设备就像没连过。
+		t.item(mac)
 		if delta == 0 {
 			continue
 		}
-		mac := strings.TrimSpace(key[2:])
 		if strings.HasPrefix(key, "u:") {
 			upDelta[mac] += delta
 		} else {
@@ -555,6 +594,13 @@ func (t *TrafficStore) Snapshot(names map[string]string) map[string]any {
 		"down_today": downToday,
 		"error":      t.readErr,
 		"installed":  t.installed,
+		"dbg": map[string]any{
+			"n":     t.dbgN,
+			"code":  t.dbgCode,
+			"text":  t.dbgText,
+			"bytes": t.dbgBytes,
+			"keys":  t.dbgKeys,
+		},
 	}
 }
 
@@ -723,7 +769,7 @@ func resetHooksCmds() []string {
 	var cmds []string
 	for _, chain := range []string{countChain, aclChain, isoChain, schChain} {
 		cmds = append(cmds, fmt.Sprintf(
-			"for i in 1 2 3 4 5; do iptables -w -D FORWARD -j %s 2>/dev/null || break; done", chain))
+			"for i in 1 2 3 4 5; do iptables -w -D FORWARD -j %s 2>/dev/null || break; done; true", chain))
 	}
 	return cmds
 }
@@ -844,16 +890,13 @@ func (s *Service) applyRouterPolicy() []string {
 			iface, fwdChain, iface, fwdChain))
 	} else {
 		cmds = append(cmds, fmt.Sprintf(
-			"for i in 1 2 3; do iptables -t nat -D PREROUTING -i %s -j %s 2>/dev/null || break; done",
+			"for i in 1 2 3; do iptables -t nat -D PREROUTING -i %s -j %s 2>/dev/null || break; done; true",
 			iface, fwdChain))
 	}
 
 	res := runCmd(strings.Join(cmds, "; "), 25*time.Second)
 	if res.Code != 0 && !res.Denied() {
-		msg := firstLine(res.Text())
-		if msg == "" {
-			msg = fmt.Sprintf("iptables 退出码 %d", res.Code)
-		}
+		msg := res.Fail()
 		log.Printf("下发路由器策略失败：%s", msg)
 		return []string{msg}
 	}

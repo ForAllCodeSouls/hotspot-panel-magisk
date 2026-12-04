@@ -1,6 +1,7 @@
 package main
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -334,5 +335,118 @@ func TestActiveScheduleMACs(t *testing.T) {
 	got := activeScheduleMACs(list, now)
 	if len(got) != 2 || got[0] != "aa:bb:cc:dd:ee:01" {
 		t.Fatalf("活跃集合不对：%v", got)
+	}
+}
+
+// ---------------- 流量账：真机那次"永远是 0"的回归测试 ----------------
+
+// 一次真机 iptables -L HSP_CNT -v -n -x 的原始输出（对齐空格、注释在行尾）。
+const counterDumpA = `Chain HSP_CNT (2 references)
+    pkts      bytes target     prot opt in     out     source               destination
+       0        0 RETURN     all  --  wlan1  *       192.168.43.82        0.0.0.0/0            /* u:ca:e2:18:a1:5b:92 */
+       0        0 RETURN     all  --  *      wlan1   0.0.0.0/0            192.168.43.82        /* d:ca:e2:18:a1:5b:92 */
+     100     1000 RETURN     all  --  wlan1  *       192.168.43.110       0.0.0.0/0            /* u:36:e5:c5:59:b6:7f */
+     309    28714 RETURN     all  --  *      wlan1   0.0.0.0/0            192.168.43.110       /* d:36:e5:c5:59:b6:7f */
+`
+
+func newTestTraffic(t *testing.T) *TrafficStore {
+	t.Helper()
+	return &TrafficStore{
+		path:     filepath.Join(t.TempDir(), "traffic.json"),
+		date:     "2026-12-05",
+		items:    map[string]*TrafficItem{},
+		last:     map[string]int64{},
+		baseline: true,
+	}
+}
+
+// 首轮采样即使算不出增量，也必须把设备条目建出来：
+// 否则面板上"设备接了但流量栏是空的"，看起来像功能没生效。
+func TestIngestCreatesItemOnFirstSight(t *testing.T) {
+	ts := newTestTraffic(t)
+	ts.mu.Lock()
+	ts.ingestLocked(counterDumpA, time.Unix(100, 0))
+	ts.mu.Unlock()
+
+	if len(ts.items) != 2 {
+		t.Fatalf("应建出 2 台设备的条目，实际 %d", len(ts.items))
+	}
+	if _, ok := ts.items["36:e5:c5:59:b6:7f"]; !ok {
+		t.Fatal("在线设备条目缺失")
+	}
+	if ts.items["36:e5:c5:59:b6:7f"].DownToday != 0 {
+		t.Fatal("基线轮不应累计历史值")
+	}
+	if !ts.installed {
+		t.Fatal("解析出规则后 installed 应为 true")
+	}
+}
+
+// 第二轮按差值累加，方向要分对。
+func TestIngestAccumulatesDelta(t *testing.T) {
+	ts := newTestTraffic(t)
+	ts.mu.Lock()
+	ts.ingestLocked(counterDumpA, time.Unix(100, 0))
+	ts.mu.Unlock()
+
+	next := strings.Replace(counterDumpA, "     100     1000", "     200     3000", 1)
+	next = strings.Replace(next, "     309    28714", "     400    58714", 1)
+
+	ts.mu.Lock()
+	ts.ingestLocked(next, time.Unix(110, 0))
+	ts.mu.Unlock()
+
+	it := ts.items["36:e5:c5:59:b6:7f"]
+	if it.UpToday != 2000 {
+		t.Fatalf("上行增量应为 2000，实际 %d", it.UpToday)
+	}
+	if it.DownToday != 30000 {
+		t.Fatalf("下行增量应为 30000，实际 %d", it.DownToday)
+	}
+	if it.UpBps != 200 {
+		t.Fatalf("上行速率应为 200 B/s，实际 %d", it.UpBps)
+	}
+}
+
+// 计数被清零（链重建过）时不能把负增量记成天文数字。
+func TestIngestIgnoresCounterReset(t *testing.T) {
+	ts := newTestTraffic(t)
+	ts.mu.Lock()
+	ts.ingestLocked(counterDumpA, time.Unix(100, 0))
+	ts.mu.Unlock()
+
+	ts.mu.Lock()
+	ts.ingestLocked(strings.Replace(counterDumpA, "     309    28714", "      10      900", 1), time.Unix(110, 0))
+	ts.mu.Unlock()
+
+	if got := ts.items["36:e5:c5:59:b6:7f"].DownToday; got != 0 {
+		t.Fatalf("计数回绕不应累加，实际 %d", got)
+	}
+}
+
+// 空快照要给出可读原因，而不是让面板静默显示 0。
+func TestIngestEmptyDumpSetsReason(t *testing.T) {
+	ts := newTestTraffic(t)
+	ts.mu.Lock()
+	ts.ingestLocked("Chain HSP_CNT (1 references)\n", time.Unix(100, 0))
+	ts.mu.Unlock()
+	if ts.readErr == "" {
+		t.Fatal("空计数链应给出原因")
+	}
+	if ts.installed {
+		t.Fatal("空计数链不应标记 installed")
+	}
+}
+
+// 失败描述不能是"无输出"这种废话：退出码必须带出来。
+func TestCmdResultFailText(t *testing.T) {
+	if got := (cmdResult{Code: 2}).Fail(); got != "命令执行失败（退出码 2）" {
+		t.Fatalf("空输出的失败描述不对：%q", got)
+	}
+	if got := (cmdResult{TimedOut: true, Code: 124}).Fail(); got != "命令超时" {
+		t.Fatalf("超时描述不对：%q", got)
+	}
+	if got := (cmdResult{Out: "iptables: Chain already exists.", Code: 1}).Fail(); !strings.Contains(got, "already exists") {
+		t.Fatalf("有输出时应保留原文：%q", got)
 	}
 }

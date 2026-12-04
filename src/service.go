@@ -135,6 +135,11 @@ func (s *Service) build() map[string]any {
 		return mockSnapshot(s, now)
 	}
 
+	// 每轮采集先把上一轮的错误清掉：backend.error 应该描述"此刻的状态"，
+	// 而不是一条历史记录。之前一次瞬时的 iptables 空操作会被当成失败留在
+	// 面板上，用户看到红字却复现不了。
+	s.SetErr("")
+
 	dev := s.col.CollectDevice()
 	up := s.col.CollectUpstream()
 

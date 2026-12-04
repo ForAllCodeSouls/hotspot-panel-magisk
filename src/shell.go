@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"strings"
@@ -40,6 +41,21 @@ func (r cmdResult) Text() string {
 
 func (r cmdResult) OK() bool {
 	return r.Code == 0 && !r.TimedOut && r.Text() != ""
+}
+
+// Fail 给出对用户有意义的失败描述。
+//
+// 直接用 firstLine(res.Text()) 有两个坑：命令把 stderr 丢进 /dev/null 时
+// 文本是空的，firstLine 会返回"无输出"——等于什么都没说；超时也只表现为
+// 空文本。这里用退出码兜底，至少能对上号。
+func (r cmdResult) Fail() string {
+	if text := r.Text(); text != "" {
+		return firstLine(text)
+	}
+	if r.TimedOut {
+		return "命令超时"
+	}
+	return fmt.Sprintf("命令执行失败（退出码 %d）", r.Code)
 }
 
 func (r cmdResult) Denied() bool {
