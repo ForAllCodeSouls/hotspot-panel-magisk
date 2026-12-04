@@ -700,14 +700,20 @@ func securityLabel(code int, hasPass bool) string {
 }
 
 // freqToChannel 把中心频率换算成信道号：2462MHz -> 11。
+// freqToChannel 把中心频率换算成信道号。
+//
+// 5GHz 原来写成 (freq-5180)/5+1，5180 算出信道 1（应该是 36），
+// 整个 5G 段全部偏了 35 个信道；6GHz 也一起补上。
 func freqToChannel(freq int) int {
 	switch {
 	case freq >= 2412 && freq <= 2472:
-		return (freq-2412)/5 + 1
+		return (freq - 2407) / 5
 	case freq == 2484:
 		return 14
-	case freq >= 5180 && freq <= 5825:
-		return (freq-5180)/5 + 1
+	case freq >= 5000 && freq <= 5895:
+		return (freq - 5000) / 5
+	case freq >= 5955 && freq <= 7115:
+		return (freq - 5950) / 5
 	}
 	return 0
 }

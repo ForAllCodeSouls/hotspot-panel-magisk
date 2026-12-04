@@ -1026,6 +1026,7 @@ type PhoneHub struct {
 	lastVerify time.Time // 上次核对节点实际值
 	rewrites   int       // 系统把停充改回去、被我们重写的次数
 	lastTick   time.Time // 上次轮询心跳，用于判断轮询有没有卡住
+	deep       deepCache // 深度诊断结果缓存
 	alerts     *alerter
 	mockAPN    int
 }

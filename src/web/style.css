@@ -1399,3 +1399,109 @@ canvas {
     border-bottom: 1px dashed currentColor;
     user-select: none;
 }
+
+/* ---------------------------------------------------------------- 深度诊断卡 */
+
+.deep-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+
+.deep-groups {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    margin-top: 12px;
+}
+
+.deep-group {
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 11px 12px;
+    background: rgba(255, 255, 255, .02);
+}
+
+.deep-group.wide {
+    grid-column: 1 / -1;
+}
+
+.deep-group-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-weight: 600;
+    font-size: 13px;
+    margin-bottom: 7px;
+}
+
+.deep-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    font-size: 12px;
+    line-height: 1.55;
+}
+
+.deep-row {
+    display: flex;
+    justify-content: space-between;
+    gap: 10px;
+}
+
+.deep-row .k {
+    color: var(--dim);
+    flex: 0 0 auto;
+}
+
+.deep-row .v {
+    text-align: right;
+    word-break: break-all;
+}
+
+.deep-hint {
+    margin-top: 8px;
+    padding: 7px 9px;
+    border-radius: 9px;
+    font-size: 12px;
+    line-height: 1.55;
+    background: rgba(255, 190, 80, .09);
+    border: 1px solid rgba(255, 190, 80, .28);
+    color: var(--amber);
+}
+
+.deep-bad {
+    color: var(--red, #ff6b6b);
+}
+
+.deep-good {
+    color: var(--green, #4ade80);
+}
+
+.deep-err {
+    grid-column: 1 / -1;
+    font-size: 12px;
+    color: var(--amber);
+    line-height: 1.6;
+    white-space: pre-wrap;
+}
+
+.deep-bar {
+    height: 5px;
+    border-radius: 3px;
+    background: rgba(255, 255, 255, .1);
+    overflow: hidden;
+    margin-top: 4px;
+}
+
+.deep-bar > i {
+    display: block;
+    height: 100%;
+    background: var(--accent, #6ea8fe);
+}
+
+@media (max-width: 860px) {
+    .deep-groups {
+        grid-template-columns: minmax(0, 1fr);
+    }
+}

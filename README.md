@@ -149,17 +149,14 @@
 
 现在 `charge_guard` 多一个 `min_interval_min`（默认 10 分钟，可调 1~180）：**任何一次停充或恢复之后，冷却期内不再执行相反动作**，哪怕电量越线也只把原因写进状态。判断逻辑抽成了纯函数 `decideCharge`，用哨兵时间戳直接测边界（9 分 59 秒不动、满 10 分钟才动），另有一条两小时模拟确认振荡被压住。
 
-顺手补了三个会让保护「看着开了其实没开」的漏洞。
+顺手补了两个会让保护「看着开了其实没开」的漏洞：
 
-- **系统把开关改回去**：有的 ROM 看到「在充电但电流为 0」会自己把 `charging_enabled` 写回 1，而旧逻辑 `stopped=true` 之后就不再写节点，于是电量一路涨到 100。现在定期核对节点实际值（60 秒一次，不每轮都读——原因见下一条），被改回就重写，并把重写次数显示在面板上（`rewrites`）。
+- **系统把开关改回去**：有的 ROM 看到「在充电但电流为 0」会自己把 `charging_enabled` 写回 1，而旧逻辑 `stopped=true` 之后就不再写节点，于是电量一路涨到 100。现在每轮都核对节点实际值，被改回就重写，并把重写次数显示在面板上（`rewrites`）。
 - **重启后状态丢失**：`stopped` 只是内存布尔，进程重启后默认 false，可节点上还停在「停充」。这时电量如果在 76~79 之间就不会触发任何动作，手机一直充不进去，面板却显示「未停充」。现在探测到节点后先读实际值回填状态，并按「刚停充」给一个完整冷却窗口。
-- **超时其实超不掉，轮询线程会停摆**：这是真机上最难查的一个。第一版加完冷却，实测设 10 分钟却 22 分钟才恢复；改成 1 分钟复测，仍然要 2 分钟，面板上的「还差 2 秒」能干挂一整分钟不动。原因是 `exec.CommandContext` 到点只 Kill 掉直接子进程，`os/exec` 却还在等内部管道那对读 goroutine 收到 EOF；安卓上 `sh -c` 拉起的孙进程继承了写端、自己没退，`Run()` 就永久卡在 `Wait` 上——**「4 秒超时」形同虚设**。停充后每轮都要读节点核对，正好踩中这条路径，整个后台轮询线程停摆十几分钟，冷却到期了也没人推进。修法是给命令加 `cmd.WaitDelay`（到期后最多再为 I/O 等 1 秒就强制收场），同时把核对从「每轮」降到「每 60 秒一次」、把轮询从 30 秒提到 5 秒。
 
-顺带把冷却剩余从「上一轮存下的字符串」改成**按当前时间实时算**，否则面板会停在旧值上，看起来像卡死；状态里也加了 `tick_ago_s`（轮询心跳），超过 20 秒没动静面板就标黄提示后台卡住，下次再出这种事不用靠猜。
+状态里新增 `min_interval_min`、`last_stop_at`、`last_resume_at`、`cooldown`（还剩多久）、`rewrites`、`hint`，面板那行直接显示「当前已停充 · 刚停止充电，冷却中，还差 7 分 12 秒才允许恢复」。老配置文件里没有这个字段，读出来是 0，加载时会自动补成 10 分钟，升级不用手动改。
 
-状态里新增 `min_interval_min`、`last_stop_at`、`last_resume_at`、`cooldown`（还剩多久）、`rewrites`、`tick_ago_s`、`hint`，面板那行直接显示「当前已停充 · 刚停止充电，冷却中，还差 7 分 12 秒才允许恢复」。老配置文件里没有这个字段，读出来是 0，加载时会自动补成 10 分钟，升级不用手动改。
-
-接口：`GET /api/phone`（电量/信号/告警状态）、`GET|POST /api/phone/apn`（列表与 `{"id":n}` 切换）、`GET /api/phone/apn/diag`（APN 排障快照）、`POST /api/phone/alerts`、`POST /api/phone/charge`（`{"enabled","stop_at","resume_at","min_interval_min"}`）、`POST /api/phone/notify`（测试通知）。采集带 3 秒缓存，`/api/state` 每秒推送不会把 dumpsys 拉爆。
+接口：`GET /api/phone`（电量/信号/告警状态）、`GET /api/phone/deep`（深度诊断，`?force=1` 绕过 15 秒缓存）、`GET|POST /api/phone/apn`（列表与 `{"id":n}` 切换）、`GET /api/phone/apn/diag`（APN 排障快照）、`POST /api/phone/alerts`、`POST /api/phone/charge`（`{"enabled","stop_at","resume_at","min_interval_min"}`）、`POST /api/phone/notify`（测试通知）。采集带 3 秒缓存，`/api/state` 每秒推送不会把 dumpsys 拉爆。
 
 ---
 
@@ -198,6 +195,59 @@ POST /api/sound/speak
 面板的报时卡底部有输入框，「念出来」和「只响一声」两个按钮，回车也能播。
 
 **给后续 TTS 留的位置**：`Speak()` 只负责清洗文字和选通道，真正的发音在 `play()` 的 App 分支里——现在是 `am broadcast` 交给系统的 `TextToSpeech`。要换成在线 TTS 或自建引擎，改这一段、把生成的音频用 tinyplay 播出去即可，`/api/sound/speak` 的协议不用动；`SpeechRequest` 里也留了 `rate`，加音色/语言只是多几个字段。
+
+---
+
+## 六点五、深度诊断（v1.10.0）
+
+手机卡信息卡只回答「现在怎么样」，深度诊断回答「**为什么**」。面板上是一张折叠卡，点「展开」才去读，默认不拖慢任何东西；后端 `/api/phone/deep` 单独一个接口，结果缓存 15 秒，避免每点一次就跑十几个 dumpsys。
+
+一共十五组，各自独立采集，某一组读不到只会在 `errors` 里留一条，不影响别的组：
+
+| 组 | 命令 | 能解释什么 |
+| --- | --- | --- |
+| 发声通道 | `dumpsys audio` + `settings get global mode_ringer/zen_mode` | 报时听不见时，直接告诉你是音量 0、被静音，还是被勿扰拦了 |
+| DNS | `dumpsys connectivity` + `settings get global private_dns_mode/specifier` | 私有 DNS（DoT）有没有偷偷接管解析；不生效时客户端会「能连不能上网」 |
+| 路由与 MTU | `ip route show table all` + `ip -o -4 addr` + `ip link` | 默认出口是谁、网关、MTU 是否偏小、VPN 是否在链路上 |
+| 应用流量 | `dumpsys netstats detail` | 本机哪个应用在吃流量（口径见下） |
+| 后台限制 | `cmd netpolicy get restrict-background` + `settings get global low_power` | 省电模式/后台限制是否在压网络 |
+| WiFi 中继链路 | `dumpsys wifi` 的 `mWifiInfo` | 上游 AP 的 BSSID、WiFi 代数、链路速率、信道 |
+| 分区温度 | `dumpsys thermalservice` → 回落到 `/sys/class/thermal` | 是 SoC 热还是电池热，系统有没有开始节流 |
+| 电池健康 | `dumpsys battery` + `cycle_count` | 健康度、材质、电压、库仑计、循环次数 |
+| 小区与 5G | `dumpsys telephony.registry` | 小区 ID、PCI、TAC、EARFCN、频段、SS-RSRP/SS-SINR、NSA/SA |
+| CPU 调频 | `cpufreq/*` 的 governor / cur / max / online | 核心是不是被压到最低频、有几个核在线 |
+| 内存压力 | `/proc/meminfo` | 用 `MemAvailable` 算真实占用，而不是「总减空闲」 |
+| 屏幕与电源 | `dumpsys power` + `dumpsys display` + 亮度 | 屏幕状态、刷新率、亮度、勿扰档位 |
+| Root 与 SELinux | `magisk -v` / `ksud -V` / `apd -V` / `getenforce` | 到底是 Magisk、KernelSU 还是 APatch，SELinux 是 enforcing 还是 permissive |
+| 系统与安全 | `getprop` 的指纹/补丁/BL 状态 | 系统指纹、安全补丁日期、BL 是否解锁 |
+| 应用 | `pm list packages -3` + `dumpsys package com.hotspot.panel` | 三方应用数量，面板 App 装没装、targetSdk 多少 |
+
+**流量的口径要说清楚**：`netstats` 统计的是**本机应用**的收发，自开机累计，不是实时速率；热点客户端走 NAT 转发的流量**根本不计入**（实测 `iface=wlan1` 在 netstats 里没有任何记录）。所以这张表能回答「是不是某个应用在偷跑占带宽」，回答不了「哪个客人用得多」——后者得走 conntrack，这一版没做。
+
+### 这一版在真机上踩到的坑
+
+深度诊断第一版在 mock 里全绿，装到一加 8T 上跑，几乎每一项都读错了。记在这里，免得下次重犯：
+
+1. **5GHz 信道全错**：`freqToChannel` 写成 `(freq-5180)/5+1`，5180 MHz 算出信道 1（实际是 36），整个 5G 段偏了 35 个信道。这个 bug 在 v1.9.0 之前就一直影响着 WiFi 卡，只是没人注意。
+2. **默认出口读不到**：安卓是分表路由，`ip route`（main 表）里根本没有 `default`，得 `ip route show table all`。
+3. **接口列表全是噪声**：`ip link show` 里的 `sit0` / `ip6tnl0` / `bond0` / `rmnet_mhi0` 全被列了出来，还因为 `ip6_vti0` 的 MTU 1364 报了「MTU 偏小」的假警报。现在只显示有 IP 的接口，虚拟/隧道接口一律跳过。
+4. **电池电压读成 0**：正则 `voltage:\s*(\d+)` 匹配到了前面的 `Max charging voltage: 0`，必须加行首锚点。
+5. **SSID 丢失**：真机的 `mWifiInfo` 里 SSID **不带引号**（`SSID: lilikuaihuijia, BSSID: ...`），原来的正则要求有引号，于是一个字都没读到。
+6. **分区温度为空**：这台机的 `dumpsys thermalservice` 里 `Cached temperatures:` 是空的、`HAL Ready: false`，得回落到 `/sys/class/thermal`。
+7. **温度把电量当成了温度**：`/sys/class/thermal` 里混着 `pm8150b-bcl-lvl0=79` 这种电量档位，按温度显示就成了「79℃」。现在用和 `parse.go` 同一套 `reNonTempZone` 过滤。
+8. **多卡属性带逗号**：`getprop gsm.network.type` 返回 `LTE,Unknown`，运营商是 `CHN-UNICOM,`，直接展示很难看，现在取第一段非空值。
+9. **勿扰读错位置**：`settings get secure zen_mode` 是 `null`，真实值在 `global` 里。
+
+### 性能：从 7.3 秒压到 2.2 秒
+
+第一版整套跑完要 7.3 秒，面板上转半天。加了逐项计时（响应里的 `timing` 字段）才看清瓶颈：
+
+- **温度兜底的 for 循环吃掉 4.5 秒**。写成 `for z in thermal_zone*; do cat $z/type; cat $z/temp; done`，四十多个 zone 就是八十多次 fork，在手机上每次 fork 几十毫秒。改成 `cat /sys/class/thermal/thermal_zone*/type` 一次读完（glob 由 shell 展开，cat 一次读多个文件），降到约 100ms。
+- **每个 CPU 核心 3 次 exec**。8 核 24 次进程启动，改成 `cat cpu*/cpufreq/scaling_cur_freq` 一条读完，431ms → 70ms。
+- **`dumpsys wifi` 全量要 1.4 秒**，只要 `mWifiInfo` 一行就够了，加 `grep -m1` 让 dumpsys 吃 SIGPIPE 提前退出，1391ms → 193ms。`dumpsys power`（1.4 秒）和 `dumpsys display` 同样处理。
+- 六次 `getprop` 合成一次、六条 root 探测合成一次。
+
+现在整套 2.0~2.9 秒，明细在面板底部「采集于 xx:xx:xx，耗时 xxx ms」和 `/api/phone/deep` 的 `timing` 里。想重新测一次，点「刷新」会带 `?force=1` 绕过缓存。
 
 ---
 

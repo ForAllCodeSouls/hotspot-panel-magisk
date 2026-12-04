@@ -1204,6 +1204,8 @@
         $('btn-apn-switch').addEventListener('click', switchAPN);
         $('btn-apn-refresh').addEventListener('click', loadAPN);
         $('btn-apn-diag').addEventListener('click', diagAPN);
+        $('btn-deep-load').addEventListener('click', () => loadDeep(false));
+        $('btn-deep-refresh').addEventListener('click', () => loadDeep(true));
         $('btn-charge-save').addEventListener('click', saveCharge);
         $('btn-chime-save').addEventListener('click', saveChime);
         $('btn-chime-test').addEventListener('click', testChime);
@@ -1382,6 +1384,288 @@
         });
 
         window.addEventListener('resize', () => drawChart());
+    }
+
+    // ---------------------------------------------------------- 深度诊断
+    // 一次十几个 dumpsys，慢，所以按需加载，展开才请求，结果后端缓存 15 秒。
+
+    let deepLoaded = false;
+
+    function dRow(k, v, cls) {
+        if (v == null || v === '') return '';
+        const c = cls ? ` ${cls}` : '';
+        return `<div class="deep-row"><span class="k">${esc(k)}</span><span class="v${c}">${esc(v)}</span></div>`;
+    }
+
+    function dRowHTML(k, html) {
+        if (!html) return '';
+        return `<div class="deep-row"><span class="k">${esc(k)}</span><span class="v">${html}</span></div>`;
+    }
+
+    function dGroup(title, rows, opts) {
+        const o = opts || {};
+        const body = rows.filter(Boolean).join('');
+        const hint = o.hint ? `<div class="deep-hint">${esc(o.hint)}</div>` : '';
+        const tag = o.tag ? `<span class="dim">${esc(o.tag)}</span>` : '';
+        return `<div class="deep-group${o.wide ? ' wide' : ''}">`
+            + `<div class="deep-group-title"><span>${esc(title)}</span>${tag}</div>`
+            + `<div class="deep-rows">${body || dRow('状态', '没有读到数据')}</div>`
+            + hint
+            + '</div>';
+    }
+
+    function renderDeep(d) {
+        const box = $('deep-groups');
+        const parts = [];
+
+        if (d.audio) {
+            const a = d.audio;
+            const rows = [];
+            if (a.volume != null && a.max != null) {
+                const pct = a.max > 0 ? Math.round((a.volume / a.max) * 100) : 0;
+                rows.push(dRowHTML('媒体音量',
+                    `${esc(a.volume)}/${esc(a.max)}（${pct}%）`
+                    + `<div class="deep-bar"><i style="width:${pct}%"></i></div>`));
+                if (a.volume === 0) rows[rows.length - 1] = dRow('媒体音量', `${a.volume}/${a.max}（0%，不会响）`, 'deep-bad');
+            }
+            rows.push(dRow('是否静音', a.muted ? '是' : '否', a.muted ? 'deep-bad' : 'deep-good'));
+            if (a.zen_mode != null) {
+                rows.push(dRow('勿扰模式', `${a.zen_text}（${a.zen_mode}）`, a.zen_mode >= 2 ? 'deep-bad' : ''));
+            }
+            rows.push(dRow('铃声模式', a.ringer_mode));
+            parts.push(dGroup('发声通道', rows, { hint: a.hint, tag: '报时听不见看这里' }));
+        }
+
+        if (d.dns) {
+            const n = d.dns;
+            const rows = [];
+            const modeText = { off: '关闭', opportunistic: '自动（有机会就用 DoT）', hostname: '指定主机名（DoT）' };
+            rows.push(dRow('私有 DNS', modeText[n.private_mode] || n.private_mode || '—',
+                n.private_mode === 'hostname' ? 'deep-bad' : ''));
+            if (n.private_host) rows.push(dRow('DNS 主机', n.private_host));
+            rows.push(dRow('解析服务器', (n.servers && n.servers.length) ? n.servers.join('、') : '没读到'));
+            rows.push(dRow('默认网络', n.default_net));
+            parts.push(dGroup('DNS', rows, { hint: n.hint, tag: '能连不能上网' }));
+        }
+
+        if (d.route) {
+            const r = d.route;
+            const rows = [];
+            rows.push(dRow('默认出口', r.default_iface || '—'));
+            rows.push(dRow('网关', r.gateway));
+            rows.push(dRow('VPN 在链路', r.vpn_present ? '是' : '否', r.vpn_present ? 'deep-bad' : 'deep-good'));
+            const ifaces = (r.entries || []).map((e) => {
+                const flags = [];
+                if (e.default) flags.push('默认');
+                if (e.vpn) flags.push('VPN');
+                const ip = e.ip ? `${e.ip}/${e.prefix || '?'}` : '无地址';
+                const mtu = e.mtu != null ? ` MTU ${e.mtu}` : '';
+                return dRow(e.iface, `${ip}${mtu}${flags.length ? ' · ' + flags.join('/') : ''}`);
+            });
+            parts.push(dGroup('路由与 MTU', rows.concat(ifaces), { hint: r.hint, wide: false }));
+        }
+
+        if (d.traffic) {
+            const t = d.traffic;
+            if (t.available && t.top && t.top.length) {
+                const rows = t.top.slice(0, 8).map((u) => dRow(
+                    'UID ' + u.uid,
+                    `收 ${bytes(u.rx_byte)} · 发 ${bytes(u.tx_byte)}`,
+                ));
+                parts.push(dGroup('热点流量 Top', rows, { hint: t.hint, tag: '按 uid 排序' }));
+            } else {
+                parts.push(dGroup('热点流量 Top', [dRow('状态', t.hint || '没有数据')]));
+            }
+        }
+
+        if (d.policy) {
+            const p = d.policy;
+            const rows = [];
+            if (p.restrict_background != null) {
+                rows.push(dRow('后台数据限制', p.restrict_background ? '已开启' : '关闭', p.restrict_background ? 'deep-bad' : 'deep-good'));
+            }
+            if (p.low_power != null) {
+                rows.push(dRow('省电模式', p.low_power ? '开启' : '关闭', p.low_power ? 'deep-bad' : 'deep-good'));
+            }
+            parts.push(dGroup('后台限制', rows, { hint: p.hint }));
+        }
+
+        if (d.wifi_link) {
+            const w = d.wifi_link;
+            const rows = [
+                dRow('上游 SSID', w.ssid),
+                dRow('BSSID', w.bssid),
+                dRow('WiFi 标准', w.standard),
+                dRow('信号', w.rssi != null ? `${w.rssi} dBm` : ''),
+                dRow('链路速率', w.link_mbps != null ? `${w.link_mbps} Mbps` : ''),
+                dRow('发送速率', w.tx_mbps != null ? `${w.tx_mbps} Mbps` : ''),
+                dRow('频点/信道', w.freq_mhz != null ? `${w.freq_mhz} MHz · 信道 ${w.channel || '?'}` : ''),
+            ];
+            parts.push(dGroup('WiFi 中继链路', rows, { hint: w.hint }));
+        }
+
+        if (d.thermal) {
+            const th = d.thermal;
+            const rows = [];
+            if (th.status != null) {
+                rows.push(dRow('节流等级', `${th.status_text}（${th.status}）`, th.status >= 2 ? 'deep-bad' : 'deep-good'));
+            }
+            (th.zones || []).slice(0, 6).forEach((z) => {
+                rows.push(dRow(z.name || '分区', `${z.value.toFixed(1)} °C`, z.value >= 45 ? 'deep-bad' : ''));
+            });
+            parts.push(dGroup('分区温度', rows, { hint: th.hint, tag: 'CPU / 电池分开看' }));
+        }
+
+        if (d.battery) {
+            const b = d.battery;
+            const rows = [
+                dRow('健康', b.health),
+                dRow('材质', b.technology),
+                dRow('电压', b.voltage_mv != null ? `${b.voltage_mv} mV` : ''),
+                dRow('库仑计', b.charge_counter_uah != null ? `${b.charge_counter_uah} µAh` : ''),
+                dRow('循环次数', b.cycle_count != null ? `${b.cycle_count} 次` : ''),
+                dRow('当前电量', b.capacity != null ? `${b.capacity}%` : ''),
+            ];
+            parts.push(dGroup('电池健康', rows, { hint: b.hint }));
+        }
+
+        if (d.cell) {
+            const c = d.cell;
+            const rows = [
+                dRow('网络类型', c.network_type),
+                dRow('运营商', c.operator),
+                dRow('5G 状态', c.nr_state),
+                dRow('小区 ID', c.ci != null ? String(c.ci) : ''),
+                dRow('PCI', c.pci),
+                dRow('TAC', c.tac),
+                dRow('EARFCN', c.earfcn),
+                dRow('频段', c.band),
+                dRow('SS-RSRP', c.ss_rsrp != null ? `${c.ss_rsrp} dBm` : ''),
+                dRow('SS-SINR', c.ss_sinr != null ? `${c.ss_sinr} dB` : ''),
+                dRow('漫游', c.roaming == null ? '' : (c.roaming ? '是' : '否')),
+            ];
+            parts.push(dGroup('小区与 5G', rows, { hint: c.hint, tag: '信号满格但慢就看这里' }));
+        }
+
+        if (d.cpu_freq) {
+            const f = d.cpu_freq;
+            const rows = [
+                dRow('调频器', f.governor),
+                dRow('在线核', `${f.online_n}/${f.total_n}`, f.online_n < f.total_n ? 'deep-bad' : 'deep-good'),
+            ];
+            (f.cores || []).slice(0, 8).forEach((c) => {
+                if (!c.online) return;
+                const ghz = (c.cur_khz / 1000000).toFixed(2);
+                const maxGhz = c.max_khz ? (c.max_khz / 1000000).toFixed(2) : '?';
+                rows.push(dRow('CPU' + c.cpu, `${ghz} / ${maxGhz} GHz`));
+            });
+            parts.push(dGroup('CPU 调频', rows, { hint: f.hint }));
+        }
+
+        if (d.mem) {
+            const m = d.mem;
+            const rows = [];
+            if (m.used_pct != null) {
+                rows.push(dRowHTML('真实占用',
+                    `${m.used_pct}%<div class="deep-bar"><i style="width:${m.used_pct}%"></i></div>`));
+            }
+            rows.push(dRow('总计', m.total_kb != null ? bytes(m.total_kb * 1024) : ''));
+            rows.push(dRow('可用', m.available_kb != null ? bytes(m.available_kb * 1024) : ''));
+            rows.push(dRow('空闲', m.free_kb != null ? bytes(m.free_kb * 1024) : ''));
+            if (m.swap_total_kb) rows.push(dRow('Swap 已用', bytes((m.swap_total_kb - (m.swap_free_kb || 0)) * 1024)));
+            parts.push(dGroup('内存压力', rows, { hint: m.hint, tag: '按 MemAvailable 算' }));
+        }
+
+        if (d.power) {
+            const p = d.power;
+            const rows = [
+                dRow('屏幕', p.screen_on == null ? '' : (p.screen_on ? '亮' : '灭'), p.screen_on ? '' : ''),
+                dRow('唤醒状态', p.wakefulness),
+                dRow('刷新率', p.refresh_hz != null ? `${p.refresh_hz} Hz` : ''),
+                dRow('亮度', p.brightness),
+                dRow('勿扰', p.zen_mode),
+            ];
+            parts.push(dGroup('屏幕与电源', rows, { hint: p.hint }));
+        }
+
+        if (d.root) {
+            const r = d.root;
+            const rows = [
+                dRow('Root 方案', r.manager || '未知'),
+                dRow('版本', r.version),
+                dRow('SELinux', r.selinux, r.selinux === 'Permissive' ? 'deep-bad' : 'deep-good'),
+                dRow('su 路径', r.su_path),
+                dRow('当前 uid=0', r.uid_zero == null ? '' : (r.uid_zero ? '是' : '否'), r.uid_zero ? 'deep-good' : 'deep-bad'),
+            ];
+            parts.push(dGroup('Root 与 SELinux', rows, { hint: r.hint, tag: '命令不生效先看这里' }));
+        }
+
+        if (d.build) {
+            const b = d.build;
+            const rows = [
+                dRow('机型', b.model),
+                dRow('SDK', b.sdk),
+                dRow('安全补丁', b.security_patch),
+                dRow('BL 验证', b.verified_boot),
+                dRow('BL 锁定', b.flash_locked === '1' ? '已锁' : (b.flash_locked === '0' ? '已解锁' : b.flash_locked)),
+                dRow('指纹', b.fingerprint),
+            ];
+            parts.push(dGroup('系统与安全', rows, { hint: b.hint }));
+        }
+
+        if (d.packages) {
+            const p = d.packages;
+            const rows = [
+                dRow('三方应用', p.third_party_count != null ? `${p.third_party_count} 个` : ''),
+                dRow('面板 App', p.panel_installed == null ? '' : (p.panel_installed ? '已安装' : '未安装'),
+                    p.panel_installed ? 'deep-good' : 'deep-bad'),
+                dRow('面板 targetSdk', p.panel_target_sdk),
+                dRow('示例', (p.sample || []).join('、')),
+            ];
+            parts.push(dGroup('应用', rows, { hint: p.hint }));
+        }
+
+        if (d.errors && d.errors.length) {
+            parts.push(`<div class="deep-err">采集失败：\n${esc(d.errors.join('\n'))}</div>`);
+        }
+
+        box.innerHTML = parts.join('');
+    }
+
+    async function loadDeep(force) {
+        const btn = $('btn-deep-load');
+        const body = $('deep-body');
+        const note = $('deep-note');
+        const refresh = $('btn-deep-refresh');
+
+        if (deepLoaded && !force) {
+            body.hidden = !body.hidden;
+            btn.textContent = body.hidden ? '展开' : '收起';
+            if (refresh) refresh.hidden = body.hidden;
+            return;
+        }
+
+        btn.disabled = true;
+        const old = btn.textContent;
+        btn.textContent = '读取中…';
+        note.textContent = '正在跑 dumpsys，大约 2~4 秒…';
+        try {
+            const data = await api('/api/phone/deep' + (force ? '?force=1' : ''));
+            const deep = data.deep || {};
+            renderDeep(deep);
+            deepLoaded = true;
+            body.hidden = false;
+            btn.textContent = '收起';
+            if (refresh) refresh.hidden = false;
+            const cost = deep.cost_ms != null ? `，耗时 ${deep.cost_ms} ms` : '';
+            const errs = (deep.errors && deep.errors.length) ? `，${deep.errors.length} 项没读到` : '';
+            note.textContent = `采集于 ${deep.at || '—'}${cost}${errs}`;
+        } catch (err) {
+            note.textContent = '读取失败：' + (err.message || '未知错误');
+            btn.textContent = old === '读取中…' ? '重试' : old;
+        } finally {
+            btn.disabled = false;
+        }
     }
 
     async function boot() {

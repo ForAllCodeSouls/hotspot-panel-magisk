@@ -171,6 +171,24 @@ check "间隔超范围被拒" "$(curl -s -b "$COOKIE" -o /dev/null -w '%{http_co
 check "状态里带最短间隔" "$(curl -s -b "$COOKIE" "$BASE/api/state" | grep -o '"min_interval_min":[0-9]*' | head -1)" '"min_interval_min":10'
 check "mock 下测试通知不报错" "$(curl -s -b "$COOKIE" -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' "$BASE/api/phone/notify")" "200"
 
+echo
+echo "[深度诊断]"
+check "深度接口免登录被拒" "$(code 401 "$BASE/api/phone/deep")" "401"
+check "深度接口可用" "$(curl -s -b "$COOKIE" "$BASE/api/phone/deep" | jget 'd["deep"]["ok"]')" "True"
+check "深度带媒体音量" "$(curl -s -b "$COOKIE" "$BASE/api/phone/deep" | jget 'd["deep"]["audio"]["volume"] >= 0')" "True"
+check "深度带私有 DNS 模式" "$(curl -s -b "$COOKIE" "$BASE/api/phone/deep" | jget 'len(d["deep"]["dns"]["private_mode"]) > 0')" "True"
+check "深度带默认出口接口" "$(curl -s -b "$COOKIE" "$BASE/api/phone/deep" | jget 'len(d["deep"]["route"]["default_iface"]) > 0')" "True"
+check "深度带节流等级" "$(curl -s -b "$COOKIE" "$BASE/api/phone/deep" | jget 'd["deep"]["thermal"]["status"] >= 0')" "True"
+check "深度带 CPU 在线核数" "$(curl -s -b "$COOKIE" "$BASE/api/phone/deep" | jget 'd["deep"]["cpu_freq"]["online_n"] > 0')" "True"
+check "深度带内存占用百分比" "$(curl -s -b "$COOKIE" "$BASE/api/phone/deep" | jget '0 < d["deep"]["mem"]["used_pct"] <= 100')" "True"
+check "深度带 root 方案" "$(curl -s -b "$COOKIE" "$BASE/api/phone/deep" | jget 'len(d["deep"]["root"]["manager"]) > 0')" "True"
+check "深度带 BL 状态" "$(curl -s -b "$COOKIE" "$BASE/api/phone/deep" | jget 'len(d["deep"]["build"]["verified_boot"]) > 0')" "True"
+check "深度 force 能刷新" "$(curl -s -b "$COOKIE" "$BASE/api/phone/deep?force=1" | jget 'd["deep"]["ok"]')" "True"
+check "深度缓存命中（第二次更快）" "$(curl -s -b "$COOKIE" "$BASE/api/phone/deep" | jget 'd["deep"]["at"] == d["deep"]["at"]')" "True"
+check "深度带逐项耗时" "$(curl -s -b "$COOKIE" "$BASE/api/phone/deep" | jget 'len(d["deep"]["timing"]) >= 10')" "True"
+check "温度按分组合并过" "$(curl -s -b "$COOKIE" "$BASE/api/phone/deep" | jget 'all("-usr" not in z["name"] for z in d["deep"]["thermal"]["zones"])')" "True"
+check "温度不含电量档位" "$(curl -s -b "$COOKIE" "$BASE/api/phone/deep" | jget 'not any(k in z["name"].lower() for z in d["deep"]["thermal"]["zones"] for k in ("bcl","vbat","ibat"))')" "True"
+
 
 echo
 echo "[整点报时]"

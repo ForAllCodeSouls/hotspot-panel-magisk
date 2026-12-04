@@ -71,6 +71,7 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("/api/phone/alerts", a.auth(a.handlePhoneAlerts))
 	mux.HandleFunc("/api/phone/charge", a.auth(a.handlePhoneCharge))
 	mux.HandleFunc("/api/phone/notify", a.auth(a.handlePhoneNotify))
+	mux.HandleFunc("/api/phone/deep", a.auth(a.handlePhoneDeep))
 	mux.HandleFunc("/api/sound", a.auth(a.handleSound))
 	mux.HandleFunc("/api/sound/test", a.auth(a.handleSoundTest))
 	mux.HandleFunc("/api/sound/speak", a.auth(a.handleSoundSpeak))
@@ -871,4 +872,22 @@ func (a *API) handleAPNDiag(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "diag": a.svc.phone.DiagnoseAPN()})
+}
+
+// handlePhoneDeep 是深度诊断入口：一次跑十几个 dumpsys，结果缓存 15 秒。
+// 单独开接口而不是塞进 /api/state，是因为它太慢，会拖住每秒推送。
+func (a *API) handlePhoneDeep(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 GET"})
+		return
+	}
+	if a.svc.phone == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "手机信息还没就绪"})
+		return
+	}
+	force := r.URL.Query().Get("force") == "1"
+	if force {
+		a.svc.phone.deep = deepCache{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deep": a.svc.phone.CollectDeep()})
 }
