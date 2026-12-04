@@ -253,6 +253,45 @@
             </div>
         </article>
 
+        <article class="card span-12" id="screen-card">
+            <div class="card-head">
+                <div class="card-title">手机画面</div>
+                <span class="card-note" id="screen-note">—</span>
+            </div>
+            <div class="screen-wrap">
+                <div class="screen-stage">
+                    <img id="screen-frame" alt="手机画面">
+                    <div class="screen-cover" id="screen-cover">画面未开始</div>
+                </div>
+                <div class="screen-side">
+                    <div class="kv" id="screen-kv">—</div>
+                    <div class="row">
+                        <button class="btn" id="btn-screen-live">实时画面</button>
+                        <button class="btn" id="btn-screen-refresh">刷新一帧</button>
+                        <button class="btn" id="btn-screen-wake">唤醒</button>
+                    </div>
+                    <div class="row">
+                        <button class="btn" id="btn-screen-blackout">黑屏（画面保留）</button>
+                    </div>
+                    <div class="row">
+                        <button class="btn" id="btn-screen-key-home">主页</button>
+                        <button class="btn" id="btn-screen-key-back">返回</button>
+                        <button class="btn" id="btn-screen-key-recent">最近</button>
+                    </div>
+                    <div class="row">
+                        <button class="btn" id="btn-screen-swipe-up">上滑</button>
+                        <button class="btn" id="btn-screen-swipe-down">下滑</button>
+                        <button class="btn" id="btn-screen-swipe-back">右滑返回</button>
+                    </div>
+                    <div class="row">
+                        <div class="field grow"><label>发送文字到手机</label><input id="screen-text" placeholder="先点中输入框再发送"></div>
+                        <button class="btn" id="btn-screen-send">发送</button>
+                    </div>
+                    <div class="dim" id="screen-msg">点画面即点按手机；黑屏后画面照常输出，人眼看是黑的。</div>
+                </div>
+            </div>
+        </article>
+
         <article class="card span-12" id="deep-card">
             <div class="card-head">
                 <div class="card-title">深度诊断</div>

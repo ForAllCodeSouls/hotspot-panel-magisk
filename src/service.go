@@ -44,8 +44,9 @@ type Service struct {
 	seenPruned time.Time
 	mockActive bool
 
-	phone *PhoneHub
-	chime *ChimeHub
+	phone  *PhoneHub
+	chime  *ChimeHub
+	screen *ScreenHub
 
 	traffic *TrafficStore
 	events  *EventLog
@@ -92,6 +93,7 @@ func NewService(cfg *Config, mock bool) *Service {
 	}
 	s.phone = NewPhoneHub(mock)
 	s.chime = NewChimeHub(cfg, cfg.PathDir(), mock)
+	s.screen = NewScreenHub(cfg.PathDir(), mock)
 	s.traffic = NewTrafficStore(cfg.PathDir())
 	s.events = NewEventLog(cfg.PathDir())
 	go s.qosWorker()

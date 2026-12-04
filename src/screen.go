@@ -1,0 +1,927 @@
+package main
+
+// 屏幕画面模块。
+//
+// 三个能力：
+//   1) 截屏。`screencap -p` 直接产出 PNG，原样转发给浏览器最省 CPU——
+//      走 RGBA→Go 里再编码 JPEG 要多解一次 PNG，在 1080x2400 上每帧多花
+//      几十毫秒，没必要。前端按容器宽度缩放显示，比后端缩图更划算。
+//   2) 触摸注入。一律走 `/system/bin/input`，坐标是物理像素，前端按
+//      画面实际尺寸换算。越界直接拒，别把点击打到状态栏上。
+//   3) 「黑屏但画面照常」。关键不是关屏，是**只把背光写 0**：
+//      屏幕的 Display Power 仍是 ON，SurfaceFlinger 照常合成，
+//      screencap 拿到的是真实画面；人眼看到的是黑的。这才能一边不打扰
+//      用户一边远程点屏幕。
+//
+// 黑屏的三个坑，都在真机上踩过：
+//   · Display Power 一旦 OFF，screencap 出来是全黑图。所以进黑屏前必须先
+//     WAKEUP + stayon，否则「黑屏」等于「看不见」。
+//   · 自动亮度（screen_brightness_mode=1）会在几秒内把背光调回来。必须关掉
+//     自动亮度，并且每 2 秒重写一次 sysfs，压住系统的自动调节。
+//   · 进程崩了/模块重启，背光就永久停在 0，用户以为手机坏了。所以状态落盘，
+//     启动时和收到退出信号时都强制恢复。
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	screenFPS          = 2
+	screenGrabTimeout  = 4 * time.Second
+	screenBlackoutTick = 2 * time.Second
+	screenMaxViewers   = 4
+	blackoutStateFile  = "screen_blackout.json"
+)
+
+// 1×1 透明 PNG：mock 模式下当占位帧，e2e 靠它的头两个字节判断是 PNG。
+var mockFramePNG, _ = base64.StdEncoding.DecodeString(
+	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==")
+
+var (
+	reDisplayState = regexp.MustCompile(`Display Power: state=([A-Za-z]+)`)
+	reScreenWake   = regexp.MustCompile(`mWakefulness=([A-Za-z]+)`)
+	reWMSize       = regexp.MustCompile(`(\d+)x(\d+)`)
+)
+
+// blackoutState 是落盘的「黑屏前快照」，只为崩溃后能还原。
+type blackoutState struct {
+	At      int64  `json:"at"`
+	Node    string `json:"node"`
+	Raw     int    `json:"raw"`
+	Setting int    `json:"setting"`
+	Mode    int    `json:"mode"`
+	StayOn  int    `json:"stay_on"`
+}
+
+type ScreenHub struct {
+	mock bool
+	dir  string
+
+	mu         sync.Mutex
+	blackout   bool
+	node       string
+	nodeMax    int
+	savedRaw   int
+	savedSet   int
+	savedMode  int
+	savedStay  int
+	lastErr    string
+	blackoutAt time.Time
+	tickStop   chan struct{}
+
+	frameMu  sync.Mutex
+	frame    []byte
+	frameSeq int64
+	frameAt  time.Time
+	frameErr string
+	viewers  int
+
+	stopLoop chan struct{}
+}
+
+func NewScreenHub(dir string, mock bool) *ScreenHub {
+	h := &ScreenHub{
+		mock:     mock,
+		dir:      dir,
+		stopLoop: make(chan struct{}),
+	}
+	go h.loop()
+	// 上次是黑屏状态就说明进程没善终，先把背光还原再谈别的。
+	h.RestoreFromDisk()
+	return h
+}
+
+// ---------------------------------------------------------------- 抓帧
+
+func (h *ScreenHub) loop() {
+	interval := time.Second / screenFPS
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-h.stopLoop:
+			return
+		case <-ticker.C:
+		}
+		h.frameMu.Lock()
+		viewers := h.viewers
+		h.frameMu.Unlock()
+		if viewers == 0 {
+			// 没人看还每秒抓两帧 PNG，纯属拿 CPU 换热量。
+			continue
+		}
+		png, err := h.grab()
+		h.frameMu.Lock()
+		if err == nil {
+			h.frame, h.frameAt, h.frameErr = png, time.Now(), ""
+			h.frameSeq++
+		} else {
+			h.frameErr = err.Error()
+		}
+		h.frameMu.Unlock()
+	}
+}
+
+func (h *ScreenHub) AddViewer(delta int) {
+	h.frameMu.Lock()
+	h.viewers += delta
+	if h.viewers < 0 {
+		h.viewers = 0
+	}
+	h.frameMu.Unlock()
+}
+
+// WaitFrame 等一帧比 after 新的画面。用 20ms 轮询而不是 sync.Cond，
+// 因为 Cond 没有超时，客户端一断开就可能永远挂着 goroutine。
+func (h *ScreenHub) WaitFrame(after int64, timeout time.Duration) ([]byte, time.Time, int64, bool) {
+	deadline := time.Now().Add(timeout)
+	for {
+		h.frameMu.Lock()
+		seq, frame, at := h.frameSeq, h.frame, h.frameAt
+		h.frameMu.Unlock()
+		if seq > after && len(frame) > 0 {
+			return frame, at, seq, true
+		}
+		if !time.Now().Before(deadline) {
+			return nil, time.Time{}, seq, false
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// Frame 取一帧：缓存不超过 3 秒就直接用，否则现抓。
+func (h *ScreenHub) Frame() ([]byte, error) {
+	h.frameMu.Lock()
+	frame, at, errText := h.frame, h.frameAt, h.frameErr
+	h.frameMu.Unlock()
+	if len(frame) > 0 && time.Since(at) < 3*time.Second && errText == "" {
+		return frame, nil
+	}
+	return h.grab()
+}
+
+func (h *ScreenHub) grab() ([]byte, error) {
+	if h.mock {
+		return mockFramePNG, nil
+	}
+	return screenCapPNG()
+}
+
+func screenCapPNG() ([]byte, error) {
+	var out, errOut bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), screenGrabTimeout)
+	defer cancel()
+
+	bin := "/system/bin/screencap"
+	if !fileExists(bin) {
+		bin = "screencap"
+	}
+	c := exec.CommandContext(ctx, bin, "-p")
+	c.Stdout = &out
+	c.Stderr = &errOut
+	c.WaitDelay = time.Second
+
+	err := c.Run()
+	if ctx.Err() == context.DeadlineExceeded {
+		return nil, fmt.Errorf("截屏超时（%s）", screenGrabTimeout)
+	}
+	if err != nil {
+		msg := strings.TrimSpace(errOut.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		return nil, fmt.Errorf("截屏失败：%s", firstLine(msg))
+	}
+	data := out.Bytes()
+	if len(data) < 8 || !bytes.HasPrefix(data, []byte("\x89PNG\r\n\x1a\n")) {
+		return nil, fmt.Errorf("截屏输出不是 PNG（%d 字节）", len(data))
+	}
+	return data, nil
+}
+
+// Pixels 从当前帧的 IHDR 读画面尺寸；没帧时退回 wm size。
+func (h *ScreenHub) Pixels() (int, int) {
+	h.frameMu.Lock()
+	frame := h.frame
+	h.frameMu.Unlock()
+	if len(frame) >= 24 {
+		w := int(frame[16])<<24 | int(frame[17])<<16 | int(frame[18])<<8 | int(frame[19])
+		ht := int(frame[20])<<24 | int(frame[21])<<16 | int(frame[22])<<8 | int(frame[23])
+		if w > 0 && ht > 0 && w < 20000 && ht < 20000 {
+			return w, ht
+		}
+	}
+	if h.mock {
+		return 1080, 2400
+	}
+	out := runText("wm size", 3*time.Second)
+	var w, ht int
+	// "Physical size: 1080x2400\nOverride size: 1080x2280" —— 取最后一个（override 优先）
+	for _, m := range reWMSize.FindAllStringSubmatch(out, -1) {
+		w, _ = strconv.Atoi(m[1])
+		ht, _ = strconv.Atoi(m[2])
+	}
+	if w == 0 || ht == 0 {
+		return 1080, 2400
+	}
+	return w, ht
+}
+
+// ---------------------------------------------------------------- 背光
+
+// pickNode 找可写的背光节点。优先 panel0-backlight，其次 lcd-backlight，
+// 再其次把 /sys/class/backlight 下所有节点遍历一遍。
+// 调用方（enableLocked）已经持有 h.mu，这里绝不能再加锁。
+func (h *ScreenHub) pickNode() (string, int) {
+	candidates := []string{
+		"/sys/class/backlight/panel0-backlight/brightness",
+		"/sys/class/leds/lcd-backlight/brightness",
+	}
+	if glob, err := filepath.Glob("/sys/class/backlight/*/brightness"); err == nil {
+		candidates = append(candidates, glob...)
+	}
+	for _, p := range candidates {
+		if !fileExists(p) {
+			continue
+		}
+		max := readIntFile(filepath.Join(filepath.Dir(p), "max_brightness"))
+		if max <= 0 {
+			max = 255
+		}
+		return p, max
+	}
+	return "", 0
+}
+
+func readIntFile(path string) int {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	v, _ := strconv.Atoi(strings.TrimSpace(string(b)))
+	return v
+}
+
+func writeIntFile(path string, v int) error {
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = f.WriteString(strconv.Itoa(v))
+	return err
+}
+
+func getSettingInt(ns, key string) int {
+	out := strings.TrimSpace(runText(fmt.Sprintf("settings get %s %s", ns, key), 2*time.Second))
+	v, _ := strconv.Atoi(out)
+	return v
+}
+
+func putSettingInt(ns, key string, v int) {
+	runText(fmt.Sprintf("settings put %s %s %d", ns, key, v), 2*time.Second)
+}
+
+func setStayOn(on bool) {
+	arg := "false"
+	if on {
+		arg = "true"
+	}
+	runText("svc power stayon "+arg, 2*time.Second)
+}
+
+// displayPower 返回 "ON"/"OFF"/"DOZE" 等，以及 mWakefulness。
+func displayPower() (string, string) {
+	out := runText("dumpsys power", 3*time.Second)
+	state, wake := "", ""
+	if m := reDisplayState.FindStringSubmatch(out); m != nil {
+		state = strings.ToUpper(m[1])
+	}
+	if m := reScreenWake.FindStringSubmatch(out); m != nil {
+		wake = m[1]
+	}
+	return state, wake
+}
+
+// ---------------------------------------------------------------- 黑屏开关
+
+func (h *ScreenHub) SetBlackout(on bool) (string, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if on == h.blackout {
+		if on {
+			return "已经在黑屏模式", nil
+		}
+		return "当前不是黑屏模式", nil
+	}
+	if on {
+		return h.enableLocked()
+	}
+	return h.disableLocked()
+}
+
+func (h *ScreenHub) enableLocked() (string, error) {
+	if h.mock {
+		h.blackout = true
+		h.blackoutAt = time.Now()
+		return "已进入黑屏模式（mock）", nil
+	}
+	node, max := h.pickNode()
+	if node == "" {
+		return "", fmt.Errorf("本机没有可写的背光节点，黑屏用不了")
+	}
+	raw := readIntFile(node)
+	if raw <= 0 {
+		raw = max / 2
+		if raw <= 0 {
+			raw = 128
+		}
+	}
+	setting := getSettingInt("system", "screen_brightness")
+	mode := getSettingInt("system", "screen_brightness_mode")
+	stay := getSettingInt("global", "stay_on_while_plugged_in")
+
+	// 顺序不能反：先让屏幕逻辑上亮着，再关背光。
+	// Display Power 是 OFF 的时候 screencap 只有一张黑图。
+	state, _ := displayPower()
+	if state != "ON" {
+		runText("input keyevent 224", 2*time.Second)
+		time.Sleep(300 * time.Millisecond)
+	}
+	setStayOn(true)
+
+	putSettingInt("system", "screen_brightness_mode", 0)
+	putSettingInt("system", "screen_brightness", 0)
+	if err := writeIntFile(node, 0); err != nil {
+		setStayOn(stay != 0)
+		putSettingInt("system", "screen_brightness_mode", mode)
+		putSettingInt("system", "screen_brightness", setting)
+		return "", fmt.Errorf("写背光节点失败：%v", err)
+	}
+	// 立刻读回一次：读不回 0 说明这个节点是只读的或系统马上覆盖了。
+	if got := readIntFile(node); got != 0 {
+		h.lastErr = fmt.Sprintf("背光写 0 后读回 %d，可能被系统覆盖", got)
+	}
+
+	h.blackout = true
+	h.node, h.nodeMax = node, max
+	h.savedRaw, h.savedSet, h.savedMode, h.savedStay = raw, setting, mode, stay
+	h.blackoutAt = time.Now()
+	h.lastErr = ""
+
+	h.tickStop = make(chan struct{})
+	go h.blackoutLoop(h.tickStop)
+	h.saveState()
+
+	return fmt.Sprintf("已进入黑屏模式：画面照常输出，背光关闭（原亮度 %d/%d）", raw, max), nil
+}
+
+func (h *ScreenHub) disableLocked() (string, error) {
+	if h.tickStop != nil {
+		close(h.tickStop)
+		h.tickStop = nil
+	}
+	h.removeState()
+
+	if h.mock {
+		h.blackout = false
+		return "已恢复亮屏（mock）", nil
+	}
+	if h.node == "" {
+		h.blackout = false
+		return "已退出黑屏（没有记录到背光节点）", nil
+	}
+	// 恢复顺序：先还背光，再还设置，最后还 stayon。
+	// 反过来的话，stayon=false 可能立刻触发灭屏，写回去的值白写。
+	if err := writeIntFile(h.node, h.savedRaw); err != nil {
+		h.blackout = false
+		return "", fmt.Errorf("恢复背光失败：%v", err)
+	}
+	putSettingInt("system", "screen_brightness", h.savedSet)
+	putSettingInt("system", "screen_brightness_mode", h.savedMode)
+	setStayOn(h.savedStay != 0)
+	h.blackout = false
+	return fmt.Sprintf("已恢复亮屏（背光 %d）", h.savedRaw), nil
+}
+
+// blackoutLoop 每 2 秒压一次背光，每 10 秒查一次 Display Power。
+// 自动亮度即使关了模式，某些 ROM 的场景识别仍会写背光，必须持续压住。
+func (h *ScreenHub) blackoutLoop(stop chan struct{}) {
+	ticker := time.NewTicker(screenBlackoutTick)
+	defer ticker.Stop()
+	n := 0
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+		}
+		h.mu.Lock()
+		if !h.blackout || h.node == "" {
+			h.mu.Unlock()
+			return
+		}
+		node := h.node
+		h.mu.Unlock()
+
+		if err := writeIntFile(node, 0); err != nil {
+			h.mu.Lock()
+			h.lastErr = "背光压制失败：" + err.Error()
+			h.mu.Unlock()
+		}
+		n++
+		if n%5 == 0 {
+			state, _ := displayPower()
+			if state != "ON" {
+				runText("input keyevent 224", 2*time.Second)
+				setStayOn(true)
+			}
+		}
+	}
+}
+
+// RestoreOnExit 由 main 在收到 SIGTERM 时调用，保证不留黑屏。
+func (h *ScreenHub) RestoreOnExit() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.blackout {
+		if msg, err := h.disableLocked(); err != nil {
+			log.Printf("退出时恢复背光失败：%v", err)
+		} else {
+			log.Printf("退出时已恢复背光：%s", msg)
+		}
+	}
+}
+
+func (h *ScreenHub) statePath() string {
+	return filepath.Join(h.dir, blackoutStateFile)
+}
+
+func (h *ScreenHub) saveState() {
+	st := blackoutState{
+		At:      time.Now().Unix(),
+		Node:    h.node,
+		Raw:     h.savedRaw,
+		Setting: h.savedSet,
+		Mode:    h.savedMode,
+		StayOn:  h.savedStay,
+	}
+	b, _ := json.Marshal(st)
+	if err := os.WriteFile(h.statePath(), b, 0o600); err != nil {
+		log.Printf("写黑屏状态失败：%v", err)
+	}
+}
+
+func (h *ScreenHub) removeState() {
+	_ = os.Remove(h.statePath())
+}
+
+// RestoreFromDisk 启动自愈：上次进程没善终就把背光还回去。
+func (h *ScreenHub) RestoreFromDisk() {
+	path := h.statePath()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var st blackoutState
+	if err := json.Unmarshal(b, &st); err != nil || st.Node == "" {
+		_ = os.Remove(path)
+		return
+	}
+	if st.Node != "" && fileExists(st.Node) {
+		if err := writeIntFile(st.Node, st.Raw); err != nil {
+			log.Printf("启动恢复背光失败：%v", err)
+		} else {
+			log.Printf("启动自愈：上次退出时是黑屏模式，已把背光恢复到 %d", st.Raw)
+		}
+	}
+	putSettingInt("system", "screen_brightness", st.Setting)
+	putSettingInt("system", "screen_brightness_mode", st.Mode)
+	setStayOn(st.StayOn != 0)
+	_ = os.Remove(path)
+}
+
+// ---------------------------------------------------------------- 触摸 / 按键 / 输入
+
+func (h *ScreenHub) Tap(x, y int) (string, error) {
+	w, ht := h.Pixels()
+	if x < 0 || y < 0 || x > w || y > ht {
+		return "", fmt.Errorf("坐标越界（画面 %dx%d）", w, ht)
+	}
+	if h.mock {
+		return fmt.Sprintf("mock 点击 %d,%d", x, y), nil
+	}
+	res := runCmd(fmt.Sprintf("input tap %d %d", x, y), 3*time.Second)
+	if res.Code != 0 {
+		return "", fmt.Errorf("点击失败：%s", res.Fail())
+	}
+	return fmt.Sprintf("已点击 %d,%d", x, y), nil
+}
+
+func (h *ScreenHub) Swipe(x1, y1, x2, y2, ms int) (string, error) {
+	w, ht := h.Pixels()
+	for _, p := range [][2]int{{x1, y1}, {x2, y2}} {
+		if p[0] < 0 || p[1] < 0 || p[0] > w || p[1] > ht {
+			return "", fmt.Errorf("坐标越界（画面 %dx%d）", w, ht)
+		}
+	}
+	if ms < 50 {
+		ms = 50
+	}
+	if ms > 2000 {
+		ms = 2000
+	}
+	if h.mock {
+		return fmt.Sprintf("mock 滑动 %d,%d→%d,%d %dms", x1, y1, x2, y2, ms), nil
+	}
+	res := runCmd(fmt.Sprintf("input swipe %d %d %d %d %d", x1, y1, x2, y2, ms), 4*time.Second)
+	if res.Code != 0 {
+		return "", fmt.Errorf("滑动失败：%s", res.Fail())
+	}
+	return fmt.Sprintf("已滑动 %d,%d→%d,%d", x1, y1, x2, y2), nil
+}
+
+// keyMap 只放行这几个键。放开任意 keycode 等于把手机变成玩具，
+// 一个误触就能把自己锁在开机验证里。
+var keyMap = map[string]int{
+	"home":       3,
+	"back":       4,
+	"call":       5,
+	"endcall":    6,
+	"menu":       82,
+	"appswitch":  187,
+	"recent":     187,
+	"power":      26,
+	"wakeup":     224,
+	"enter":      66,
+	"del":        67,
+	"volumeup":   24,
+	"volumedown": 25,
+	"mute":       164,
+}
+
+func (h *ScreenHub) Key(key string) (string, error) {
+	low := strings.ToLower(strings.TrimSpace(key))
+	code, ok := keyMap[low]
+	if !ok {
+		// 也允许直接传数字，范围收在 0~300 —— 覆盖常用按键，不至于放出
+		// 一些奇怪的厂商私有码。
+		n, err := strconv.Atoi(low)
+		if err != nil || n < 0 || n > 300 {
+			return "", fmt.Errorf("不支持的按键：%s", key)
+		}
+		code = n
+	}
+	if h.mock {
+		return fmt.Sprintf("mock 按键 %d", code), nil
+	}
+	res := runCmd(fmt.Sprintf("input keyevent %d", code), 3*time.Second)
+	if res.Code != 0 {
+		return "", fmt.Errorf("按键失败：%s", res.Fail())
+	}
+	return fmt.Sprintf("已按键 %s(%d)", low, code), nil
+}
+
+// TypeText 输入文字。`input text` 用 %s 表示空格，且不认引号里的特殊字符，
+// 所以先清洗：去掉单引号、换行、控制字符，再把空格换成 %s。
+func (h *ScreenHub) TypeText(text string) (string, error) {
+	cleaned := sanitizeInputText(text)
+	if cleaned == "" {
+		return "", fmt.Errorf("没有可输入的文字")
+	}
+	if h.mock {
+		return "mock 输入 " + cleaned, nil
+	}
+	res := runCmd("input text "+shellQuote(cleaned), 4*time.Second)
+	if res.Code != 0 {
+		return "", fmt.Errorf("输入失败：%s", res.Fail())
+	}
+	return "已输入：" + strings.ReplaceAll(cleaned, "%s", " "), nil
+}
+
+func sanitizeInputText(text string) string {
+	var b strings.Builder
+	for _, r := range text {
+		switch {
+		case r == '\n' || r == '\r' || r == '\t':
+			b.WriteRune(' ')
+		case r < 0x20:
+			// 控制字符直接丢
+		case r == '\'' || r == '"':
+			// input text 的引号处理很不稳，丢掉
+		default:
+			b.WriteRune(r)
+		}
+	}
+	s := strings.Join(strings.Fields(b.String()), " ")
+	if runes := []rune(s); len(runes) > 200 {
+		s = string(runes[:200])
+	}
+	return strings.ReplaceAll(s, " ", "%s")
+}
+
+// ---------------------------------------------------------------- 状态
+
+func (h *ScreenHub) Snapshot() map[string]any {
+	w, ht := h.Pixels()
+	state, wake := "", ""
+	if !h.mock {
+		state, wake = displayPower()
+	} else {
+		state, wake = "ON", "Awake"
+	}
+
+	h.mu.Lock()
+	blackout, node, max, errText := h.blackout, h.node, h.nodeMax, h.lastErr
+	saved := h.savedRaw
+	h.mu.Unlock()
+
+	h.frameMu.Lock()
+	frameAt, frameErr := h.frameAt, h.frameErr
+	h.frameMu.Unlock()
+
+	cur := 0
+	if node != "" && !h.mock {
+		cur = readIntFile(node)
+	}
+
+	out := map[string]any{
+		"ok":               true,
+		"width":            w,
+		"height":           ht,
+		"display_state":    state,
+		"wakefulness":      wake,
+		"blackout":         blackout,
+		"brightness":       cur,
+		"max_brightness":   max,
+		"saved_brightness": saved,
+		"node":             node,
+		"error":            errText,
+		"fps":              screenFPS,
+		"frame_age_s":      0,
+		"frame_error":      frameErr,
+	}
+	if !frameAt.IsZero() {
+		out["frame_age_s"] = int(time.Since(frameAt).Seconds())
+	}
+	return out
+}
+
+func (h *ScreenHub) Close() {
+	select {
+	case <-h.stopLoop:
+	default:
+		close(h.stopLoop)
+	}
+}
+
+// ---------------------------------------------------------------- HTTP 接口
+
+// handleScreen：GET 返回画面与屏幕状态概览。
+func (a *API) handleScreen(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 GET"})
+		return
+	}
+	if a.svc.screen == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "屏幕模块还没就绪"})
+		return
+	}
+	writeJSON(w, http.StatusOK, a.svc.screen.Snapshot())
+}
+
+// handleScreenFrame：单帧 PNG。前端「刷新一次」和点击前的预览都用它。
+func (a *API) handleScreenFrame(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 GET"})
+		return
+	}
+	png, err := a.svc.screen.Frame()
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Length", strconv.Itoa(len(png)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(png)
+}
+
+// handleScreenStream：multipart/x-mixed-replace 连续推帧，浏览器 <img> 直接吃。
+func (a *API) handleScreenStream(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "当前连接不支持流式输出"})
+		return
+	}
+
+	a.mu.Lock()
+	if a.streams >= 8 {
+		a.mu.Unlock()
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "并发连接过多"})
+		return
+	}
+	a.streams++
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		a.streams--
+		a.mu.Unlock()
+	}()
+
+	h := a.svc.screen
+	w.Header().Set("Content-Type", "multipart/x-mixed-replace; boundary=hpframe")
+	w.Header().Set("Cache-Control", "no-cache, no-store")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+
+	h.AddViewer(1)
+	defer h.AddViewer(-1)
+
+	var seq int64
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		default:
+		}
+		frame, _, gotSeq, ok := h.WaitFrame(seq, 3*time.Second)
+		if !ok {
+			// 没等到新帧也别干挂：发个空行保活，让代理和浏览器都知道连接还活着。
+			if _, err := fmt.Fprint(w, "\r\n"); err != nil {
+				return
+			}
+			flusher.Flush()
+			continue
+		}
+		seq = gotSeq
+		if _, err := fmt.Fprintf(w, "--hpframe\r\nContent-Type: image/png\r\nContent-Length: %d\r\n\r\n", len(frame)); err != nil {
+			return
+		}
+		if _, err := w.Write(frame); err != nil {
+			return
+		}
+		if _, err := fmt.Fprint(w, "\r\n"); err != nil {
+			return
+		}
+		flusher.Flush()
+	}
+}
+
+// handleScreenTap：点一下。x/y 必填，用指针区分「没传」和「传 0」。
+func (a *API) handleScreenTap(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
+		return
+	}
+	var body struct {
+		X *int `json:"x"`
+		Y *int `json:"y"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
+		return
+	}
+	if body.X == nil || body.Y == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "需要 x 和 y 坐标"})
+		return
+	}
+	msg, err := a.svc.screen.Tap(*body.X, *body.Y)
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": msg})
+}
+
+func (a *API) handleScreenSwipe(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
+		return
+	}
+	var body struct {
+		X1 *int `json:"x1"`
+		Y1 *int `json:"y1"`
+		X2 *int `json:"x2"`
+		Y2 *int `json:"y2"`
+		MS int  `json:"ms"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
+		return
+	}
+	if body.X1 == nil || body.Y1 == nil || body.X2 == nil || body.Y2 == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "需要起点和终点坐标"})
+		return
+	}
+	msg, err := a.svc.screen.Swipe(*body.X1, *body.Y1, *body.X2, *body.Y2, body.MS)
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": msg})
+}
+
+func (a *API) handleScreenText(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
+		return
+	}
+	var body struct {
+		Text string `json:"text"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
+		return
+	}
+	msg, err := a.svc.screen.TypeText(body.Text)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": msg})
+}
+
+func (a *API) handleScreenKey(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
+		return
+	}
+	var body struct {
+		Key string `json:"key"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
+		return
+	}
+	msg, err := a.svc.screen.Key(body.Key)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": msg})
+}
+
+// handleScreenBlackout：GET 读状态，POST 开关「黑屏但画面照常」。
+func (a *API) handleScreenBlackout(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, a.svc.screen.Snapshot())
+	case http.MethodPost:
+		var body struct {
+			Enabled *bool `json:"enabled"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
+			return
+		}
+		if body.Enabled == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "需要 enabled"})
+			return
+		}
+		msg, err := a.svc.screen.SetBlackout(*body.Enabled)
+		if err != nil {
+			writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": msg})
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 GET / POST"})
+	}
+}
+
+// handleScreenWake：把屏幕点亮，供「屏幕熄了画面是黑的」时手动唤醒。
+func (a *API) handleScreenWake(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
+		return
+	}
+	if a.svc.mock {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": "mock 唤醒"})
+		return
+	}
+	runText("input keyevent 224", 3*time.Second)
+	state, wake := displayPower()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"output":        "已发送唤醒",
+		"display_state": state,
+		"wakefulness":   wake,
+	})
+}

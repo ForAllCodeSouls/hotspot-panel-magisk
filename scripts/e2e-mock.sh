@@ -284,6 +284,34 @@ check "访问控制回 off" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: a
     -d '{"mode":"off","auto_macs":[]}' "$BASE/api/router/acl")" "200"
 
 echo
+echo "[屏幕画面]"
+SC() { curl -s -b "$COOKIE" "$BASE/api/screen" | python3 -c "import sys,json;print(json.load(sys.stdin)[\"$1\"])"; }
+check "屏幕概览尺寸" "$(SC width)" "1080"
+check "屏幕概览高度" "$(SC height)" "2400"
+check "mock 屏状态 ON" "$(SC display_state)" "ON"
+frame_hex=$(curl -s -b "$COOKIE" "$BASE/api/screen/frame" | head -c 8 | od -An -tx1 | tr -d ' \n')
+check "单帧是 PNG" "$frame_hex" "89504e470d0a1a0a"
+check "点击合法坐标" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"x":100,"y":200}' "$BASE/api/screen/tap")" "200"
+check "点击缺 y 被拒" "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"x":100}' "$BASE/api/screen/tap")" "400"
+check "点击越界被拒" "$(code 409 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"x":2000,"y":200}' "$BASE/api/screen/tap")" "409"
+check "滑动合法" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"x1":10,"y1":10,"x2":500,"y2":500,"ms":100}' "$BASE/api/screen/swipe")" "200"
+check "按键 home 放行" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"key":"home"}' "$BASE/api/screen/key")" "200"
+check "按键 reboot 被拒" "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"key":"reboot"}' "$BASE/api/screen/key")" "400"
+check "输入文字" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"text":"hi there"}' "$BASE/api/screen/text")" "200"
+check "输入空文本被拒" "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"text":"  "}' "$BASE/api/screen/text")" "400"
+check "开黑屏" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"enabled":true}' "$BASE/api/screen/blackout")" "200"
+check "黑屏状态为真" "$(SC blackout)" "True"
+check "关黑屏" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"enabled":false}' "$BASE/api/screen/blackout")" "200"
+check "黑屏状态为假" "$(SC blackout)" "False"
+check "缺 enabled 被拒" "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{}' "$BASE/api/screen/blackout")" "400"
+stream_ct=$(curl -s -b "$COOKIE" --max-time 3 -o /dev/null -D - "$BASE/api/screen/stream" | grep -i '^content-type' | tr -d '\r' | head -1)
+case "$stream_ct" in
+  *multipart/x-mixed-replace*) ok "画面流是 multipart" ;;
+  *) bad "画面流类型不对：$stream_ct" ;;
+esac
+check "唤醒接口" "$(code 200 -b "$COOKIE" -X POST "$BASE/api/screen/wake")" "200"
+
+echo
 echo "[进程存活]"
 if kill -0 "$PID" 2>/dev/null; then ok "全部请求后进程仍存活"; else bad "进程已退出"; fi
 

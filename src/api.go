@@ -84,6 +84,15 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("/api/sound", a.auth(a.handleSound))
 	mux.HandleFunc("/api/sound/test", a.auth(a.handleSoundTest))
 	mux.HandleFunc("/api/sound/speak", a.auth(a.handleSoundSpeak))
+	mux.HandleFunc("/api/screen", a.auth(a.handleScreen))
+	mux.HandleFunc("/api/screen/frame", a.auth(a.handleScreenFrame))
+	mux.HandleFunc("/api/screen/stream", a.auth(a.handleScreenStream))
+	mux.HandleFunc("/api/screen/tap", a.auth(a.handleScreenTap))
+	mux.HandleFunc("/api/screen/swipe", a.auth(a.handleScreenSwipe))
+	mux.HandleFunc("/api/screen/text", a.auth(a.handleScreenText))
+	mux.HandleFunc("/api/screen/key", a.auth(a.handleScreenKey))
+	mux.HandleFunc("/api/screen/blackout", a.auth(a.handleScreenBlackout))
+	mux.HandleFunc("/api/screen/wake", a.auth(a.handleScreenWake))
 	return mux
 }
 

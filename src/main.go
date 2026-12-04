@@ -16,7 +16,7 @@ import (
 	_ "time/tzdata" // 内嵌时区库：安卓 root 进程一般没有 /usr/share/zoneinfo
 )
 
-const Version = "1.11.3"
+const Version = "1.12.0"
 
 // DataDir 由 -data 参数决定，模块 API 需要读取日志与配置路径。
 var DataDir = "/data/adb/hotspot-panel"
@@ -79,6 +79,10 @@ func main() {
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
 	log.Printf("收到退出信号，正在关闭")
+	// 退出前一定还原背光：留在黑屏状态会让人以为手机坏了。
+	if svc.screen != nil {
+		svc.screen.RestoreOnExit()
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

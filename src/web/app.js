@@ -164,6 +164,7 @@
         loadModule();
         loadAPN();
         loadChime();
+        loadScreen();
         api('/api/state').then(render).catch(() => {});
     }
 
@@ -1491,6 +1492,7 @@
         $('btn-apn-diag').addEventListener('click', diagAPN);
         $('btn-deep-load').addEventListener('click', () => loadDeep(false));
         bindRouter();
+        bindScreen();
         $('btn-deep-refresh').addEventListener('click', () => loadDeep(true));
         $('btn-charge-save').addEventListener('click', saveCharge);
         $('btn-chime-save').addEventListener('click', saveChime);
@@ -1954,6 +1956,151 @@
         } finally {
             btn.disabled = false;
         }
+    }
+
+    // ------------------------------------------------------------ 屏幕画面
+
+    const screenUI = { info: null, live: false };
+
+    function screenMsg(text, kind) {
+        const el = $('screen-msg');
+        if (el) el.textContent = text;
+        if (kind) toast(kind, text);
+    }
+
+    function renderScreen() {
+        const d = screenUI.info;
+        if (!d) return;
+        const stateText = d.blackout ? '黑屏·画面照常' : (d.display_state === 'ON' ? '亮屏' : '已熄屏');
+        $('screen-note').textContent = `${d.width}x${d.height} · ${stateText} · ${d.fps}fps`;
+        const kv = [];
+        const row = (k, v) => kv.push(`<div class="kv-row"><span>${esc(k)}</span><b>${esc(v)}</b></div>`);
+        row('屏幕', `${d.display_state || '—'} / ${d.wakefulness || '—'}`);
+        row('背光', d.max_brightness ? `${d.brightness} / ${d.max_brightness}` : '—');
+        row('黑屏', d.blackout ? '开（画面照常）' : '关');
+        row('节点', d.node || '未找到');
+        if (d.error) row('错误', d.error);
+        if (d.frame_error) row('取帧', d.frame_error);
+        $('screen-kv').innerHTML = kv.join('');
+        $('btn-screen-blackout').textContent = d.blackout ? '恢复亮屏' : '黑屏（画面保留）';
+    }
+
+    async function loadScreen() {
+        try {
+            screenUI.info = await api('/api/screen');
+            renderScreen();
+            return true;
+        } catch (err) {
+            $('screen-note').textContent = '读取失败：' + err.message;
+            return false;
+        }
+    }
+
+    function screenLive(on) {
+        const img = $('screen-frame');
+        screenUI.live = on;
+        $('screen-cover').hidden = on;
+        if (on) {
+            img.src = `/api/screen/stream?ts=${Date.now()}`;
+            $('btn-screen-live').textContent = '停止实时';
+        } else {
+            img.src = `/api/screen/frame?ts=${Date.now()}`;
+            $('btn-screen-live').textContent = '实时画面';
+        }
+    }
+
+    function screenRefreshFrame(delay) {
+        if (screenUI.live) return;
+        setTimeout(() => {
+            if (!screenUI.live) $('screen-frame').src = `/api/screen/frame?ts=${Date.now()}`;
+        }, delay || 0);
+    }
+
+    async function screenTapAt(ev) {
+        const img = $('screen-frame');
+        const d = screenUI.info;
+        if (!d) return;
+        const rect = img.getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
+        // object-fit 没有加，图按自身比例铺满矩形，所以直接按矩形换算就准。
+        const x = Math.round(((ev.clientX - rect.left) / rect.width) * d.width);
+        const y = Math.round(((ev.clientY - rect.top) / rect.height) * d.height);
+        if (x < 0 || y < 0 || x > d.width || y > d.height) return;
+        const r = await post('/api/screen/tap', { x, y });
+        if (!r.ok) screenMsg('点击失败：' + r.error, 'err');
+        screenRefreshFrame(350);
+    }
+
+    async function screenKey(key) {
+        const r = await post('/api/screen/key', { key });
+        if (!r.ok) screenMsg('按键失败：' + r.error, 'err');
+        screenRefreshFrame(450);
+    }
+
+    async function screenSwipe(dir) {
+        const d = screenUI.info;
+        if (!d) return;
+        const cx = Math.round(d.width / 2);
+        const top = Math.round(d.height * 0.35);
+        const bottom = Math.round(d.height * 0.75);
+        let body;
+        if (dir === 'up') {
+            body = { x1: cx, y1: bottom, x2: cx, y2: top, ms: 260 };
+        } else if (dir === 'down') {
+            body = { x1: cx, y1: top, x2: cx, y2: bottom, ms: 260 };
+        } else {
+            body = { x1: 8, y1: Math.round(d.height * 0.5), x2: Math.round(d.width * 0.6), y2: Math.round(d.height * 0.5), ms: 260 };
+        }
+        const r = await post('/api/screen/swipe', body);
+        if (!r.ok) screenMsg('滑动失败：' + r.error, 'err');
+        screenRefreshFrame(450);
+    }
+
+    function bindScreen() {
+        $('btn-screen-live').addEventListener('click', () => screenLive(!screenUI.live));
+        $('btn-screen-refresh').addEventListener('click', async () => {
+            screenLive(false);
+            await loadScreen();
+        });
+        $('btn-screen-wake').addEventListener('click', async () => {
+            const r = await post('/api/screen/wake', {});
+            screenMsg(r.ok ? (r.data.output || '已唤醒') : r.error, r.ok ? '' : 'err');
+            setTimeout(loadScreen, 700);
+            screenRefreshFrame(800);
+        });
+        $('btn-screen-blackout').addEventListener('click', async () => {
+            const on = !(screenUI.info && screenUI.info.blackout);
+            const r = await post('/api/screen/blackout', { enabled: on });
+            if (!r.ok) { screenMsg(r.error, 'err'); return; }
+            screenMsg(r.data.output || '已切换');
+            await loadScreen();
+            // 进出黑屏都会动 Display Power，重新拉一帧才看得到真实状态
+            screenRefreshFrame(600);
+        });
+        $('btn-screen-key-home').addEventListener('click', () => screenKey('home'));
+        $('btn-screen-key-back').addEventListener('click', () => screenKey('back'));
+        $('btn-screen-key-recent').addEventListener('click', () => screenKey('recent'));
+        $('btn-screen-swipe-up').addEventListener('click', () => screenSwipe('up'));
+        $('btn-screen-swipe-down').addEventListener('click', () => screenSwipe('down'));
+        $('btn-screen-swipe-back').addEventListener('click', () => screenSwipe('back'));
+        $('btn-screen-send').addEventListener('click', async () => {
+            const text = $('screen-text').value;
+            const r = await post('/api/screen/text', { text });
+            if (r.ok) {
+                $('screen-text').value = '';
+                screenMsg(r.data.output || '已发送');
+                screenRefreshFrame(450);
+            } else {
+                screenMsg(r.error, 'err');
+            }
+        });
+        $('screen-text').addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                $('btn-screen-send').click();
+            }
+        });
+        $('screen-frame').addEventListener('click', screenTapAt);
     }
 
     async function boot() {

@@ -358,6 +358,22 @@ dbg: n=3 code=0 bytes=851 keys=6 text=ok
 
 顺带把「下发失败」的错误描述统一成带退出码的文本，`backend.error` 每轮采集前清空，不再挂着历史红字。
 
+### v1.12.0：手机画面投屏 + 「黑屏但画面照常」
+
+面板里加了一张卡，直接把手机屏幕画出来，点画面就等于点手机。核心难点不是截屏，是**不想让手机亮着**：
+
+- **截屏**：`screencap -p` 直接出 PNG，原样转发。1080×2400 一帧通常 300–800KB，2fps 在局域网里不挤。没有走「RGBA → Go 里编 JPEG」，那要多解一次 PNG，每帧多几十毫秒，不划算。
+- **连续流**：`GET /api/screen/stream` 用 `multipart/x-mixed-replace`，浏览器 `<img>` 原生支持，面板不用写解码。抓帧只有一个 goroutine，没人看的时候直接不抓，多开浏览器不会 N 倍 CPU。
+- **黑屏保画面**：不是关屏，是**只把背光写 0**。`Display Power` 仍是 ON，SurfaceFlinger 照常合成，`screencap` 拿到真实画面，人眼看是黑的。三个真机坑：
+  1. `Display Power` 一旦是 OFF，截出来全是黑图——进黑屏前必须先 `WAKEUP` + `svc power stayon true`；
+  2. 自动亮度会在几秒内把背光调回来——必须关 `screen_brightness_mode`，并且每 2 秒重写一次 sysfs；
+  3. 进程崩了背光就永久停在 0——所以黑屏前把「原亮度 / 原设置 / stayon」落盘到 `screen_blackout.json`，启动时自愈，收到 SIGTERM 时也还原。
+- **触摸注入**：`input tap / swipe / text / keyevent`。坐标一律物理像素，越界直接拒（点歪一下就可能点到状态栏）。`input text` 用 `%s` 表示空格，引号和控制字符先清掉再拼 `sh -c`。按键只白名单放行 `home/back/recent/wakeup/power/音量…`，不给任意 keycode。
+
+接口：`GET /api/screen`、`GET /api/screen/frame`（单帧 PNG）、`GET /api/screen/stream`（multipart）、`POST /api/screen/tap`（`{"x","y"}`）、`POST /api/screen/swipe`（`{"x1","y1","x2","y2","ms"}`）、`POST /api/screen/text`（`{"text"}`）、`POST /api/screen/key`（`{"key":"home"}`）、`POST /api/screen/blackout`（`{"enabled":true|false}`）、`POST /api/screen/wake`。
+
+一加 8T（Android 11 / APatch）上背光节点是 `/sys/class/backlight/panel0-backlight/brightness`，屏幕 1080×2400；代码按 `/sys/class/backlight/*/brightness` 依次探测，不写死机型。
+
 ### 连接记录与新设备通知
 
 `events.json` 记接入/离开，上限 300 条，面板显示最近 20 条。这里有两个刻意的设计：
@@ -537,7 +553,7 @@ CI 能替掉一部分真机验证，但不是全部。分三层看：
 
 ```
 .github/workflows/ci.yml     四个 job：build-test / e2e-panel / netns-rules / android-smoke
-scripts/e2e-mock.sh          面板接口端到端断言（127 项，mock 模式，本机就能跑）
+scripts/e2e-mock.sh          面板接口端到端断言（143 项，mock 模式，本机就能跑）
 scripts/netns-rules.sh       在 ap/cl 两个命名空间之间真跑限速与封禁，实测速率与丢包
 scripts/android-smoke.sh     把二进制推进模拟器跑起来，导出能力探测与诊断包
 ```
@@ -562,4 +578,4 @@ sudo ./scripts/netns-rules.sh
 
 测法细节：用一对 veth 把两个命名空间连起来，cl 侧网卡 MAC 写成模块里用的那个地址，然后在 ap 侧下与模块**完全相同**的 `htb + u32 police`（下行）和 `ingress + flower src_mac police`（上行），用 curl 下载与裸 socket 上传测实际字节速率；封禁则是建 `HOTSPOT_BLOCK` 链按 MAC DROP，ping 观察丢包从 0% 到 ~100%，删规则后再看恢复。
 
-截至这版的实际状态：`e2e-mock.sh` 27 项在本机全过；`netns-rules.sh` 在本地容器里因为缺 `CAP_NET_ADMIN` 只跑到 SKIP，**没有真跑过**，第一次 CI 结果要以日志为准；`android-smoke` 同样还没跑过。
+截至这版的实际状态：`e2e-mock.sh` 143 项在本机全过；`netns-rules.sh` 在本地容器里因为缺 `CAP_NET_ADMIN` 只跑到 SKIP，**没有真跑过**，第一次 CI 结果要以日志为准；`android-smoke` 同样还没跑过。
