@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -62,7 +61,7 @@ func TestWebhookChannelSend(t *testing.T) {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		_ = decodeBody(r, &body)
 	}))
 	defer srv.Close()
 
@@ -85,7 +84,7 @@ func TestWebhookChannelSend(t *testing.T) {
 func TestWecomChannelSend(t *testing.T) {
 	var body map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		_ = decodeBody(r, &body)
 	}))
 	defer srv.Close()
 

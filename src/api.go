@@ -192,7 +192,7 @@ func (a *API) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Password string `json:"password"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
+	_ = decodeBody(r, &body)
 	password := strings.TrimSpace(body.Password)
 
 	if subtle.ConstantTimeCompare([]byte(password), []byte(a.cfg.PanelPassword)) != 1 {
@@ -328,7 +328,7 @@ func (a *API) handleHotspotStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body HotspotConfig
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeBody(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
 		return
 	}
@@ -392,7 +392,7 @@ func (a *API) handleAutoStop(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Minutes int `json:"minutes"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeBody(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
 		return
 	}
@@ -536,7 +536,7 @@ func (a *API) handleClientAction(w http.ResponseWriter, r *http.Request) {
 			DownKbps int `json:"down_kbps"`
 			UpKbps   int `json:"up_kbps"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		if err := decodeBody(r, &body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
 			return
 		}
@@ -556,7 +556,7 @@ func (a *API) handleClientAction(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Name string `json:"name"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		if err := decodeBody(r, &body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
 			return
 		}
@@ -571,7 +571,7 @@ func (a *API) handleClientAction(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Blocked bool `json:"blocked"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		if err := decodeBody(r, &body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
 			return
 		}
@@ -621,7 +621,7 @@ func (a *API) handleModule(w http.ResponseWriter, r *http.Request) {
 			AutoStart   *bool `json:"auto_start"`
 			PollSeconds *int  `json:"poll_seconds"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		if err := decodeBody(r, &body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
 			return
 		}
@@ -729,7 +729,7 @@ func (a *API) handlePhoneAPN(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			ID int `json:"id"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		if err := decodeBody(r, &body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
 			return
 		}
@@ -769,7 +769,7 @@ func (a *API) handlePhoneAlerts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body PhoneAlerts
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeBody(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
 		return
 	}
@@ -811,7 +811,7 @@ func (a *API) handlePhoneCharge(w http.ResponseWriter, r *http.Request) {
 		ResumeAt       int  `json:"resume_at"`
 		MinIntervalMin int  `json:"min_interval_min"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeBody(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
 		return
 	}
@@ -1147,7 +1147,7 @@ func (a *API) handleRouterIsolation(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Enabled bool `json:"enabled"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeBody(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
 		return
 	}
@@ -1163,7 +1163,7 @@ func (a *API) handleRouterACL(w http.ResponseWriter, r *http.Request) {
 		Mode     string   `json:"mode"`
 		AutoMACs []string `json:"auto_macs"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeBody(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
 		return
 	}
@@ -1186,7 +1186,7 @@ func (a *API) handleRouterAllow(w http.ResponseWriter, r *http.Request) {
 		MAC     string `json:"mac"`
 		Allowed bool   `json:"allowed"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeBody(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
 		return
 	}
@@ -1210,7 +1210,7 @@ func (a *API) handleRouterForward(w http.ResponseWriter, r *http.Request) {
 		ToPort int    `json:"to_port"`
 		Note   string `json:"note"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeBody(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
 		return
 	}
@@ -1234,7 +1234,7 @@ func (a *API) handleRouterDNS(w http.ResponseWriter, r *http.Request) {
 		Enabled bool   `json:"enabled"`
 		Server  string `json:"server"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeBody(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
 		return
 	}
@@ -1249,7 +1249,7 @@ func (a *API) handleRouterNotify(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Enabled bool `json:"enabled"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeBody(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
 		return
 	}
@@ -1264,7 +1264,7 @@ func (a *API) handleRouterTraffic(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		MAC string `json:"mac"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
+	_ = decodeBody(r, &body)
 	if body.MAC != "" && !validMAC(strings.ToLower(body.MAC)) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "MAC 地址格式不正确"})
 		return
@@ -1290,7 +1290,7 @@ func (a *API) handleRouterSchedule(w http.ResponseWriter, r *http.Request) {
 		Days    []int  `json:"days"`
 		Enabled bool   `json:"enabled"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeBody(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
 		return
 	}

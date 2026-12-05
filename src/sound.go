@@ -65,21 +65,35 @@ func NewChimeHub(cfg *Config, dataDir string, mock bool) *ChimeHub {
 
 // ---------------------------------------------------------------- 时间文案
 
-// chimeText 把时刻写成一句中文，例如「现在时间 12 点整」「现在时间 12 点 30 分」。
+// chimeText 把时刻写成一句中文，例如「现在时间 晚上 6 点 46 分」。
+//
+// 一开始只念 1~12 点，结果 18:46 被念成"6 点 46 分"，听的人根本分不清是
+// 早上还是傍晚——报时最基本的要求就是听完知道现在几点。这里补上时段，
+// 并且 12 点/0 点用"中午/午夜"，不带时段反而更自然。
 func chimeText(t time.Time) string {
 	h := t.Hour()
 	prefix := "现在时间"
+	period := "凌晨"
 	switch {
-	case t.Minute() == 0 && t.Second() < 30:
-		if h == 12 {
-			return fmt.Sprintf("%s 中午 12 点整", prefix)
-		}
-		if h == 0 {
-			return fmt.Sprintf("%s 午夜 12 点整", prefix)
-		}
-		return fmt.Sprintf("%s %d 点整", prefix, hour12(h))
+	case h >= 6 && h < 12:
+		period = "上午"
+	case h == 12:
+		period = "中午"
+	case h > 12 && h < 18:
+		period = "下午"
+	case h >= 18:
+		period = "晚上"
 	}
-	return fmt.Sprintf("%s %d 点 %d 分", prefix, hour12(h), t.Minute())
+	switch {
+	case h == 12 && t.Minute() == 0 && t.Second() < 30:
+		return fmt.Sprintf("%s 中午 12 点整", prefix)
+	case h == 0 && t.Minute() == 0 && t.Second() < 30:
+		return fmt.Sprintf("%s 午夜 12 点整", prefix)
+	}
+	if t.Minute() == 0 && t.Second() < 30 {
+		return fmt.Sprintf("%s %s %d 点整", prefix, period, hour12(h))
+	}
+	return fmt.Sprintf("%s %s %d 点 %d 分", prefix, period, hour12(h), t.Minute())
 }
 
 // hour12 把 24 小时制转成口语里的 1~12。

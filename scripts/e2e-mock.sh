@@ -91,6 +91,7 @@ echo "[设备与限速]"
 check "mock 有 3 台设备" "$(curl -s -b "$COOKIE" "$BASE/api/state" | jget 'len(d["clients"])')" "3"
 check "客户端字段永远是数组" "$(curl -s -b "$COOKIE" "$BASE/api/state" | jget 'type(d["clients"]).__name__')" "list"
 check "GET /api/clients 就是列表" "$(curl -s -b "$COOKIE" "$BASE/api/clients" | jget 'len(d["clients"])')" "3"
+check "空 POST 按 {} 处理（不再 400 请求体解析失败）" "$(code 200 -b "$COOKIE" -X POST "$BASE/api/sound/test")" "200"
 check "/api/clients 拒绝 POST" "$(code 405 -b "$COOKIE" -X POST -d '{}' "$BASE/api/clients")" "405"
 check "热点 SSID 有兜底" "$(curl -s -b "$COOKIE" "$BASE/api/state" | jget 'bool(d["hotspot"]["ssid"] or d["hotspot"]["sys"]["ssid"])')" "True"
 curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' \

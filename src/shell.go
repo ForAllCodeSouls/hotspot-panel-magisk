@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"strings"
@@ -129,4 +132,20 @@ func fileExists(path string) bool {
 // shellQuote 给要拼进 sh -c 的参数加单引号。
 func shellQuote(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", `'"'"'`) + "'"
+}
+
+// decodeBody 解 JSON 请求体，空体按 {} 处理。
+//
+// 原来每个 POST 都是 decodeBody(r, &v)，curl 一发空 POST
+// 就 EOF，接口回 400"请求体解析失败"。可 /api/hotspot/start 这类接口本来
+// 一个参数都没有，空 POST 才是最自然的用法，第一下就撞墙实在没道理。
+func decodeBody(r *http.Request, v any) error {
+	if r.Body == nil {
+		return nil
+	}
+	err := json.NewDecoder(r.Body).Decode(v)
+	if err == io.EOF {
+		return nil
+	}
+	return err
 }
