@@ -792,6 +792,23 @@ func resetHooksCmds() []string {
 	return cmds
 }
 
+// warnNoIface 是"热点没开、接口未知"时的软提示。
+// 配置照常落盘（开热点后会自动下发），所以不该回 ok:false——
+// 用户会以为没保存，然后反复点，最后看到配置里明明已经打开了。
+const warnNoIface = "热点没开，策略已保存，开热点后自动生效"
+
+// softError 表示"设置成功了，但有一条不影响结果的提示"。
+type softError struct{ msg string }
+
+func (e softError) Error() string { return e.msg }
+
+func isSoft(err error) (string, bool) {
+	if se, ok := err.(softError); ok {
+		return se.msg, true
+	}
+	return "", false
+}
+
 // applyRouterPolicy 把白/黑名单、客户端隔离、端口转发、DNS 劫持全部重建。
 // 全部是「先清后建」，所以调用方不需要关心旧规则长什么样。
 func (s *Service) applyRouterPolicy() []string {
@@ -803,7 +820,7 @@ func (s *Service) applyRouterPolicy() []string {
 
 	if !validIface(iface) {
 		if p.ACLMode != "off" || p.Isolation || len(p.Forwards) > 0 || p.DNS.Enabled {
-			return []string{"未识别热点接口，策略未下发"}
+			return []string{warnNoIface}
 		}
 		return nil
 	}
@@ -948,9 +965,20 @@ func (s *Service) SetRouter(p RouterPolicy) error {
 	s.cfg.SetRouter(p)
 	errs := s.applyRouterPolicy()
 	s.invalidateSnapshot()
-	if len(errs) > 0 {
-		s.SetErr(strings.Join(errs, "; "))
-		return fmt.Errorf("%s", strings.Join(errs, "; "))
+	var soft, hard []string
+	for _, e := range errs {
+		if e == warnNoIface {
+			soft = append(soft, e)
+			continue
+		}
+		hard = append(hard, e)
+	}
+	if len(hard) > 0 {
+		s.SetErr(strings.Join(hard, "; "))
+		return fmt.Errorf("%s", strings.Join(hard, "; "))
+	}
+	if len(soft) > 0 {
+		return softError{strings.Join(soft, "; ")}
 	}
 	return nil
 }

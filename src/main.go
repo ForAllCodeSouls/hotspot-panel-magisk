@@ -16,7 +16,7 @@ import (
 	_ "time/tzdata" // 内嵌时区库：安卓 root 进程一般没有 /usr/share/zoneinfo
 )
 
-const Version = "1.19.32"
+const Version = "1.19.33"
 
 // DataDir 由 -data 参数决定，模块 API 需要读取日志与配置路径。
 var DataDir = "/data/adb/hotspot-panel"

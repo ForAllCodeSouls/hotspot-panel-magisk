@@ -584,6 +584,12 @@ func (a *API) handleClientAction(w http.ResponseWriter, r *http.Request) {
 
 func replyResult(w http.ResponseWriter, output string, err error) {
 	if err != nil {
+		// 软提示：设置已经生效，只是提醒一句（比如热点没开、策略等开热点再下发）。
+		// 以前这里统一回 ok:false，用户以为没保存，反复点同一颗按钮。
+		if msg, soft := isSoft(err); soft {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": output, "warning": msg})
+			return
+		}
 		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": err.Error(), "output": output})
 		return
 	}

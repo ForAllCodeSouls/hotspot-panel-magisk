@@ -913,11 +913,28 @@ func nextRuleID(used map[int]bool) int {
 func (h *SceneHub) UpsertRule(r SceneRule, remove bool) (SceneConfig, error) {
 	sc := h.cfg.SceneCopy()
 	if remove {
-		out := sc.Schedules[:0]
+		// 按 ID 删；没带 ID 时退回"名字 + 时间段"匹配，方便 curl 和 App 用。
+		// 一条都没删掉必须报错：以前这里直接返回 nil，接口回"规则已删除"、
+		// 配置里那条规则还在，看着像删除失效。
+		out := make([]SceneRule, 0, len(sc.Schedules))
+		removed := false
 		for _, x := range sc.Schedules {
-			if x.ID != r.ID {
-				out = append(out, x)
+			match := false
+			if r.ID != 0 {
+				match = x.ID == r.ID
+			} else if r.Name != "" {
+				match = x.Name == r.Name &&
+					(r.From == "" || x.From == r.From) &&
+					(r.To == "" || x.To == r.To)
 			}
+			if match {
+				removed = true
+				continue
+			}
+			out = append(out, x)
+		}
+		if !removed {
+			return sc, fmt.Errorf("没找到要删的规则：id=%d name=%q", r.ID, r.Name)
 		}
 		sc.Schedules = out
 	} else {

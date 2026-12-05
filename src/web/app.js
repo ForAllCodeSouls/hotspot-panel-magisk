@@ -133,18 +133,36 @@
             error.payload = data;
             throw error;
         }
+        // 后端偶尔回的是"软提示"：操作成功，但有一句要告诉用户的话
+        // （比如热点没开，策略先存着）。没有 output 时就用它当提示语。
+        if (data && data.warning && !data.output) data.output = data.warning;
         return data;
     }
 
     // post 是 api 的"不抛异常"包装：路由器这类开关动作失败时要在 toast 里报出来，
     // 而不是把整个渲染流程打断。
+    // 返回值和 data 平铺在一起：r.ok 判成败，r.output / r.scene 这些直接可取，
+    // r.data 也保留（老代码 res.data.channels 那种写法不用改）。
+    // 之前只回 {ok,data}，页面上那些 `r.output` 全是 undefined，
+    // 连"保存失败"也会弹成"已保存"。
     async function post(path, body) {
         try {
             const data = await api(path, { method: 'POST', body: JSON.stringify(body || {}) });
-            return { ok: true, data };
+            return Object.assign({ ok: true, data }, data);
         } catch (err) {
-            return { ok: false, error: err.message };
+            const payload = err.payload || {};
+            return Object.assign({ data: payload }, payload, {
+                ok: false,
+                error: err.message || payload.error || '操作失败',
+            });
         }
+    }
+
+    // 少数"保存/切换"函数是 try/catch 写法，要抛出去才能进 catch。
+    async function postMust(path, body) {
+        const r = await post(path, body);
+        if (!r.ok) throw new Error(r.error || '操作失败');
+        return r;
     }
 
     // ------------------------------------------------------------ tabs
@@ -3048,26 +3066,27 @@
             toast('warn', '开始和结束时间都要填', '格式 HH:MM，比如 08:00');
             return;
         }
-        try {
-            const r = await post('/api/scene/rule', body);
-            clearRuleForm();
-            toast('ok', r.output || '已保存');
-            if (r.scene) renderScene(r.scene);
-        } catch (err) {
-            $('rule-msg').textContent = String(err.message || err);
+        const r = await post('/api/scene/rule', body);
+        if (!r.ok) {
+            $('rule-msg').textContent = String(r.error || '保存失败');
+            toast('err', '规则没保存上', r.error);
+            return;
         }
+        clearRuleForm();
+        toast('ok', r.data.output || '已保存');
+        if (r.data.scene) renderScene(r.data.scene);
     }
 
     async function deleteRule(id) {
         if (!window.confirm(`删除规则 #${id}？`)) return;
-        try {
-            const r = await post('/api/scene/rule', { id, delete: true });
-            toast('ok', r.output || '已删除');
-            if (r.scene) renderScene(r.scene);
-            if (sceneState.editingId === id) clearRuleForm();
-        } catch (err) {
-            toast('bad', '删除失败', String(err.message || err));
+        const r = await post('/api/scene/rule', { id, delete: true });
+        if (!r.ok) {
+            toast('err', '删除失败', r.error);
+            return;
         }
+        toast('ok', r.data.output || '已删除');
+        if (r.data.scene) renderScene(r.data.scene);
+        if (sceneState.editingId === id) clearRuleForm();
     }
 
     function collectScene() {
@@ -3111,7 +3130,7 @@
 
     async function saveScene() {
         try {
-            const r = await post('/api/scene', collectScene());
+            const r = await postMust('/api/scene', collectScene());
             toast('ok', r.output || '场景配置已保存');
             if (r.scene) renderScene(r.scene);
         } catch (err) {
@@ -3160,7 +3179,7 @@
 
     async function runSceneOnce() {
         try {
-            const r = await post('/api/scene/run', { force: true });
+            const r = await postMust('/api/scene/run', { force: true });
             $('scene-run-msg').textContent = '已跑一轮';
             if (r.scene) renderScene(r.scene);
         } catch (err) {
@@ -3223,7 +3242,7 @@
 
     async function savePower() {
         try {
-            const r = await post('/api/power', collectPower());
+            const r = await postMust('/api/power', collectPower());
             toast('ok', r.output || '已保存');
             if (r.power) renderPower(r.power);
         } catch (err) {
@@ -3234,7 +3253,7 @@
     async function applyPowerProfile() {
         const profile = $('power-profile').value;
         try {
-            const r = await post('/api/power/profile', { profile });
+            const r = await postMust('/api/power/profile', { profile });
             toast('ok', r.output || '已切换');
             if (r.power) renderPower(r.power);
         } catch (err) {
@@ -3244,7 +3263,7 @@
 
     async function restorePower() {
         try {
-            const r = await post('/api/power/restore', {});
+            const r = await postMust('/api/power/restore', {});
             toast('ok', r.output || '已还原');
             if (r.power) renderPower(r.power);
         } catch (err) {
