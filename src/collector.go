@@ -235,3 +235,25 @@ func (c *Collector) CollectHotspot(iface, ifaceIP string, clientCount int) Hotsp
 	}
 	return hot
 }
+
+// quickHotspotActive 用最便宜的方式判断热点开没开：热点接口上有没有 IPv4 地址。
+//
+// 不用 dumpsys wifi（一次 12 秒、还带一堆解析歧义）。安卓开热点时会把
+// 192.168.43.1 这类地址配到 wlan1/ap0 上，关了就没了，读一个文件就够。
+func (c *Collector) quickHotspotActive() (bool, bool) {
+	out := runText(`ip -o -4 addr show 2>/dev/null | grep -E "wlan[0-9]|ap[0-9]|softap"`, 6*time.Second)
+	if strings.TrimSpace(out) == "" {
+		// 命令本身失败（老 ROM 没有 ip）就别下结论
+		if runCmd("command -v ip", 4*time.Second).Code != 0 {
+			return false, false
+		}
+		return false, true
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, "192.168.43.") || strings.Contains(line, "192.168.42.") ||
+			strings.Contains(line, "192.168.44.") || strings.Contains(line, "192.168.49.") {
+			return true, true
+		}
+	}
+	return false, true
+}

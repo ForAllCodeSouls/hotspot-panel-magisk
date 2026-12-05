@@ -1903,3 +1903,196 @@ canvas {
     from { opacity: 1; }
     to { opacity: 0; }
 }
+
+/* ---------------------------------------------------------------- 自动场景 */
+
+.scene-decision {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 12px 14px;
+    margin-bottom: 14px;
+    border-radius: 10px;
+    background: rgba(120, 200, 255, 0.06);
+    border: 1px solid rgba(120, 200, 255, 0.18);
+}
+
+.decision-main {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+
+.decision-main b {
+    font-size: 15px;
+}
+
+.decision-main span {
+    color: var(--dim, #8b95a5);
+    font-size: 13px;
+}
+
+.decision-votes {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    font-size: 12px;
+    color: var(--dim, #8b95a5);
+}
+
+.decision-votes .vote {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.rule-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-bottom: 10px;
+}
+
+.rule-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 10px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.04);
+    font-size: 13px;
+}
+
+.rule-item.on {
+    border-left: 3px solid #4ade80;
+}
+
+.rule-item .rule-name {
+    font-weight: 600;
+}
+
+.rule-item .rule-when {
+    color: var(--dim, #8b95a5);
+    font-size: 12px;
+}
+
+.rule-item .rule-spacer {
+    flex: 1;
+}
+
+.rule-item button {
+    padding: 3px 9px;
+    font-size: 12px;
+}
+
+.rule-edit {
+    border-top: 1px dashed rgba(255, 255, 255, 0.12);
+    padding-top: 10px;
+}
+
+.day-picker {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.day-picker label {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    font-size: 12px;
+}
+
+.scene-action-log {
+    margin-top: 10px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    white-space: pre-wrap;
+    max-height: 180px;
+    overflow: auto;
+}
+
+/* ---------------------------------------------------------------- 省电 */
+
+.cpu-policy {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin: 10px 0;
+    font-size: 12px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.cpu-policy .pol {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+}
+
+.cpu-policy .pol b {
+    min-width: 78px;
+}
+
+.cpu-policy .pol .cap {
+    color: var(--dim, #8b95a5);
+}
+
+.drain-summary {
+    font-size: 13px;
+    line-height: 1.7;
+    margin: 8px 0;
+}
+
+.drain-list {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    margin: 8px 0;
+    font-size: 12px;
+}
+
+.drain-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    background: rgba(255, 255, 255, 0.03);
+}
+
+.drain-row .d-label {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.drain-row .d-bar {
+    width: 70px;
+    height: 5px;
+    border-radius: 3px;
+    background: rgba(255, 255, 255, 0.1);
+    overflow: hidden;
+}
+
+.drain-row .d-bar i {
+    display: block;
+    height: 100%;
+    background: #ff8a5c;
+}
+
+.drain-row .d-mah {
+    min-width: 66px;
+    text-align: right;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.drain-notes {
+    font-size: 12px;
+    line-height: 1.75;
+    color: var(--dim, #8b95a5);
+    margin-top: 8px;
+}
+
+.drain-notes p {
+    margin: 0 0 5px;
+}

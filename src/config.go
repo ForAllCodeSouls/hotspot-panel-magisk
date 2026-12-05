@@ -78,6 +78,8 @@ type Config struct {
 	SmartCharge   SmartCharge          `json:"smart_charge"`
 	Router        RouterPolicy         `json:"router"`
 	Chime         ChimeConfig          `json:"chime"`
+	Scene         SceneConfig          `json:"scene"`
+	Power         PowerConfig          `json:"power"`
 	APNOriginal   *APNBackup           `json:"apn_original,omitempty"`
 	Version       string               `json:"version"`
 
@@ -124,6 +126,8 @@ func newDefaultConfig(path string) *Config {
 		Router:      RouterPolicy{ACLMode: "off", NotifyJoin: true, Allowed: []string{}},
 
 		Chime:   ChimeConfig{Enabled: true, OnHour: true, OnHalf: false, QuietFrom: 23, QuietTo: 7, SpeakTime: true, Tick: true},
+		Scene:   SceneConfig{Boot: BootRule{Enabled: true, DelaySec: 25}, ManualHoldMin: 15, SpeakOn: true, SpeakOff: true, Geo: GeoFence{RadiusM: 50, HysteresisM: 30, Mode: geoHome, MaxAgeMin: 10, AutoEnable: true}, WiFi: WiFiTrigger{Mode: modeOn}},
+		Power:   PowerConfig{Enabled: false, Profile: profileBalanced, AutoSaverBelow: 20, AutoRestoreAbove: 30, TempLimitC: 42, KeepForClients: true},
 		Version: Version,
 		path:    path,
 	}
@@ -245,6 +249,47 @@ func LoadConfig(path string) *Config {
 	}
 	if !c.Chime.OnHour && !c.Chime.OnHalf {
 		c.Chime.OnHour = true
+	}
+	// 场景段：老配置读出来是零值，这里补齐到"安全默认"——一条规则都不开，
+	// 开机自启保持原来的 AutoStart 语义，别因为升级就把用户的热点行为改了。
+	if c.Scene.ManualHoldMin < 0 || c.Scene.ManualHoldMin > 720 {
+		c.Scene.ManualHoldMin = 15
+	}
+	if c.Scene.Geo.RadiusM == 0 {
+		c.Scene.Geo.RadiusM = 50
+	}
+	if c.Scene.Geo.HysteresisM == 0 {
+		c.Scene.Geo.HysteresisM = 30
+	}
+	if c.Scene.Geo.Mode == "" {
+		c.Scene.Geo.Mode = geoHome
+	}
+	if c.Scene.Geo.MaxAgeMin == 0 {
+		c.Scene.Geo.MaxAgeMin = 10
+	}
+	if c.Scene.WiFi.Mode == "" {
+		c.Scene.WiFi.Mode = modeOn
+	}
+	if c.Scene.Boot.DelaySec < 0 {
+		c.Scene.Boot.DelaySec = 25
+	}
+	if n, err := normalizeScene(c.Scene); err == nil {
+		c.Scene = n
+	} else {
+		// 规则里有坏数据就只丢掉规则，别让整个场景段起不来
+		c.Scene.Schedules = nil
+	}
+	if c.Power.Profile == "" {
+		c.Power.Profile = profileBalanced
+	}
+	if c.Power.AutoSaverBelow <= 0 || c.Power.AutoSaverBelow > 100 {
+		c.Power.AutoSaverBelow = 20
+	}
+	if c.Power.AutoRestoreAbove <= c.Power.AutoSaverBelow || c.Power.AutoRestoreAbove > 100 {
+		c.Power.AutoRestoreAbove = c.Power.AutoSaverBelow + 10
+	}
+	if c.Power.TempLimitC < 0 || c.Power.TempLimitC > 80 {
+		c.Power.TempLimitC = 42
 	}
 	c.Version = Version
 	_ = c.Save()
@@ -462,6 +507,56 @@ func (c *Config) SetSmartCharge(sc SmartCharge) {
 	c.SmartCharge = sc
 	c.mu.Unlock()
 	_ = c.Save()
+}
+
+// SceneCopy 返回场景配置的深拷贝（Schedules 是切片，必须复制）。
+func (c *Config) SceneCopy() SceneConfig {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := c.Scene
+	out.Schedules = make([]SceneRule, len(c.Scene.Schedules))
+	for i, r := range c.Scene.Schedules {
+		out.Schedules[i] = r
+		out.Schedules[i].Days = append([]int(nil), r.Days...)
+	}
+	out.WiFi.SSIDs = append([]string(nil), c.Scene.WiFi.SSIDs...)
+	return out
+}
+
+func (c *Config) SetScene(sc SceneConfig) {
+	c.mu.Lock()
+	c.Scene = sc
+	c.mu.Unlock()
+	_ = c.Save()
+}
+
+// PowerCopy 返回省电配置。
+func (c *Config) PowerCopy() PowerConfig {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.Power
+}
+
+func (c *Config) SetPower(p PowerConfig) {
+	c.mu.Lock()
+	c.Power = p
+	c.mu.Unlock()
+	_ = c.Save()
+}
+
+// SetPowerProfile 只改当前档位（自动省电切档时用），不碰 Enabled。
+func (c *Config) SetPowerProfile(profile string) error {
+	c.mu.Lock()
+	c.Power.Profile = profile
+	c.mu.Unlock()
+	return c.Save()
+}
+
+// HotspotCopy 返回热点参数副本。
+func (c *Config) HotspotCopy() HotspotConfig {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.Hotspot
 }
 
 func (c *Config) ChimeCopy() ChimeConfig {

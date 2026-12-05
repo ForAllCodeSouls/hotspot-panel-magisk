@@ -357,6 +357,71 @@ check "测试结果带逐条状态" "$(curl -s -b "$COOKIE" -X POST -d '{}' "$BA
 NPOST '{"channels":[{"type":"system","enabled":true}]}' > /dev/null
 
 echo
+echo "[自动场景]"
+SC() { curl -s -b "$COOKIE" "$BASE/api/scene"; }
+SCPOST() { curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d "$1" "$BASE/api/scene" > /dev/null; }
+check "读场景状态" "$(code 200 -b "$COOKIE" "$BASE/api/scene")" "200"
+check "场景带 config" "$(SC | jget 'bool(d["scene"]["config"])')" "True"
+check "默认没有定时规则" "$(SC | jget 'len(d["scene"]["config"]["schedules"])')" "0"
+check "场景带决策字段" "$(SC | jget 'd["scene"]["decision"]["desired"]')" "None"
+check "默认开机自启延迟 25s" "$(SC | jget 'd["scene"]["config"]["boot"]["delay_sec"]')" "25"
+check "mock 能读到定位" "$(SC | jget 'd["scene"]["location"]["ok"]')" "True"
+check "mock 能读到 WiFi SSID" "$(SC | jget 'd["scene"]["wifi"]["ssid"]')" "lilikuaihuijia"
+SR() { curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d "$1" "$BASE/api/scene/rule"; }
+check "加一条开启规则" "$(SR '{"name":"回家","from":"08:00","to":"22:00","mode":"on","days":[],"enabled":true}' | jget 'len(d["schedules"])')" "1"
+check "规则拿到 ID" "$(SC | jget 'd["scene"]["config"]["schedules"][0]["id"]')" "1"
+check "规则名被保留" "$(SC | jget 'd["scene"]["config"]["schedules"][0]["name"]')" "回家"
+check "非法动作被拒" "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"from":"08:00","to":"09:00","mode":"maybe"}' "$BASE/api/scene/rule")" "400"
+check "时间格式错被拒" "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"from":"8点","to":"09:00","mode":"on"}' "$BASE/api/scene/rule")" "400"
+check "起止相同被拒" "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"from":"08:00","to":"08:00","mode":"on"}' "$BASE/api/scene/rule")" "400"
+check "规则列表带下次切换时间" "$(SC | jget 'd["scene"]["rules"][0]["next"] is not None')" "True"
+check "删掉规则" "$(SR '{"id":1,"delete":true}' | jget 'len(d["schedules"])')" "0"
+check "围栏启用但没中心点被拒" "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"schedules":[],"geo":{"enabled":true,"radius_m":50}}' "$BASE/api/scene")" "400"
+check "半径越界被拒" "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"schedules":[],"geo":{"enabled":true,"lat":22.9,"lon":113.9,"radius_m":9999}}' "$BASE/api/scene")" "400"
+check "保存合法场景配置" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"schedules":[{"name":"全天开","from":"00:00","to":"23:59","mode":"on"}],"geo":{"enabled":true,"lat":22.9786,"lon":113.9818,"radius_m":50,"hysteresis_m":30,"mode":"home","max_age_min":10,"auto_enable":true,"speak":true,"label":"家"},"wifi":{"enabled":true,"ssids":["lilikuaihuijia"],"mode":"on","delay_sec":0,"speak":true},"boot":{"enabled":false,"delay_sec":25,"speak":false},"enforce_on_window":false,"manual_hold_min":15,"speak_on":true,"speak_off":true}' "$BASE/api/scene")" "200"
+check "围栏半径落盘" "$(SC | jget 'd["scene"]["config"]["geo"]["radius_m"]')" "50"
+check "WiFi SSID 落盘" "$(SC | jget 'd["scene"]["config"]["wifi"]["ssids"][0]')" "lilikuaihuijia"
+check "围栏算得出距离" "$(SC | jget 'd["scene"]["distance"] >= 0')" "True"
+check "决策给出结论" "$(SC | jget 'd["scene"]["decision"]["desired"]')" "True"
+check "决策带理由" "$(SC | jget 'len(d["scene"]["decision"]["why"]) > 0')" "True"
+check "决策带选票" "$(SC | jget 'len(d["scene"]["decision"]["votes"]) >= 2')" "True"
+check "上报坐标可用" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"lat":22.9786,"lon":113.9818,"acc":8,"use_as_center":true}' "$BASE/api/scene/loc")" "200"
+check "非法坐标被拒" "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"lat":999,"lon":1}' "$BASE/api/scene/loc")" "400"
+check "读定位接口" "$(code 200 -b "$COOKIE" "$BASE/api/scene/loc")" "200"
+check "手动跑一轮" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"force":true}' "$BASE/api/scene/run")" "200"
+curl -s -b "$COOKIE" -X POST -d '{}' "$BASE/api/hotspot/stop" > /dev/null 2>&1 || true
+SCPOST '{"schedules":[{"name":"全天开","from":"00:00","to":"23:59","mode":"on"}],"geo":{"enabled":false,"radius_m":50},"wifi":{"enabled":false},"boot":{"enabled":false},"manual_hold_min":0}'
+curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"force":true}' "$BASE/api/scene/run" > /dev/null
+check "动作日志有记录" "$(SC | jget 'len(d["scene"]["actions"]) > 0')" "True"
+check "动作记录带规则名" "$(SC | jget 'd["scene"]["actions"][-1]["rule"]')" "场景"
+SCPOST '{"schedules":[],"geo":{"enabled":false,"radius_m":50},"wifi":{"enabled":false},"boot":{"enabled":false},"manual_hold_min":15}'
+
+echo
+echo "[省电与耗电]"
+PW() { curl -s -b "$COOKIE" "$BASE/api/power"; }
+check "读性能状态" "$(code 200 -b "$COOKIE" "$BASE/api/power")" "200"
+check "mock 有三簇" "$(PW | jget 'len(d["power"]["policies"])')" "3"
+check "默认档位是均衡" "$(PW | jget 'd["power"]["config"]["profile"]')" "balanced"
+check "默认没动过频率" "$(PW | jget 'd["power"]["applied"]')" ""
+check "切到省电档" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"profile":"saver"}' "$BASE/api/power/profile")" "200"
+check "省电档被记住" "$(PW | jget 'd["power"]["applied"]')" "saver"
+check "省电档百分比 62" "$(PW | jget '[x for x in d["power"]["policies"] if x["cpus"]=="7"][0]["percent"]')" "62"
+check "非法档位被拒" "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"profile":"turbo"}' "$BASE/api/power/profile")" "400"
+curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"profile":"perf"}' "$BASE/api/power/profile" > /dev/null
+check "满频档上限是 100%" "$(PW | jget '[x for x in d["power"]["policies"] if x["cpus"]=="7"][0]["percent"]')" "100"
+check "还原基线接口可用" "$(code 200 -b "$COOKIE" -X POST -d '{}' "$BASE/api/power/restore")" "200"
+check "还原后无干预档" "$(PW | jget 'd["power"]["applied"]')" ""
+check "省电阈值越界被拒" "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"enabled":true,"profile":"balanced","auto_saver_below":0,"auto_restore_above":30}' "$BASE/api/power")" "400"
+check "恢复阈值不超过省电阈值被拒" "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"enabled":true,"profile":"balanced","auto_saver_below":30,"auto_restore_above":20}' "$BASE/api/power")" "400"
+check "保存省电配置" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"enabled":true,"profile":"balanced","auto_saver_below":20,"auto_restore_above":30,"temp_limit_c":42,"keep_for_clients":true}' "$BASE/api/power")" "200"
+check "省电开关落盘" "$(PW | jget 'd["power"]["config"]["enabled"]')" "True"
+check "耗电诊断可用" "$(code 200 -b "$COOKIE" "$BASE/api/power/drain")" "200"
+check "耗电诊断有结论" "$(curl -s -b "$COOKIE" "$BASE/api/power/drain" | jget 'len(d["drain"]["notes"]) > 0')" "True"
+check "耗电条目带头部" "$(curl -s -b "$COOKIE" "$BASE/api/power/drain" | jget 'd["drain"]["items"][0]["label"]')" "Uid 0（root / 热点转发）"
+check "耗电条目带占比" "$(curl -s -b "$COOKIE" "$BASE/api/power/drain" | jget 'd["drain"]["items"][0]["share"] > 0')" "True"
+check "强制刷新可用" "$(code 200 -b "$COOKIE" "$BASE/api/power/drain?force=1")" "200"
+
+echo
 echo "[进程存活]"
 if kill -0 "$PID" 2>/dev/null; then ok "全部请求后进程仍存活"; else bad "进程已退出"; fi
 

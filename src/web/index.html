@@ -284,6 +284,171 @@
             </div>
         </article>
 
+
+        <article class="card span-12" id="scene-card">
+            <div class="card-head">
+                <div class="card-title">自动场景 · 定时 / 定位 / WiFi</div>
+                <span class="card-note" id="scene-note">—</span>
+            </div>
+
+            <div class="scene-decision" id="scene-decision">
+                <div class="decision-main"><b id="scene-now">—</b><span id="scene-now-why">—</span></div>
+                <div class="decision-votes" id="scene-votes"></div>
+            </div>
+
+            <div class="phone-grid">
+                <div class="phone-block">
+                    <div class="phone-block-title">定时开关热点</div>
+                    <div id="scene-rules" class="rule-list"></div>
+                    <div class="rule-edit">
+                        <div class="row">
+                            <div class="field"><label>名称</label><input id="rule-name" placeholder="回家"></div>
+                            <div class="field"><label>开始</label><input id="rule-from" placeholder="08:00"></div>
+                            <div class="field"><label>结束</label><input id="rule-to" placeholder="22:00"></div>
+                        </div>
+                        <div class="row">
+                            <div class="field"><label>动作</label>
+                                <select id="rule-mode">
+                                    <option value="on">开热点</option>
+                                    <option value="off">关热点</option>
+                                </select>
+                            </div>
+                            <div class="field grow"><label>星期（不选=每天）</label>
+                                <div class="day-picker" id="rule-days">
+                                    <label><input type="checkbox" value="1">一</label>
+                                    <label><input type="checkbox" value="2">二</label>
+                                    <label><input type="checkbox" value="3">三</label>
+                                    <label><input type="checkbox" value="4">四</label>
+                                    <label><input type="checkbox" value="5">五</label>
+                                    <label><input type="checkbox" value="6">六</label>
+                                    <label><input type="checkbox" value="0">日</label>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="row">
+                            <label class="check-row"><input type="checkbox" id="rule-speak" checked><span>切换时播报</span></label>
+                            <button class="btn" id="btn-rule-save">添加规则</button>
+                            <button class="btn btn-ghost" id="btn-rule-cancel" hidden>取消编辑</button>
+                        </div>
+                        <div class="dim" id="rule-msg">—</div>
+                    </div>
+                </div>
+
+                <div class="phone-block">
+                    <div class="phone-block-title">定位围栏 <span class="dim" id="geo-state">—</span></div>
+                    <label class="check-row"><input type="checkbox" id="geo-enabled"><span>按位置自动开关热点</span></label>
+                    <div class="row">
+                        <div class="field"><label>中心纬度</label><input id="geo-lat" placeholder="22.9786"></div>
+                        <div class="field"><label>中心经度</label><input id="geo-lon" placeholder="113.9818"></div>
+                        <button class="btn" id="btn-geo-here">用当前位置</button>
+                    </div>
+                    <div class="row">
+                        <div class="field"><label>半径（米）</label><input id="geo-radius" type="number" min="5" max="5000"></div>
+                        <div class="field"><label>回差（米）</label><input id="geo-hyst" type="number" min="0" max="1000"></div>
+                        <div class="field"><label>定位过期（分钟）</label><input id="geo-age" type="number" min="1" max="720"></div>
+                    </div>
+                    <div class="row">
+                        <div class="field"><label>语义</label>
+                            <select id="geo-mode">
+                                <option value="home">围栏内开、出去关（家）</option>
+                                <option value="away">围栏内关、出去开（公司）</option>
+                            </select>
+                        </div>
+                        <div class="field grow"><label>标签</label><input id="geo-label" placeholder="家"></div>
+                    </div>
+                    <div class="row">
+                        <label class="check-row"><input type="checkbox" id="geo-auto"><span>定位关着时自动打开</span></label>
+                        <label class="check-row"><input type="checkbox" id="geo-speak" checked><span>播报</span></label>
+                        <button class="btn" id="btn-geo-save">保存</button>
+                    </div>
+                    <div class="dim" id="geo-note">—</div>
+                </div>
+
+                <div class="phone-block">
+                    <div class="phone-block-title">连上 WiFi 就开热点</div>
+                    <label class="check-row"><input type="checkbox" id="wifit-enabled"><span>连到下面这些 WiFi 时自动开热点</span></label>
+                    <div class="row">
+                        <div class="field grow"><label>SSID（逗号分隔）</label><input id="wifit-ssids" placeholder="lilikuaihuijia, home-2.4g"></div>
+                    </div>
+                    <div class="row">
+                        <div class="field"><label>延迟（秒）</label><input id="wifit-delay" type="number" min="0" max="600"></div>
+                        <label class="check-row"><input type="checkbox" id="wifit-speak" checked><span>播报</span></label>
+                        <button class="btn" id="btn-wifit-save">保存</button>
+                    </div>
+                    <div class="dim" id="wifit-note">—</div>
+                </div>
+
+                <div class="phone-block">
+                    <div class="phone-block-title">开机与总开关</div>
+                    <label class="check-row"><input type="checkbox" id="boot-enabled"><span>开机后自动开热点</span></label>
+                    <div class="row">
+                        <div class="field"><label>开机后等（秒）</label><input id="boot-delay" type="number" min="0" max="600"></div>
+                        <label class="check-row"><input type="checkbox" id="boot-speak"><span>播报</span></label>
+                    </div>
+                    <label class="check-row"><input type="checkbox" id="scene-enforce"><span>不在任何「开启」时段内时自动关（出门模式）</span></label>
+                    <div class="row">
+                        <div class="field"><label>手动操作冷却（分钟）</label><input id="scene-hold" type="number" min="0" max="720"></div>
+                        <label class="check-row"><input type="checkbox" id="scene-speakon" checked><span>开播报</span></label>
+                        <label class="check-row"><input type="checkbox" id="scene-speakoff" checked><span>关播报</span></label>
+                        <button class="btn" id="btn-scene-save">保存</button>
+                    </div>
+                    <div class="row">
+                        <button class="btn btn-ghost" id="btn-scene-run">立刻按规则跑一次</button>
+                        <span class="dim" id="scene-run-msg">—</span>
+                    </div>
+                </div>
+            </div>
+            <div class="dim scene-action-log" id="scene-log">—</div>
+        </article>
+
+        <article class="card span-12" id="power-card">
+            <div class="card-head">
+                <div class="card-title">省电与耗电诊断</div>
+                <span class="card-note" id="power-note">—</span>
+            </div>
+            <div class="phone-grid">
+                <div class="phone-block">
+                    <div class="phone-block-title">CPU 频率上限 <span class="dim" id="power-applied">—</span></div>
+                    <label class="check-row"><input type="checkbox" id="power-enabled"><span>按电量/温度自动调档</span></label>
+                    <div class="row">
+                        <div class="field"><label>手动切档</label>
+                            <select id="power-profile">
+                                <option value="perf">性能（满频）</option>
+                                <option value="balanced">均衡（88%）</option>
+                                <option value="saver">省电（62%）</option>
+                                <option value="ultra">极省（42%）</option>
+                            </select>
+                        </div>
+                        <button class="btn" id="btn-power-apply">立即应用</button>
+                        <button class="btn btn-ghost" id="btn-power-restore">还原基线</button>
+                    </div>
+                    <div class="row">
+                        <div class="field"><label>低于（%）</label><input id="power-saver" type="number" min="1" max="100"></div>
+                        <div class="field"><label>高于（%）回均衡</label><input id="power-restore" type="number" min="1" max="100"></div>
+                        <div class="field"><label>温度到（℃）降档</label><input id="power-temp" type="number" min="0" max="80"></div>
+                    </div>
+                    <div class="row">
+                        <label class="check-row"><input type="checkbox" id="power-keep"><span>有客户端在线时不进极省档</span></label>
+                        <button class="btn" id="btn-power-save">保存</button>
+                    </div>
+                    <div class="cpu-policy" id="power-policies"></div>
+                    <div class="dim" id="power-msg">—</div>
+                </div>
+
+                <div class="phone-block">
+                    <div class="phone-block-title">到底什么在耗电 <span class="dim" id="drain-at">—</span></div>
+                    <div class="row">
+                        <button class="btn" id="btn-drain-load">读取电量统计</button>
+                        <button class="btn btn-ghost" id="btn-drain-force">强制刷新</button>
+                        <span class="dim" id="drain-msg">—</span>
+                    </div>
+                    <div class="drain-summary" id="drain-summary">—</div>
+                    <div class="drain-list" id="drain-list"></div>
+                    <div class="drain-notes" id="drain-notes"></div>
+                </div>
+            </div>
+        </article>
+
         <article class="card span-12" id="notify-card">
             <div class="card-head">
                 <div class="card-title">推送通道</div>

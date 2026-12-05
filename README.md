@@ -1,5 +1,6 @@
-# 热点管理面板 · Magisk 模块
+# 热点管理面板
 
+v1.19.0：自动场景（定时 / 定位围栏 / WiFi 触发 / 开机自启）+ 省电调频 + 耗电诊断。
 把安卓手机的热点当成一台路由器来管。安装后以 root 常驻后台，手机开热点，笔记本/平板浏览器打开面板就能改 SSID、踢设备、限速、封禁，给设备起好记的名字，设个「N 分钟后自动关热点」，并实时看流量曲线和手机状态。
 
 模块只做一件事：**让 root 能力真正落到规则上**。普通 App 只能看，这里能改。
@@ -358,7 +359,65 @@ dbg: n=3 code=0 bytes=851 keys=6 text=ok
 
 顺带把「下发失败」的错误描述统一成带退出码的文本，`backend.error` 每轮采集前清空，不再挂着历史红字。
 
-### v1.18.0：不再丢帧（丢一帧就定住），加画质档
+#
+## v1.19.0 · 自动场景与省电
+
+热点自动开关，判断逻辑是"投票 + 优先级"，面板上把每张选票都列出来，为什么开/关一眼可见，不用猜。
+
+| 优先级 | 来源 | 说明 |
+|---|---|---|
+| 4 | 定时规则 | 支持按星期、跨零点（周五 22:00→周六 02:00 按开始那天算） |
+| 3 | 定位围栏 | 半径 5–5000 米，带回差防抖；定位过期（默认 10 分钟）就不动作 |
+| 2 | WiFi 触发 | 连上指定 SSID 就开，室内比定位可靠 |
+| 1 | 出门兜底 | 配了「开」时段但当前都不匹配 → 关 |
+| — | 手动冷却 | 面板上手动开关后 15 分钟内场景不抢控制权 |
+
+### 定位为什么不能直接用 dumpsys
+
+Android 11 没有 shell 取"当前定位"的接口，只能读 `dumpsys location` 里各 provider 的
+`last location` 缓存，每条自带 `et=+2d4h57m50s` 这样的 elapsed 时间戳。选点规则因此是
+**先比新旧、再比精度**：一开始按"gps 优先"打分，结果一块一天前的 GPS 缓存压过了 30 分钟前
+的 network 定位，围栏会把人判到几公里外。现在按分钟计龄（最多差 500 分），新鲜度压倒精度。
+
+坐标有三条来源，取最新那条：系统缓存、App 上报（`POST /api/scene/loc`）、手机浏览器
+`navigator.geolocation`。手机定位总开关关着时，`AutoEnable` 会顺手 `cmd location set-location-enabled true`。
+
+### 省电为什么只压 max_freq
+
+不切 governor 到 powersave：powersave 把频率钉在最低，热点转发在网络中断上下文里跑，
+钉死后延迟飙升、客户端直接卡。所以只写 `scaling_max_freq`，给每簇一个天花板，调频照旧交给
+schedutil。写之前把原始值存 `cpu_baseline.json`，面板一键还原，进程退出也还原。
+
+实测这台一加 8T 是三簇：`policy0` 核 0-3（1.80G）/`policy4` 核 4-6（2.42G）/`policy7` 核 7（2.84G），
+档位对应 100% / 88% / 62% / 42%，写入时按 `scaling_available_frequencies` 挑不超过上限的最大值。
+
+### 耗电诊断
+
+读 `dumpsys batterystats` 的 `Estimated power use (mAh)` 段，配 `pm list packages -U` 把 uid 映射成包名，
+输出"谁在耗电 + 一句人话结论"。真机实测数据：
+
+- 系统估算 1454 mAh，电池实测放出 6120–6570 mAh（容量 4500）
+- **Uid 0（root/热点转发）865 mAh**：cpu=210 wake=65.9 radio=255 wifi=334 —— 热点本身的开销
+- 屏幕 111 mAh、待机 78.2 mAh
+- **息屏放电 135 mAh vs 亮屏 15 mAh**，9 倍差距指向待机漏电
+
+### 新增接口
+
+| 接口 | 说明 |
+|---|---|
+| `GET/POST /api/scene` | 读/存全部场景配置 |
+| `POST /api/scene/rule` | 单条规则增删改（`enabled` 用指针，没传默认启用） |
+| `GET/POST /api/scene/loc` | 读/上报坐标，`use_as_center` 可直接设为围栏中心 |
+| `POST /api/scene/run` | 立刻跑一轮判断，`force` 忽略手动冷却 |
+| `GET/POST /api/power` | 省电配置 |
+| `POST /api/power/profile` | 立即切档 |
+| `POST /api/power/restore` | 还原频率基线 |
+| `GET /api/power/drain` | 耗电诊断（`?force=1` 跳过缓存） |
+
+前端两个新卡片：`自动场景 · 定时 / 定位 / WiFi`（顶部一条结论条 + 选票列表 + 动作日志）、
+`省电与耗电诊断`（分区频率上限、耗电条形图、结论）。
+
+## v1.18.0：不再丢帧（丢一帧就定住），加画质档
 
 真机上量到的事实：手机屏幕 120Hz，`screenrecord` 就按 120fps 出帧，一个 3 秒窗口能出 350+ 帧，服务端时间轴也是准的（`dt 合计 3.00s / 墙钟 3.00s`）。所以「卡」不在编码，在消费端。
 
@@ -720,7 +779,7 @@ CI 能替掉一部分真机验证，但不是全部。分三层看：
 
 ```
 .github/workflows/ci.yml     四个 job：build-test / e2e-panel / netns-rules / android-smoke
-scripts/e2e-mock.sh          面板接口端到端断言（178 项，mock 模式，本机就能跑）
+scripts/e2e-mock.sh          面板接口端到端断言（225 项，mock 模式，本机就能跑）
 scripts/netns-rules.sh       在 ap/cl 两个命名空间之间真跑限速与封禁，实测速率与丢包
 scripts/android-smoke.sh     把二进制推进模拟器跑起来，导出能力探测与诊断包
 ```
@@ -745,4 +804,4 @@ sudo ./scripts/netns-rules.sh
 
 测法细节：用一对 veth 把两个命名空间连起来，cl 侧网卡 MAC 写成模块里用的那个地址，然后在 ap 侧下与模块**完全相同**的 `htb + u32 police`（下行）和 `ingress + flower src_mac police`（上行），用 curl 下载与裸 socket 上传测实际字节速率；封禁则是建 `HOTSPOT_BLOCK` 链按 MAC DROP，ping 观察丢包从 0% 到 ~100%，删规则后再看恢复。
 
-截至这版的实际状态：`e2e-mock.sh` 178 项在本机全过；`netns-rules.sh` 在本地容器里因为缺 `CAP_NET_ADMIN` 只跑到 SKIP，**没有真跑过**，第一次 CI 结果要以日志为准；`android-smoke` 同样还没跑过。
+截至这版的实际状态：`e2e-mock.sh` 225 项在本机全过；`netns-rules.sh` 在本地容器里因为缺 `CAP_NET_ADMIN` 只跑到 SKIP，**没有真跑过**，第一次 CI 结果要以日志为准；`android-smoke` 同样还没跑过。

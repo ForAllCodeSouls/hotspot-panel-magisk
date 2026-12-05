@@ -1239,6 +1239,8 @@ type PhoneHub struct {
 	deep            deepCache // 深度诊断结果缓存
 	alerts          *alerter
 	mockAPN         int
+	lastBattery     PhoneBattery
+	lastBatteryAt   time.Time
 }
 
 func NewPhoneHub(mock bool) *PhoneHub {
@@ -1258,6 +1260,27 @@ func (h *PhoneHub) Snapshot(cfg *Config) map[string]any {
 }
 
 // Refresh 强制重新采集一次。
+// LastBattery 返回最近一次读到的电池状态，顺手把结果缓存下来。
+// 省电逻辑每轮都要电量，没必要为此多跑一次 dumpsys。
+func (h *PhoneHub) LastBattery() PhoneBattery {
+	h.mu.Lock()
+	b, at := h.lastBattery, h.lastBatteryAt
+	h.mu.Unlock()
+	if b.OK && time.Since(at) < 20*time.Second {
+		return b
+	}
+	return h.RefreshBattery()
+}
+
+// RefreshBattery 强制读一次电池并记缓存。
+func (h *PhoneHub) RefreshBattery() PhoneBattery {
+	b := h.readBattery()
+	h.mu.Lock()
+	h.lastBattery, h.lastBatteryAt = b, time.Now()
+	h.mu.Unlock()
+	return b
+}
+
 func (h *PhoneHub) Refresh(cfg *Config) map[string]any {
 	battery := h.readBattery()
 	signal := h.readSignal()
@@ -1275,6 +1298,7 @@ func (h *PhoneHub) Refresh(cfg *Config) map[string]any {
 	h.mu.Lock()
 	h.data = data
 	h.at = time.Now()
+	h.lastBattery, h.lastBatteryAt = battery, time.Now()
 	h.mu.Unlock()
 	return data
 }

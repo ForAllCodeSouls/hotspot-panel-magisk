@@ -47,6 +47,12 @@ type Service struct {
 	phone  *PhoneHub
 	chime  *ChimeHub
 	screen *ScreenHub
+	scene  *SceneHub
+	power  *PowerHub
+	// hsActive 记住最近一次"开关热点"的结果，场景引擎靠它判断当前状态
+	hsMu     sync.Mutex
+	hsActive bool
+	hsKnown  bool
 
 	traffic *TrafficStore
 	events  *EventLog
@@ -94,11 +100,14 @@ func NewService(cfg *Config, mock bool) *Service {
 	s.phone = NewPhoneHub(mock)
 	s.chime = NewChimeHub(cfg, cfg.PathDir(), mock)
 	s.screen = NewScreenHub(cfg.PathDir(), mock)
+	s.scene = NewSceneHub(cfg, s, mock)
+	s.power = NewPowerHub(cfg, cfg.PathDir(), mock)
 	s.traffic = NewTrafficStore(cfg.PathDir())
 	s.events = NewEventLog(cfg.PathDir())
 	go s.qosWorker()
 	go s.phoneLoop()
 	go s.chimeLoop()
+	go s.sceneLoop()
 	return s
 }
 
@@ -212,6 +221,12 @@ func (s *Service) build() map[string]any {
 
 	state := s.baseState(now)
 	state["hotspot"] = hot
+	if s.scene != nil {
+		state["scene"] = s.scene.Snapshot()
+	}
+	if s.power != nil {
+		state["power"] = s.power.Info()
+	}
 	state["device"] = dev
 	state["upstream"] = up
 	state["clients"] = clients
@@ -494,18 +509,28 @@ func (s *Service) StartHotspot(hc HotspotConfig) (string, error) {
 		s.cfg.Hotspot = hc
 		s.mockActive = true
 		_ = s.cfg.Save()
+		s.markHotspot(true)
 		return "mock: 热点已开启", nil
 	}
-	return s.startHotspot(hc)
+	out, err := s.startHotspot(hc)
+	if err == nil {
+		s.markHotspot(true)
+	}
+	return out, err
 }
 
 func (s *Service) StopHotspot() (string, error) {
 	s.cancelAutoStop()
 	if s.mock {
 		s.mockActive = false
+		s.markHotspot(false)
 		return "mock: 热点已关闭", nil
 	}
-	return s.stopHotspot()
+	out, err := s.stopHotspot()
+	if err == nil {
+		s.markHotspot(false)
+	}
+	return out, err
 }
 
 func (s *Service) RestartHotspot(hc *HotspotConfig) (string, error) {
@@ -1014,6 +1039,68 @@ func (s *Service) chimeLoop() {
 	for t := range ticker.C {
 		s.chime.Poll(t)
 	}
+}
+
+// sceneLoop 每 15 秒跑一轮自动场景，并顺带把 CPU 省电档按电量/温度调一下。
+//
+// 15 秒是折中：定时规则的精度够用（分钟级），又不会因为频繁读 dumpsys
+// 反而把电耗上去。定位读的是系统缓存，WiFi 读缓存 15 秒，两条都不贵。
+func (s *Service) sceneLoop() {
+	if s.scene == nil {
+		return
+	}
+	time.Sleep(8 * time.Second)
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for t := range ticker.C {
+		s.scene.Tick(t)
+		if s.power != nil && s.phone != nil {
+			b := s.phone.LastBattery()
+			has := false
+			if s.col != nil {
+				has = len(s.currentClients()) > 0
+			}
+			s.power.Tick(b, has)
+		}
+	}
+}
+
+// HotspotActive 报告热点当前是开还是关。
+//
+// 不用每轮跑 dumpsys 去探（贵且慢），而是维护一个"已知状态"：
+// 面板/场景每次成功开关都会记下来；进程刚起来时不知道，就先问一次系统。
+func (s *Service) HotspotActive() bool {
+	s.hsMu.Lock()
+	known, active := s.hsKnown, s.hsActive
+	s.hsMu.Unlock()
+	if known {
+		return active
+	}
+	if s.mock {
+		s.hsMu.Lock()
+		s.hsActive, s.hsKnown = s.mockActive, true
+		active = s.mockActive
+		s.hsMu.Unlock()
+		return active
+	}
+	// 真机：靠 iface 上有地址 + 客户端列表判断，比 dumpsys 稳
+	active = false
+	if s.col != nil {
+		if snap, ok := s.col.quickHotspotActive(); ok {
+			active = snap
+		}
+	}
+	s.hsMu.Lock()
+	s.hsActive, s.hsKnown = active, true
+	s.hsMu.Unlock()
+	return active
+}
+
+// markHotspot 由开关热点的成功路径调用，记下最新状态。
+func (s *Service) markHotspot(on bool) {
+	s.hsMu.Lock()
+	s.hsActive, s.hsKnown = on, true
+	s.hsMu.Unlock()
 }
 
 // ifaceHardwareAddr 读网卡自身的 MAC（sysfs，不需要 root 也能读）。

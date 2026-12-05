@@ -289,6 +289,8 @@
 
         renderPhone(s.phone);
         renderChime(s.chime);
+        renderScene(s.scene);
+        renderPower(s.power);
 
         $('chip-device').textContent = deviceLabel(d.brand, d.model);
         if (capsObj.level === 'root') {
@@ -1607,6 +1609,8 @@
         $('btn-apn-diag').addEventListener('click', diagAPN);
         $('btn-deep-load').addEventListener('click', () => loadDeep(false));
         bindRouter();
+        bindScene();
+        bindPower();
         bindScreen();
         bindNotify();
         $('btn-deep-refresh').addEventListener('click', () => loadDeep(true));
@@ -2702,3 +2706,457 @@
 
     boot();
 })();
+
+// ---------------------------------------------------------------- 自动场景
+
+const sceneState = {
+    rules: [],
+    editingId: 0,
+    snap: null,
+    lastLoc: null,
+};
+
+function sceneRuleText(r) {
+    const days = (r.days && r.days.length)
+        ? r.days.map((d) => '日一二三四五六'[d]).join('')
+        : '每天';
+    const mode = r.mode === 'off' ? '关' : '开';
+    return `${days} ${r.from}–${r.to} ${mode}`;
+}
+
+function renderScene(s) {
+    if (!s) return;
+    sceneState.snap = s;
+    const cfg = s.config || {};
+    const d = s.decision || {};
+    const loc = s.location || {};
+    const wifi = s.wifi || {};
+
+    const now = $('scene-now');
+    if (now) {
+        let txt = '—';
+        if (d.held) txt = '暂不干预（手动冷却中）';
+        else if (d.desired === null || d.desired === undefined) txt = '没意见，保持现状';
+        else txt = d.desired ? '当前结论：开热点' : '当前结论：关热点';
+        now.textContent = txt;
+        $('scene-now-why').textContent = d.why || '';
+        const votes = $('scene-votes');
+        if (votes) {
+            votes.innerHTML = (d.votes || []).map((v) =>
+                `<span class="vote">· P${v.prio} ${v.on ? '开' : '关'} — ${esc(v.why)}</span>`
+            ).join('') || '<span class="vote">· 没有规则命中</span>';
+        }
+    }
+
+    if ($('scene-note')) {
+        const parts = [];
+        parts.push(`热点 ${s.active ? '开' : '关'}`);
+        if (loc && loc.ok) {
+            parts.push(`定位 ${loc.lat.toFixed(5)},${loc.lon.toFixed(5)} ±${Math.round(loc.acc_m || 0)}m`);
+            if (typeof loc.age_s === 'number' && loc.age_s >= 0) parts.push(`${Math.round(loc.age_s / 60)} 分钟前`);
+            if (typeof s.distance === 'number' && s.distance >= 0) parts.push(`距围栏 ${Math.round(s.distance)}m`);
+        } else if (loc && loc.error) {
+            parts.push('定位不可用');
+        }
+        if (wifi && wifi.ssid) parts.push(`WiFi ${wifi.ssid}`);
+        $('scene-note').textContent = parts.join(' · ');
+    }
+
+    if ($('geo-state')) {
+        if (!cfg.geo || !cfg.geo.enabled) $('geo-state').textContent = '未启用';
+        else if (loc && loc.ok) $('geo-state').textContent = `${Math.round(s.distance)} 米`;
+        else $('geo-state').textContent = '无有效定位';
+    }
+    if ($('geo-note')) {
+        $('geo-note').textContent = loc && loc.ok
+            ? `最后一次定位：${loc.provider} ±${Math.round(loc.acc_m || 0)}m，${loc.age_s >= 0 ? Math.round(loc.age_s / 60) + ' 分钟前' : '时间未知'}`
+            : (loc && loc.error) || '—';
+    }
+    if ($('wifit-note')) {
+        $('wifit-note').textContent = wifi.enabled
+            ? (wifi.ssid ? `现在连着：${wifi.ssid}` : 'WiFi 开着但没连上任何网络')
+            : 'WiFi 是关着的';
+    }
+
+    // 规则列表
+    const list = $('scene-rules');
+    if (list) {
+        const rules = (cfg.schedules || []);
+        const actives = {};
+        (s.rules || []).forEach((x) => { actives[x.id] = x; });
+        if (!rules.length) {
+            list.innerHTML = '<div class="dim">还没有规则。比如「每天 08:00–22:00 开」，或「周五 22:00–次日 02:00 关」。</div>';
+        } else {
+            list.innerHTML = rules.map((r) => {
+                const a = actives[r.id] || {};
+                const cls = a.active ? 'rule-item on' : 'rule-item';
+                const next = a.next ? ` · 下次 ${a.next}` : '';
+                return `<div class="${cls}">
+                    <span class="rule-name">${esc(r.name || '未命名')}</span>
+                    <span class="rule-when">${esc(sceneRuleText(r))}${a.active ? ' · 生效中' : ''}${next}</span>
+                    <span class="rule-spacer"></span>
+                    <button class="btn btn-ghost" data-rule-edit="${r.id}">改</button>
+                    <button class="btn btn-ghost" data-rule-del="${r.id}">删</button>
+                </div>`;
+            }).join('');
+            list.querySelectorAll('[data-rule-edit]').forEach((btn) => {
+                btn.addEventListener('click', () => startEditRule(Number(btn.dataset.ruleEdit)));
+            });
+            list.querySelectorAll('[data-rule-del]').forEach((btn) => {
+                btn.addEventListener('click', () => deleteRule(Number(btn.dataset.ruleDel)));
+            });
+        }
+    }
+
+    // 表单只在没在编辑时同步，避免把用户正在输的内容冲掉
+    if (!sceneState.editingId) syncSceneForm(cfg);
+
+    const log = $('scene-log');
+    if (log) {
+        const acts = (s.actions || []).slice().reverse();
+        log.textContent = acts.length
+            ? acts.map((a) => `${a.at}  [${a.rule}] ${a.ok ? '✓' : '✗'} ${a.detail}`).join('\n')
+            : '还没有动作记录。';
+    }
+}
+
+function syncSceneForm(cfg) {
+    setVal('geo-enabled', cfg.geo && cfg.geo.enabled);
+    setVal('geo-lat', cfg.geo && cfg.geo.lat ? cfg.geo.lat.toFixed(6) : '');
+    setVal('geo-lon', cfg.geo && cfg.geo.lon ? cfg.geo.lon.toFixed(6) : '');
+    setVal('geo-radius', cfg.geo && cfg.geo.radius_m);
+    setVal('geo-hyst', cfg.geo && cfg.geo.hysteresis_m);
+    setVal('geo-age', cfg.geo && cfg.geo.max_age_min);
+    setVal('geo-mode', cfg.geo && cfg.geo.mode);
+    setVal('geo-label', cfg.geo && cfg.geo.label);
+    setVal('geo-auto', cfg.geo && cfg.geo.auto_enable);
+    setVal('geo-speak', cfg.geo && cfg.geo.speak);
+    setVal('wifit-enabled', cfg.wifi && cfg.wifi.enabled);
+    setVal('wifit-ssids', cfg.wifi && (cfg.wifi.ssids || []).join(', '));
+    setVal('wifit-delay', cfg.wifi && cfg.wifi.delay_sec);
+    setVal('wifit-speak', cfg.wifi && cfg.wifi.speak);
+    setVal('boot-enabled', cfg.boot && cfg.boot.enabled);
+    setVal('boot-delay', cfg.boot && cfg.boot.delay_sec);
+    setVal('boot-speak', cfg.boot && cfg.boot.speak);
+    setVal('scene-enforce', cfg.enforce_on_window);
+    setVal('scene-hold', cfg.manual_hold_min);
+    setVal('scene-speakon', cfg.speak_on);
+    setVal('scene-speakoff', cfg.speak_off);
+}
+
+function setVal(id, v) {
+    const el = $(id);
+    if (!el) return;
+    if (el.type === 'checkbox') el.checked = !!v;
+    else if (document.activeElement !== el) el.value = (v === undefined || v === null) ? '' : v;
+}
+
+function pickDays() {
+    const out = [];
+    document.querySelectorAll('#rule-days input:checked').forEach((el) => out.push(Number(el.value)));
+    return out;
+}
+
+function setDays(days) {
+    document.querySelectorAll('#rule-days input').forEach((el) => {
+        el.checked = (days || []).includes(Number(el.value));
+    });
+}
+
+function clearRuleForm() {
+    sceneState.editingId = 0;
+    $('rule-name').value = '';
+    $('rule-from').value = '';
+    $('rule-to').value = '';
+    $('rule-mode').value = 'on';
+    $('rule-speak').checked = true;
+    setDays([]);
+    $('btn-rule-save').textContent = '添加规则';
+    $('btn-rule-cancel').hidden = true;
+    $('rule-msg').textContent = '—';
+}
+
+function startEditRule(id) {
+    const rules = (sceneState.snap && sceneState.snap.config && sceneState.snap.config.schedules) || [];
+    const r = rules.find((x) => x.id === id);
+    if (!r) return;
+    sceneState.editingId = id;
+    $('rule-name').value = r.name || '';
+    $('rule-from').value = r.from || '';
+    $('rule-to').value = r.to || '';
+    $('rule-mode').value = r.mode || 'on';
+    $('rule-speak').checked = !!r.speak;
+    setDays(r.days || []);
+    $('btn-rule-save').textContent = '保存修改';
+    $('btn-rule-cancel').hidden = false;
+    $('rule-msg').textContent = `正在编辑规则 #${id}`;
+}
+
+async function saveRule() {
+    const body = {
+        id: sceneState.editingId || 0,
+        name: $('rule-name').value.trim(),
+        from: $('rule-from').value.trim(),
+        to: $('rule-to').value.trim(),
+        mode: $('rule-mode').value,
+        days: pickDays(),
+        speak: $('rule-speak').checked,
+        enabled: true,
+    };
+    if (!body.from || !body.to) {
+        toast('warn', '开始和结束时间都要填', '格式 HH:MM，比如 08:00');
+        return;
+    }
+    try {
+        const r = await post('/api/scene/rule', body);
+        clearRuleForm();
+        toast('ok', r.output || '已保存');
+        if (r.scene) renderScene(r.scene);
+    } catch (err) {
+        $('rule-msg').textContent = String(err.message || err);
+    }
+}
+
+async function deleteRule(id) {
+    if (!window.confirm(`删除规则 #${id}？`)) return;
+    try {
+        const r = await post('/api/scene/rule', { id, delete: true });
+        toast('ok', r.output || '已删除');
+        if (r.scene) renderScene(r.scene);
+        if (sceneState.editingId === id) clearRuleForm();
+    } catch (err) {
+        toast('bad', '删除失败', String(err.message || err));
+    }
+}
+
+function collectScene() {
+    const base = (sceneState.snap && sceneState.snap.config) || {};
+    const num = (id, dflt) => {
+        const v = Number($(id).value);
+        return Number.isFinite(v) && $(id).value !== '' ? v : dflt;
+    };
+    return {
+        schedules: base.schedules || [],
+        geo: {
+            enabled: $('geo-enabled').checked,
+            lat: Number($('geo-lat').value) || 0,
+            lon: Number($('geo-lon').value) || 0,
+            radius_m: num('geo-radius', 50),
+            hysteresis_m: num('geo-hyst', 30),
+            mode: $('geo-mode').value,
+            max_age_min: num('geo-age', 10),
+            auto_enable: $('geo-auto').checked,
+            speak: $('geo-speak').checked,
+            label: $('geo-label').value.trim(),
+        },
+        wifi: {
+            enabled: $('wifit-enabled').checked,
+            ssids: $('wifit-ssids').value.split(',').map((x) => x.trim()).filter(Boolean),
+            mode: 'on',
+            delay_sec: num('wifit-delay', 0),
+            speak: $('wifit-speak').checked,
+        },
+        boot: {
+            enabled: $('boot-enabled').checked,
+            delay_sec: num('boot-delay', 25),
+            speak: $('boot-speak').checked,
+        },
+        enforce_on_window: $('scene-enforce').checked,
+        manual_hold_min: num('scene-hold', 15),
+        speak_on: $('scene-speakon').checked,
+        speak_off: $('scene-speakoff').checked,
+    };
+}
+
+async function saveScene() {
+    try {
+        const r = await post('/api/scene', collectScene());
+        toast('ok', r.output || '场景配置已保存');
+        if (r.scene) renderScene(r.scene);
+    } catch (err) {
+        toast('bad', '保存失败', String(err.message || err));
+    }
+}
+
+async function useCurrentLocation() {
+    const msg = (text) => { $('geo-note').textContent = text; };
+    msg('正在取当前位置…');
+    try {
+        // 先看面板自己能拿到什么（手机浏览器在手机上打开时 navigator 才有值）
+        let lat = 0, lon = 0, acc = 0;
+        if (navigator.geolocation) {
+            const pos = await new Promise((resolve, reject) => {
+                navigator.geolocation.getCurrentPosition(resolve, reject, { timeout: 8000, maximumAge: 60000 });
+            }).catch(() => null);
+            if (pos) {
+                lat = pos.coords.latitude;
+                lon = pos.coords.longitude;
+                acc = pos.coords.accuracy || 0;
+            }
+        }
+        if (!lat && !lon) {
+            // 退一步用系统缓存
+            const cur = await api('/api/scene/loc');
+            if (cur && cur.location && cur.location.ok) {
+                lat = cur.location.lat;
+                lon = cur.location.lon;
+                acc = cur.location.acc_m || 0;
+            }
+        }
+        if (!lat && !lon) {
+            msg('拿不到坐标：浏览器没给定位权限，系统缓存也没有。把手机定位打开再试。');
+            return;
+        }
+        const r = await post('/api/scene/loc', { lat, lon, acc, use_as_center: true, label: $('geo-label').value.trim() });
+        $('geo-lat').value = lat.toFixed(6);
+        $('geo-lon').value = lon.toFixed(6);
+        msg(`已把当前点设为围栏中心 ±${Math.round(acc)}m`);
+        if (sceneState.snap) renderScene(sceneState.snap);
+    } catch (err) {
+        msg('取坐标失败：' + String(err.message || err));
+    }
+}
+
+async function runSceneOnce() {
+    try {
+        const r = await post('/api/scene/run', { force: true });
+        $('scene-run-msg').textContent = '已跑一轮';
+        if (r.scene) renderScene(r.scene);
+    } catch (err) {
+        $('scene-run-msg').textContent = String(err.message || err);
+    }
+}
+
+function bindScene() {
+    const on = (id, fn) => { const el = $(id); if (el) el.addEventListener('click', fn); };
+    on('btn-rule-save', saveRule);
+    on('btn-rule-cancel', clearRuleForm);
+    on('btn-scene-save', saveScene);
+    on('btn-geo-save', saveScene);
+    on('btn-wifit-save', saveScene);
+    on('btn-geo-here', useCurrentLocation);
+    on('btn-scene-run', runSceneOnce);
+}
+
+// ---------------------------------------------------------------- 省电与耗电
+
+function renderPower(p) {
+    if (!p) return;
+    const cfg = p.config || {};
+    setVal('power-enabled', cfg.enabled);
+    setVal('power-saver', cfg.auto_saver_below);
+    setVal('power-restore', cfg.auto_restore_above);
+    setVal('power-temp', cfg.temp_limit_c);
+    setVal('power-keep', cfg.keep_for_clients);
+    if ($('power-profile') && document.activeElement !== $('power-profile')) {
+        $('power-profile').value = cfg.profile || 'balanced';
+    }
+    if ($('power-applied')) {
+        $('power-applied').textContent = p.applied ? `当前：${p.profile_name || p.applied}` : '当前：未干预（系统默认）';
+    }
+    if ($('power-note')) {
+        $('power-note').textContent = p.baseline
+            ? `基线已存（${p.baseline_at || '时间未知'}），可一键还原`
+            : '还没动过频率，没有基线';
+    }
+    const box = $('power-policies');
+    if (box) {
+        box.innerHTML = (p.policies || []).map((x) =>
+            `<div class="pol"><b>核 ${esc(x.cpus)}</b><span>${x.cur_mhz} / ${x.max_mhz} MHz</span>` +
+            `<span class="cap">上限 ${x.percent}%（硬件 ${x.ceil_mhz}）· ${esc(x.governor)}</span></div>`
+        ).join('') || '<div class="dim">读不到 cpufreq 节点</div>';
+    }
+    if ($('power-msg') && p.error) $('power-msg').textContent = p.error;
+}
+
+function collectPower() {
+    return {
+        enabled: $('power-enabled').checked,
+        profile: $('power-profile').value,
+        auto_saver_below: Number($('power-saver').value) || 20,
+        auto_restore_above: Number($('power-restore').value) || 30,
+        temp_limit_c: Number($('power-temp').value) || 42,
+        keep_for_clients: $('power-keep').checked,
+    };
+}
+
+async function savePower() {
+    try {
+        const r = await post('/api/power', collectPower());
+        toast('ok', r.output || '已保存');
+        if (r.power) renderPower(r.power);
+    } catch (err) {
+        toast('bad', '保存失败', String(err.message || err));
+    }
+}
+
+async function applyPowerProfile() {
+    const profile = $('power-profile').value;
+    try {
+        const r = await post('/api/power/profile', { profile });
+        toast('ok', r.output || '已切换');
+        if (r.power) renderPower(r.power);
+    } catch (err) {
+        toast('bad', '切换失败', String(err.message || err));
+    }
+}
+
+async function restorePower() {
+    try {
+        const r = await post('/api/power/restore', {});
+        toast('ok', r.output || '已还原');
+        if (r.power) renderPower(r.power);
+    } catch (err) {
+        toast('bad', '还原失败', String(err.message || err));
+    }
+}
+
+async function loadDrain(force) {
+    const msg = $('drain-msg');
+    if (msg) msg.textContent = '读取中（batterystats 有点大，等几秒）…';
+    try {
+        const r = await api('/api/power/drain' + (force ? '?force=1' : ''));
+        if (msg) msg.textContent = r.ok ? '已读取' : (r.error || '读取失败');
+        renderDrain(r.drain);
+    } catch (err) {
+        if (msg) msg.textContent = String(err.message || err);
+    }
+}
+
+function renderDrain(d) {
+    if (!d) return;
+    $('drain-at').textContent = d.at || '—';
+    const sum = $('drain-summary');
+    if (sum) {
+        sum.innerHTML = `系统估算 <b>${Math.round(d.computed || 0)} mAh</b>，电池实测放出 ` +
+            `<b>${Math.round(d.actual_low || 0)}~${Math.round(d.actual_high || 0)} mAh</b>` +
+            `（容量 ${Math.round(d.capacity || 0)}）。息屏 ${Math.round(d.off_screen || 0)} / 亮屏 ${Math.round(d.on_screen || 0)} mAh。`;
+    }
+    const list = $('drain-list');
+    if (list) {
+        const max = Math.max(1, ...(d.items || []).map((x) => x.mah));
+        list.innerHTML = (d.items || []).map((x) => {
+            const label = x.package ? `${x.label} · ${x.package}` : x.label;
+            const w = Math.max(2, Math.round((x.mah / max) * 100));
+            return `<div class="drain-row">
+                <span class="d-label" title="${esc(x.detail || '')}">${esc(label)}</span>
+                <span class="d-bar"><i style="width:${w}%"></i></span>
+                <span class="d-mah">${x.mah.toFixed(1)} mAh</span>
+                <span class="dim">${x.share}%</span>
+            </div>`;
+        }).join('');
+    }
+    const notes = $('drain-notes');
+    if (notes) {
+        notes.innerHTML = (d.notes || []).map((n) => `<p>· ${esc(n)}</p>`).join('');
+    }
+}
+
+function bindPower() {
+    const on = (id, fn) => { const el = $(id); if (el) el.addEventListener('click', fn); };
+    on('btn-power-save', savePower);
+    on('btn-power-apply', applyPowerProfile);
+    on('btn-power-restore', restorePower);
+    on('btn-drain-load', () => loadDrain(false));
+    on('btn-drain-force', () => loadDrain(true));
+}

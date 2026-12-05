@@ -87,6 +87,14 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("/api/router/notify", a.auth(a.handleRouterNotify))
 	mux.HandleFunc("/api/router/schedule", a.auth(a.handleRouterSchedule))
 	mux.HandleFunc("/api/router/traffic", a.auth(a.handleRouterTraffic))
+	mux.HandleFunc("/api/scene", a.auth(a.handleScene))
+	mux.HandleFunc("/api/scene/rule", a.auth(a.handleSceneRule))
+	mux.HandleFunc("/api/scene/loc", a.auth(a.handleSceneLoc))
+	mux.HandleFunc("/api/scene/run", a.auth(a.handleSceneRun))
+	mux.HandleFunc("/api/power", a.auth(a.handlePower))
+	mux.HandleFunc("/api/power/profile", a.auth(a.handlePowerProfile))
+	mux.HandleFunc("/api/power/restore", a.auth(a.handlePowerRestore))
+	mux.HandleFunc("/api/power/drain", a.auth(a.handlePowerDrain))
 	mux.HandleFunc("/api/sound", a.auth(a.handleSound))
 	mux.HandleFunc("/api/sound/test", a.auth(a.handleSoundTest))
 	mux.HandleFunc("/api/sound/speak", a.auth(a.handleSoundSpeak))
@@ -1260,4 +1268,240 @@ func (a *API) handleRouterSchedule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "policy": a.svc.cfg.RouterCopy()})
+}
+
+// ---------------------------------------------------------------- 自动场景
+
+func (a *API) handleScene(w http.ResponseWriter, r *http.Request) {
+	if a.svc.scene == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "场景引擎还没就绪"})
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "scene": a.svc.scene.Snapshot()})
+	case http.MethodPost:
+		var body SceneConfig
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 65536)).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体不是合法 JSON"})
+			return
+		}
+		if err := a.svc.scene.SetConfig(body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		a.svc.invalidateSnapshot()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": "场景配置已保存", "scene": a.svc.scene.Snapshot()})
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 GET / POST"})
+	}
+}
+
+// handleSceneRule 单条定时规则的新增/修改/删除，避免整份配置来回覆盖。
+func (a *API) handleSceneRule(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
+		return
+	}
+	// Enabled 用指针：没传就默认"启用"。
+	// 直接嵌 SceneRule 的话，调用方漏传 enabled 会得到一条静默的废规则，
+	// 面板上看着有、实际永远不生效——这种坑必须在协议层堵掉。
+	var body struct {
+		SceneRule
+		Enabled *bool `json:"enabled"`
+		Delete  bool  `json:"delete"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体不是合法 JSON"})
+		return
+	}
+	rule := body.SceneRule
+	rule.Enabled = body.Enabled
+	sc, err := a.svc.scene.UpsertRule(rule, body.Delete)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	a.svc.invalidateSnapshot()
+	msg := "规则已保存"
+	if body.Delete {
+		msg = "规则已删除"
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": msg, "scene": a.svc.scene.Snapshot(), "schedules": sc.Schedules})
+}
+
+// handleSceneLoc 接收 App / 手机浏览器上报的实时坐标，顺手回报当前距离。
+//
+// 为什么要这个接口：Android 11 没有 shell 取"当前定位"的能力，只能读
+// dumpsys 里各 provider 的缓存。App 在前台时拿一次 LocationManager 的
+// 实时值推到面板上，围栏才真正准。
+func (a *API) handleSceneLoc(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		f := a.svc.scene.ReadLocation()
+		en, ssid := a.svc.scene.ReadWiFi()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": f.OK, "location": f, "wifi": map[string]any{"enabled": en, "ssid": ssid}})
+		return
+	}
+	var body struct {
+		Lat         float64 `json:"lat"`
+		Lon         float64 `json:"lon"`
+		Acc         float64 `json:"acc"`
+		UseAsCenter bool    `json:"use_as_center"`
+		Label       string  `json:"label"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体不是合法 JSON"})
+		return
+	}
+	if body.Lat < -90 || body.Lat > 90 || body.Lon < -180 || body.Lon > 180 || (body.Lat == 0 && body.Lon == 0) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "坐标不合法"})
+		return
+	}
+	a.svc.scene.SetOverride(body.Lat, body.Lon, body.Acc)
+	if body.UseAsCenter {
+		sc := a.svc.cfg.SceneCopy()
+		sc.Geo.Lat, sc.Geo.Lon = body.Lat, body.Lon
+		if body.Label != "" {
+			sc.Geo.Label = body.Label
+		}
+		if err := a.svc.scene.SetConfig(sc); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+	}
+	a.svc.invalidateSnapshot()
+	f := a.svc.scene.ReadLocation()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": "坐标已更新", "location": f})
+}
+
+// handleSceneRun 立刻跑一轮场景判断，方便调试"为什么现在不开/不开"。
+func (a *API) handleSceneRun(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
+		return
+	}
+	var body struct {
+		Force    bool `json:"force"` // 强制按决策执行一次（忽略手动冷却）
+		DumpOnly bool `json:"dump_only"`
+	}
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048)).Decode(&body)
+	if body.Force {
+		sceneManualMu.Lock()
+		sceneManualUntil = time.Time{}
+		sceneManualMu.Unlock()
+	}
+	if !body.DumpOnly {
+		a.svc.scene.Tick(time.Now())
+	}
+	a.svc.invalidateSnapshot()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "scene": a.svc.scene.Snapshot()})
+}
+
+// ---------------------------------------------------------------- 省电与耗电诊断
+
+func (a *API) handlePower(w http.ResponseWriter, r *http.Request) {
+	if a.svc.power == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "性能模块还没就绪"})
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "power": a.svc.power.Info()})
+	case http.MethodPost:
+		var body PowerConfig
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体不是合法 JSON"})
+			return
+		}
+		if body.Profile != profilePerf && body.Profile != profileBalanced && body.Profile != profileSaver && body.Profile != profileUltra {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "档位只能是 perf / balanced / saver / ultra"})
+			return
+		}
+		if body.AutoSaverBelow <= 0 || body.AutoSaverBelow > 100 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "自动省电阈值应在 1~100"})
+			return
+		}
+		if body.AutoRestoreAbove <= body.AutoSaverBelow {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "恢复阈值要大于省电阈值"})
+			return
+		}
+		a.svc.cfg.SetPower(body)
+		a.svc.invalidateSnapshot()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": "省电配置已保存", "power": a.svc.power.Info()})
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 GET / POST"})
+	}
+}
+
+// handlePowerProfile 立刻切档，或恢复基线。
+func (a *API) handlePowerProfile(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
+		return
+	}
+	var body struct {
+		Profile string `json:"profile"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体不是合法 JSON"})
+		return
+	}
+	if err := a.svc.power.Apply(body.Profile); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	a.svc.invalidateSnapshot()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"output": fmt.Sprintf("已切到「%s」：各簇上限已按 %d%% 重设", profileName(body.Profile), cpuPercent(body.Profile)),
+		"power":  a.svc.power.Info(),
+	})
+}
+
+func (a *API) handlePowerRestore(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
+		return
+	}
+	if err := a.svc.power.Restore(); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	a.svc.invalidateSnapshot()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": "已还原到改之前的频率上限", "power": a.svc.power.Info()})
+}
+
+func (a *API) handlePowerDrain(w http.ResponseWriter, r *http.Request) {
+	force := r.URL.Query().Get("force") == "1"
+	rep := a.svc.power.Diagnose(force)
+	items := make([]map[string]any, 0, len(rep.Items))
+	for _, it := range rep.Items {
+		items = append(items, map[string]any{
+			"label":   it.Label,
+			"uid":     it.Uid,
+			"package": it.Package,
+			"mah":     it.Mah,
+			"share":   int(it.Share*10) / 10,
+			"detail":  it.Detail,
+			"kv":      kvs(it.Detail),
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":    rep.OK,
+		"error": rep.Error,
+		"drain": map[string]any{
+			"at":          rep.At,
+			"capacity":    rep.Capacity,
+			"computed":    rep.Computed,
+			"actual_low":  rep.ActualLow,
+			"actual_high": rep.ActualHigh,
+			"unaccounted": rep.Unaccounted,
+			"on_screen":   rep.OnScreen,
+			"off_screen":  rep.OffScreen,
+			"doze":        rep.Doze,
+			"wakefulness": rep.Wakefulness,
+			"items":       items,
+			"notes":       rep.Notes,
+		},
+	})
 }
