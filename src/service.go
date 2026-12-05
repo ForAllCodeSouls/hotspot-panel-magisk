@@ -53,6 +53,7 @@ type Service struct {
 	hsMu     sync.Mutex
 	hsActive bool
 	hsKnown  bool
+	hsAt     time.Time
 
 	traffic *TrafficStore
 	events  *EventLog
@@ -233,6 +234,10 @@ func (s *Service) build() map[string]any {
 	}
 	state["device"] = dev
 	state["upstream"] = up
+	if clients == nil {
+		// JSON 里 null 会让前端 `d.clients.length` 直接抛异常。
+		clients = []Client{}
+	}
 	state["clients"] = clients
 	state["chart"] = chart
 	if s.traffic != nil {
@@ -1131,20 +1136,26 @@ func (s *Service) sceneLoop() {
 	}
 }
 
+// hotspotActiveTTL 是「开关热点」结果的缓存时长。测试里会改小。
+var hotspotActiveTTL = 2 * time.Second
+
 // HotspotActive 报告热点当前是开还是关。
 //
 // 不用每轮跑 dumpsys 去探（贵且慢），而是维护一个"已知状态"：
 // 面板/场景每次成功开关都会记下来；进程刚起来时不知道，就先问一次系统。
 func (s *Service) HotspotActive() bool {
 	s.hsMu.Lock()
-	known, active := s.hsKnown, s.hsActive
+	known, active, at := s.hsKnown, s.hsActive, s.hsAt
 	s.hsMu.Unlock()
-	if known {
+	// 缓存只留 2 秒。以前这里是"记住就永不过期"，结果热点被系统的
+	// 「无客户端自动关闭」关掉之后，面板还认为它开着：点开启回"已在运行"，
+	// 场景引擎也永远不再重开。真机上踩过，热点消失 20 分钟面板一直显示开启。
+	if known && time.Since(at) < hotspotActiveTTL {
 		return active
 	}
 	if s.mock {
 		s.hsMu.Lock()
-		s.hsActive, s.hsKnown = s.mockActive, true
+		s.hsActive, s.hsKnown, s.hsAt = s.mockActive, true, time.Now()
 		active = s.mockActive
 		s.hsMu.Unlock()
 		return active
@@ -1160,7 +1171,7 @@ func (s *Service) HotspotActive() bool {
 		}
 	}
 	s.hsMu.Lock()
-	s.hsActive, s.hsKnown = active, true
+	s.hsActive, s.hsKnown, s.hsAt = active, true, time.Now()
 	s.hsMu.Unlock()
 	return active
 }
@@ -1168,7 +1179,7 @@ func (s *Service) HotspotActive() bool {
 // markHotspot 由开关热点的成功路径调用，记下最新状态。
 func (s *Service) markHotspot(on bool) {
 	s.hsMu.Lock()
-	s.hsActive, s.hsKnown = on, true
+	s.hsActive, s.hsKnown, s.hsAt = on, true, time.Now()
 	s.hsMu.Unlock()
 }
 

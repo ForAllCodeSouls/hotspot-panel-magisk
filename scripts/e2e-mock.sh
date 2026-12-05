@@ -89,6 +89,8 @@ check "负限速被拒" \
 echo
 echo "[设备与限速]"
 check "mock 有 3 台设备" "$(curl -s -b "$COOKIE" "$BASE/api/state" | jget 'len(d["clients"])')" "3"
+check "客户端字段永远是数组" "$(curl -s -b "$COOKIE" "$BASE/api/state" | jget 'type(d["clients"]).__name__')" "list"
+check "热点 SSID 有兜底" "$(curl -s -b "$COOKIE" "$BASE/api/state" | jget 'bool(d["hotspot"]["ssid"] or d["hotspot"]["sys"]["ssid"])')" "True"
 curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' \
     -d '{"down_kbps":3000,"up_kbps":800}' "$BASE/api/clients/all/limit" >/dev/null
 check "全局限速落到 config" "$(cfg 'c["global_limit"]["down_kbps"]')" "3000"

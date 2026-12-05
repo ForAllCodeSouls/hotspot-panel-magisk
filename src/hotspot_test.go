@@ -315,3 +315,25 @@ func TestSoftapStartFailed(t *testing.T) {
 		}
 	}
 }
+
+// 热点被系统「无客户端自动关闭」关掉后，面板必须能重新探到关闭。
+// 旧实现把探测结果永久缓存，"热点已停但面板说开着、点开启回已在运行"。
+func TestHotspotActiveCacheExpires(t *testing.T) {
+	old := hotspotActiveTTL
+	hotspotActiveTTL = 30 * time.Millisecond
+	defer func() { hotspotActiveTTL = old }()
+
+	s := &Service{mock: true}
+	s.markHotspot(true)
+	if !s.HotspotActive() {
+		t.Fatal("刚标记为开，应该返回开")
+	}
+	s.mockActive = false
+	if !s.HotspotActive() {
+		t.Fatal("TTL 内应该吃缓存，仍返回开")
+	}
+	time.Sleep(60 * time.Millisecond)
+	if s.HotspotActive() {
+		t.Fatal("TTL 过期后应重新探测，返回关")
+	}
+}

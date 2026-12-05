@@ -236,7 +236,15 @@ func (c *Collector) CollectHotspot(iface, ifaceIP string, clientCount int) Hotsp
 	if ssid != "" {
 		hot.SSID = ssid
 	}
+	// dumpsys 里读不到 SSID 时用系统 XML 的配置值兜底：热点开着却显示空名字，
+	// 面板上根本认不出这是哪个热点。
+	if hot.SSID == "" && hot.Sys != nil {
+		hot.SSID = hot.Sys.SSID
+	}
 	hot.Band = bandLabel(bandCode, nil)
+	if hot.Band == "" && hot.Sys != nil {
+		hot.Band = hot.Sys.Band
+	}
 	if apIface != "" && !validIface(iface) {
 		hot.Iface = apIface
 	}
