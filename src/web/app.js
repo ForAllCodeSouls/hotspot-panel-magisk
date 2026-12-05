@@ -2330,8 +2330,19 @@
             if (pumping || !queue.length || screenVideo.sb !== sb) return;
             if (sb.updating || ms.readyState !== 'open') return;
             pumping = true;
+            // 攒批再 append：手机出帧在 90~120fps，一帧一个 moof，
+            // 逐帧 append 会让 SourceBuffer 一直处于 updating 状态，
+            // 播放端只能干等（真机实测时间轴只能跑到实时的 30%）。
+            // 一次拼 16 个 box（约 8 个片段、80ms 画面）能把这个开销摊掉。
+            const n = Math.min(queue.length, 16);
+            let total = 0;
+            for (let i = 0; i < n; i++) total += queue[i].length;
+            const merged = new Uint8Array(total);
+            let off = 0;
+            for (let i = 0; i < n; i++) { merged.set(queue[i], off); off += queue[i].length; }
+            queue.splice(0, n);
             try {
-                sb.appendBuffer(queue.shift());
+                sb.appendBuffer(merged);
             } catch (err) {
                 pumping = false;
                 if (err && err.name === 'QuotaExceededError') {
@@ -2353,8 +2364,10 @@
                 const start = b.start(0);
                 if (video.currentTime < start || video.currentTime > end) {
                     video.currentTime = Math.max(start, end - 0.25);
-                } else if (end - video.currentTime > 0.8) {
-                    video.currentTime = end - 0.2;
+                } else if (end - video.currentTime > 1.2) {
+                    // 领先太多说明解码掉队了，跳到画面前沿；阈值放宽到 1.2s，
+                    // 免得正常波动也触发 seek（每次 seek 都会闪一下）
+                    video.currentTime = end - 0.3;
                 }
             }
             pump();
