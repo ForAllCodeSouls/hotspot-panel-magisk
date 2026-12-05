@@ -1241,6 +1241,13 @@ type PhoneHub struct {
 	mockAPN         int
 	lastBattery     PhoneBattery
 	lastBatteryAt   time.Time
+
+	// APN 列表读一次要两三秒（content query + 逐条 sub_id 关系），
+	// 而面板首页每次刷新都带上它。缓存 30 秒，切换/还原时主动失效。
+	apnMu    sync.Mutex
+	apnCache []APN
+	apnErr   string
+	apnAt    time.Time
 }
 
 func NewPhoneHub(mock bool) *PhoneHub {
@@ -1797,8 +1804,32 @@ func (h *PhoneHub) ListAPN() ([]APN, string) {
 		}
 		return list, ""
 	}
-	return listAPNs()
+	// 缓存版：/api/phone 这种高频接口走这里，30 秒内直接给上次的列表。
+	h.apnMu.Lock()
+	if h.apnCache != nil && time.Since(h.apnAt) < apnCacheTTL {
+		list, errText := h.apnCache, h.apnErr
+		h.apnMu.Unlock()
+		return list, errText
+	}
+	h.apnMu.Unlock()
+
+	list, errText := listAPNs()
+	if list != nil {
+		h.apnMu.Lock()
+		h.apnCache, h.apnErr, h.apnAt = list, errText, time.Now()
+		h.apnMu.Unlock()
+	}
+	return list, errText
 }
+
+// invalidateAPN 让下次读走真机（切换、还原、删除之后必须调）。
+func (h *PhoneHub) invalidateAPN() {
+	h.apnMu.Lock()
+	h.apnCache, h.apnAt = nil, time.Time{}
+	h.apnMu.Unlock()
+}
+
+const apnCacheTTL = 30 * time.Second
 
 // SwitchAPN 切换首选 APN，返回逐条尝试记录方便排障。
 //
@@ -1815,7 +1846,9 @@ func (h *PhoneHub) SwitchAPN(id int, cfg *Config) (string, []APNAttempt, error) 
 		return fmt.Sprintf("已切换 APN（id=%d，mock 模式不重启数据）", id), nil, nil
 	}
 	h.backupOriginalAPN(cfg)
-	return switchAPN(id)
+	msg, attempts, err := switchAPN(id)
+	h.invalidateAPN()
+	return msg, attempts, err
 }
 
 // backupOriginalAPN 在首次切换前把 preferapn 行整行存进配置。
@@ -1845,7 +1878,9 @@ func (h *PhoneHub) RestoreAPN(cfg *Config) (string, []APNAttempt, error) {
 	if cfg == nil {
 		return "", nil, fmt.Errorf("配置不可用")
 	}
-	return restoreAPN(cfg.APNOriginalCopy())
+	msg, attempts, err := restoreAPN(cfg.APNOriginalCopy())
+	h.invalidateAPN()
+	return msg, attempts, err
 }
 
 // DiagnoseAPN 供 /api/phone/apn/diag 使用。
