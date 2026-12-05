@@ -83,6 +83,7 @@ type ScreenHub struct {
 	savedTimeout int
 	lastErr      string
 	blackoutAt   time.Time
+	nodeProbeAt  time.Time
 	tickStop     chan struct{}
 
 	frameMu  sync.Mutex
@@ -702,7 +703,24 @@ func (h *ScreenHub) Snapshot() map[string]any {
 	h.mu.Lock()
 	blackout, node, max, errText := h.blackout, h.node, h.nodeMax, h.lastErr
 	saved := h.savedRaw
+	probeAt := h.nodeProbeAt
 	h.mu.Unlock()
+
+	// 节点探测有可能在最开始那一下失败：面板常常是开机自启，那时屏幕还
+	// Dozing，sysfs 的背光目录读不出来，于是 node 一直是空——面板上就会
+	// 显示「节点：未找到」，黑屏按钮也用不了。亮屏后补探一次就正常了，
+	// 这里做成「亮屏 + 没节点 + 距上次探测超过 10 秒」才重试，别每次
+	// 请求都去跑一遍 shell。
+	if node == "" && !h.mock && state == "ON" && time.Since(probeAt) > 10*time.Second {
+		p, m := h.pickNode()
+		h.mu.Lock()
+		h.nodeProbeAt = time.Now()
+		if p != "" {
+			h.node, h.nodeMax = p, m
+			node, max = p, m
+		}
+		h.mu.Unlock()
+	}
 
 	h.frameMu.Lock()
 	frameAt, frameErr := h.frameAt, h.frameErr

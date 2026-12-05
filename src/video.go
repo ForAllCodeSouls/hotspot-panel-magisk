@@ -231,8 +231,25 @@ func probeScreenSize() (int, int) {
 	return 0, 0
 }
 
+// ensureAwake 投屏前把屏幕叫醒并过锁屏。
+// 不叫醒的话 screenrecord 会静默地不出帧，用户看到的是永远空白的画面。
+func ensureAwake() {
+	r := runCmd("dumpsys power | grep -m1 mWakefulness=", 2*time.Second)
+	if strings.Contains(r.Out, "mWakefulness=Awake") {
+		return
+	}
+	runCmd("input keyevent 224", 2*time.Second) // KEYCODE_WAKEUP
+	time.Sleep(400 * time.Millisecond)
+	runCmd("wm dismiss-keyguard", 2*time.Second)
+	time.Sleep(200 * time.Millisecond)
+}
+
 // runOnce 起一次 screenrecord 并读到它自己退出（160 秒上限）。
 func (v *ScreenVideo) runOnce(ctx context.Context) error {
+	// 必须先亮屏再录。真机实测：屏幕处于 Dozing 时起的 screenrecord 进程
+	// 会一直活着但永不出帧（frames 恒为 0），只有重启进程才恢复。
+	ensureAwake()
+
 	cmd := exec.CommandContext(ctx, "/system/bin/screenrecord", screenArgs()...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -243,6 +260,12 @@ func (v *ScreenVideo) runOnce(ctx context.Context) error {
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("启动 screenrecord 失败：%w", err)
 	}
+
+	// 每次退出都必须 Wait 回收：只 Kill 不 Wait 会留下僵尸进程，
+	// 真机上测到过 4 个 Z 状态的 screenrecord 挂在面板进程下面。
+	var waitOnce sync.Once
+	wait := func() { waitOnce.Do(func() { _ = cmd.Wait() }) }
+	defer wait()
 
 	v.mu.Lock()
 	v.startAt = time.Now()
@@ -326,12 +349,13 @@ func (v *ScreenVideo) runOnce(ctx context.Context) error {
 			if cmd.Process != nil {
 				cmd.Process.Kill()
 			}
+			wait()
 			return nil
 
 		case chunk, ok := <-chunks:
 			if !ok {
 				flush()
-				_ = cmd.Wait()
+				wait()
 				if msg := strings.TrimSpace(errBuf.String()); msg != "" {
 					return fmt.Errorf("screenrecord 退出：%s", firstLine(msg))
 				}

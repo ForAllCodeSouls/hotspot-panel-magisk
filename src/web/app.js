@@ -2504,6 +2504,10 @@
             return;
         }
 
+        // 服务端会先把熄屏的手机叫醒（screenrecord 在 Dozing 状态下不出帧），
+        // 这里记一下，好告诉用户"手机刚自己亮了"。
+        const wasOff = screenUI.info && screenUI.info.display_state !== 'ON';
+
         screenMsg('正在拉起 H.264 硬编…');
         try {
             await screenVideoStart();
@@ -2511,7 +2515,9 @@
             $('screen-stage').classList.add('video');
             screenVideo.on = true;
             screenStatStart();
-            screenMsg('H.264 硬编直连 · ' + screenVideo.codec);
+            screenMsg(wasOff
+                ? 'H.264 硬编直连 · 手机原本息屏，已自动唤醒'
+                : 'H.264 硬编直连 · ' + screenVideo.codec);
             renderScreen();
         } catch (err) {
             screenVideoStop();
