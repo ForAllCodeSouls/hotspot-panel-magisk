@@ -129,9 +129,13 @@ func (v *ScreenVideo) Ensure() {
 	go v.loop(ctx)
 }
 
-// Stop 主动停掉编码，释放 MediaCodec。
+// Stop 主动停掉编码，释放 MediaCodec。可重复调用。
 func (v *ScreenVideo) Stop() {
 	v.mu.Lock()
+	if !v.running && v.cancel == nil {
+		v.mu.Unlock()
+		return
+	}
 	cancel := v.cancel
 	v.cancel = nil
 	v.running = false
@@ -454,7 +458,19 @@ func (v *ScreenVideo) Unsubscribe(s *videoSub) {
 	n := len(v.subs)
 	v.mu.Unlock()
 	s.close()
-	if n == 0 {
-		v.Stop() // 没人看就停编码，省电
+	if n > 0 {
+		return
 	}
+	// 最后一个观众走了，先别急着停：刷新页面、切标签都会造成瞬间断连，
+	// 立刻停再起重一次 screenrecord 会白闪一下，还可能两个实例抢屏幕。
+	// 等 8 秒，期间有人回来就直接复用。
+	go func() {
+		time.Sleep(8 * time.Second)
+		v.mu.Lock()
+		idle := len(v.subs) == 0 && v.running
+		v.mu.Unlock()
+		if idle {
+			v.Stop()
+		}
+	}()
 }
