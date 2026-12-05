@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -56,16 +57,22 @@ func (s *videoSub) close() {
 
 // ScreenVideo 管理一路 screenrecord 进程和它的订阅者。
 type ScreenVideo struct {
-	mu     sync.Mutex
-	subs   map[*videoSub]struct{}
-	init   []byte
-	codec  string
-	width  int
-	height int
-	sps    []byte
-	pps    []byte
-	cache  [][]byte // 自上个 IDR 起的段
-	muxer  *mp4Muxer
+	// 诊断用：最近一段时间里「帧数」和「到达间隔合计」，用来比对
+	// 时间轴长度和真实墙钟是不是一致。
+	statN     int
+	statDt    time.Duration
+	statAt    time.Time
+	statChunk int
+	mu        sync.Mutex
+	subs      map[*videoSub]struct{}
+	init      []byte
+	codec     string
+	width     int
+	height    int
+	sps       []byte
+	pps       []byte
+	cache     [][]byte // 自上个 IDR 起的段
+	muxer     *mp4Muxer
 
 	lastNals [][]byte // 最近一帧的裸 NAL，心跳重封用
 	lastAt   time.Time
@@ -383,6 +390,9 @@ func (v *ScreenVideo) runOnce(ctx context.Context) error {
 			dt := c.at.Sub(lastChunkAt)
 			lastChunkAt = c.at
 			chunk := c.data
+			v.mu.Lock()
+			v.statChunk++
+			v.mu.Unlock()
 
 			// 先把这批数据切成完整帧，尾部不完整的留在 pending 里等下一批。
 			var frames [][][]byte
@@ -421,6 +431,26 @@ func (v *ScreenVideo) runOnce(ctx context.Context) error {
 			}
 			if ticks > 4500 {
 				ticks = 4500 // 50ms：管道偶尔攒一批时别把时间轴拉长
+			}
+			v.mu.Lock()
+			v.statN += len(frames)
+			v.statDt += dt
+			if v.statAt.IsZero() {
+				v.statAt = time.Now()
+			}
+			diag := time.Since(v.statAt) > 3*time.Second
+			var sn, sc int
+			var sd time.Duration
+			var sw time.Duration
+			if diag {
+				sn, sc, sd = v.statN, v.statChunk, v.statDt
+				sw = time.Since(v.statAt)
+				v.statN, v.statDt, v.statChunk, v.statAt = 0, 0, 0, time.Now()
+			}
+			v.mu.Unlock()
+			if diag {
+				log.Printf("视频节拍：%d 帧 / %d 批 / dt 合计 %.2fs / 墙钟 %.2fs",
+					sn, sc, sd.Seconds(), sw.Seconds())
 			}
 			for i, f := range frames {
 				emit(f, idrs[i], ticks, false)
