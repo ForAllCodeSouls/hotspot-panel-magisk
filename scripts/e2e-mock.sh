@@ -309,6 +309,10 @@ check "解除封禁" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: applicat
 check "该设备已移出封禁" "$(cfg '"aa:bb:cc:dd:ee:02" not in c.get("blocked", [])')" "True"
 check "访问控制回 off" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' \
     -d '{"mode":"off","auto_macs":[]}' "$BASE/api/router/acl")" "200"
+check "加白名单会说明模式不匹配" "$(curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' \
+    -d '{"mac":"aa:bb:cc:dd:ee:04","allowed":true}' "$BASE/api/router/allow" | jget '"暂不生效" in d["output"]')" "True"
+check "移出白名单有明确回执" "$(curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' \
+    -d '{"mac":"aa:bb:cc:dd:ee:04","allowed":false}' "$BASE/api/router/allow" | jget 'd["output"]')" "已移出白名单：aa:bb:cc:dd:ee:04"
 
 echo
 echo "[屏幕画面]"

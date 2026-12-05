@@ -1190,11 +1190,30 @@ func (a *API) handleRouterAllow(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
 		return
 	}
-	if !validMAC(strings.ToLower(strings.TrimSpace(body.MAC))) {
+	mac := strings.ToLower(strings.TrimSpace(body.MAC))
+	if !validMAC(mac) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "MAC 地址格式不正确"})
 		return
 	}
-	replyResult(w, "", a.svc.SetAllowed(strings.ToLower(strings.TrimSpace(body.MAC)), body.Allowed))
+	if err := a.svc.SetAllowed(mac, body.Allowed); err != nil {
+		replyResult(w, "", err)
+		return
+	}
+	// 以前这里回 {"ok":true} 但不带任何话，面板弹个空提示，用户不知道到底
+	// 加进去了没有。白名单模式里加白名单才有意义，模式不对时要说清楚。
+	mode := normalizeACLMode(a.svc.cfg.RouterCopy().ACLMode)
+	var msg string
+	switch {
+	case body.Allowed && mode != "white":
+		msg = "已加入白名单：" + mac + "（当前访问模式不是白名单，暂不生效）"
+	case body.Allowed:
+		msg = "已加入白名单：" + mac
+	case !body.Allowed && mode == "black":
+		msg = "已加入黑名单：" + mac
+	case !body.Allowed:
+		msg = "已移出白名单：" + mac
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": msg, "mac": mac, "allowed": body.Allowed, "acl_mode": mode})
 }
 
 func (a *API) handleRouterForward(w http.ResponseWriter, r *http.Request) {
