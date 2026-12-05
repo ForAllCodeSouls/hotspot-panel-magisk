@@ -882,12 +882,13 @@ func (a *API) handlePhoneTempGuard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.svc.invalidateSnapshot()
-	msg := "充电温控已关闭"
+	interval := body.MinIntervalMin
+	if interval == 0 {
+		interval = 5
+	}
+	msg := fmt.Sprintf("阈值已保存（%d℃ 停 / %d℃ 恢复 / 间隔 %d 分钟），但温控当前是关闭的：勾上开关才生效",
+		body.StopAt, body.ResumeAt, interval)
 	if body.Enabled {
-		interval := body.MinIntervalMin
-		if interval == 0 {
-			interval = 5
-		}
 		msg = fmt.Sprintf("充电温控已开启：%d℃ 停充，降到 %d℃ 恢复，两次动作之间至少隔 %d 分钟",
 			body.StopAt, body.ResumeAt, interval)
 	}
@@ -918,7 +919,8 @@ func (a *API) handlePhoneSmart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.svc.invalidateSnapshot()
-	msg := "智慧充电已关闭"
+	msg := fmt.Sprintf("参数已保存（目标 %d%%、时段 %s~%s），但智慧充电当前是关闭的：勾上开关才生效",
+		body.Target, body.From, body.To)
 	if body.Enabled {
 		msg = fmt.Sprintf("智慧充电已开启：%s~%s 之间保持 %d%%，%s 前 %d 分钟放行充满（回差 %d%%）",
 			body.From, body.To, body.Target, body.To, body.FillLeadMin, body.Hysteresis)
