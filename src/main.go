@@ -16,7 +16,7 @@ import (
 	_ "time/tzdata" // 内嵌时区库：安卓 root 进程一般没有 /usr/share/zoneinfo
 )
 
-const Version = "1.19.15"
+const Version = "1.19.16"
 
 // DataDir 由 -data 参数决定，模块 API 需要读取日志与配置路径。
 var DataDir = "/data/adb/hotspot-panel"
@@ -50,6 +50,17 @@ func main() {
 	} else {
 		log.Printf("hotspotd %s 启动：mock 模式", Version)
 	}
+
+	go func() {
+		// 预热：第一次打开面板要等 dumpsys + content query 跑完（真机 6~7 秒），
+		// 前面几屏全是空的。进程刚起来本来就有几秒空窗，先自己把这份数据填上，
+		// 用户点进来时快照已经热了。
+		if svc.phone != nil {
+			_ = svc.phone.RefreshBattery()
+			svc.phone.Snapshot(cfg)
+			svc.phone.ListAPN()
+		}
+	}()
 
 	go func() {
 		time.Sleep(2 * time.Second)

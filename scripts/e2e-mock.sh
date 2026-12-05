@@ -250,6 +250,8 @@ check "隔离落盘" "$(cfg 'c["router"]["isolation"]')" "True"
 check "关客户端隔离" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"enabled":false}' "$BASE/api/router/isolation")" "200"
 check "隔离已关闭" "$(cfg 'c["router"]["isolation"]')" "False"
 
+check "非法 ACL 模式被拒" "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"mode":"allow"}' "$BASE/api/router/acl")" "400"
+check "whitelist 别名归一为白名单" "$(curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"mode":"whitelist"}' "$BASE/api/router/acl" >/dev/null; cfg 'c["router"]["acl_mode"]')" "white"
 check "切黑名单" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"mode":"black"}' "$BASE/api/router/acl")" "200"
 check "黑名单落盘" "$(cfg 'c["router"]["acl_mode"]')" "black"
 check "切白名单自动放行在线设备" "$(curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"mode":"white","auto_macs":["3c:5a:b4:11:22:33"]}' "$BASE/api/router/acl" | jget 'len(d) >= 0')" "True"

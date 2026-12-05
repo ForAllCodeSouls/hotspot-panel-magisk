@@ -2470,7 +2470,13 @@
     function renderScreen() {
         const d = screenUI.info;
         if (!d) return;
-        const stateText = d.blackout ? '黑屏·画面照常' : (d.display_state === 'ON' ? '亮屏' : '已熄屏');
+        // Dozing 是"息屏但 AOD 还亮着"，画面里能看到锁屏时钟。
+        // 只按 display_state 判会显示成"已熄屏"，而用户明明看得见画面，
+        // 会以为投屏抓到的是残留帧。
+        const aod = d.wakefulness === 'Dozing' && !d.blackout;
+        const stateText = d.blackout ? '黑屏·画面照常'
+            : d.display_state === 'ON' ? '亮屏'
+            : aod ? '息屏常显(AOD)' : '已熄屏';
         const stageEl = $('screen-stage');
         const videoOn = screenVideo.on || (stageEl && stageEl.classList.contains('video'));
         const modeTag = videoOn ? 'H.264' : 'MJPEG';
@@ -2478,7 +2484,7 @@
         $('screen-note').textContent = `${d.width}x${d.height} · ${stateText} · ${modeTag} ${fpsShow}fps`;
         const kv = [];
         const row = (k, v) => kv.push(`<div class="kv-row"><span>${esc(k)}</span><b>${esc(v)}</b></div>`);
-        row('屏幕', `${d.display_state || '—'} / ${d.wakefulness || '—'}`);
+        row('屏幕', `${d.display_state || '—'} / ${d.wakefulness || '—'}${aod ? '（锁屏常显，不是残留帧）' : ''}`);
         row('背光', d.max_brightness ? `${d.brightness} / ${d.max_brightness}` : '—');
         row('黑屏', d.blackout ? '开（画面照常）' : '关');
         row('节点', d.node || '未找到');

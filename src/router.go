@@ -188,12 +188,23 @@ func activeScheduleMACs(list []Schedule, now time.Time) []string {
 
 func normalizeACLMode(mode string) string {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "black", "whitelist":
+	case "black", "blacklist":
 		return "black"
-	case "white":
+	case "white", "whitelist":
 		return "white"
 	}
 	return "off"
+}
+
+// validACLMode 判断传进来的模式认不认。
+// 以前不认的值会被 normalizeACLMode 悄悄当成 off——调用方（包括面板、
+// curl 脚本、第三方）拿到 200 却什么都没改，排查时得翻源码才知道拼错。
+func validACLMode(mode string) bool {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "off", "black", "blacklist", "white", "whitelist":
+		return true
+	}
+	return false
 }
 
 // normalizeForward 校验一条端口转发，挡掉会写进 iptables 的非法值。

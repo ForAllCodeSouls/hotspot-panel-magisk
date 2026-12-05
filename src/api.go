@@ -1147,6 +1147,13 @@ func (a *API) handleRouterACL(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
 		return
 	}
+	if !validACLMode(body.Mode) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"ok":    false,
+			"error": "mode 只能是 off / white / black",
+		})
+		return
+	}
 	replyResult(w, "访问模式："+normalizeACLMode(body.Mode), a.svc.SetACLMode(body.Mode, body.AutoMACs))
 }
 
