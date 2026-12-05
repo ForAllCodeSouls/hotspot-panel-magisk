@@ -266,15 +266,33 @@ func TestMergeClientsIgnoresHomeLAN(t *testing.T) {
 	}}
 
 	// 认不出热点口：只有名字像热点口的 wlan1 那条留下
-	list, _ := svc.mergeClients(raw, "")
+	list, _ := svc.mergeClients(raw, "", "")
 	if len(list) != 1 || !strings.EqualFold(list[0].MAC, "aa:bb:cc:dd:ee:01") {
 		t.Fatalf("热点关着时不该出现家里设备，得到 %d 台：%+v", len(list), list)
 	}
 
 	// 认得出 wlan1：只保留该口上的邻居
-	list, _ = svc.mergeClients(raw, "wlan1")
+	list, _ = svc.mergeClients(raw, "wlan1", "")
 	if len(list) != 1 || !strings.EqualFold(list[0].MAC, "aa:bb:cc:dd:ee:01") {
 		t.Fatalf("应只保留 wlan1 上的邻居，得到 %d 台", len(list))
+	}
+}
+
+// TestMergeClientsDropsOwnAP 热点口自己的 MAC 被 station dump 列成一台设备时，
+// 不能在列表里出现，更不能触发"新设备接入"推送。
+func TestMergeClientsDropsOwnAP(t *testing.T) {
+	cfg := LoadConfig(filepath.Join(t.TempDir(), "config.json"))
+	svc := NewService(cfg, true)
+	self := "fe:5b:2c:c1:c8:50"
+	raw := RawClients{
+		Stations: []Station{{MAC: self}, {MAC: "aa:bb:cc:dd:ee:02"}},
+	}
+	list, _ := svc.mergeClients(raw, "wlan1", self)
+	if len(list) != 1 || !strings.EqualFold(list[0].MAC, "aa:bb:cc:dd:ee:02") {
+		t.Fatalf("自身 MAC 应被剔除，得到 %d 台：%+v", len(list), list)
+	}
+	if _, ok := svc.firstSeen[strings.ToLower(self)]; ok {
+		t.Error("自身 MAC 不该进 firstSeen（会推一次假接入）")
 	}
 }
 

@@ -156,7 +156,11 @@ func (s *Service) build() map[string]any {
 
 	iface, ifaceIP := s.col.HotspotIface(now)
 	raw := s.col.CollectRawClients(iface)
-	clients, ipByMAC := s.mergeClients(raw, iface)
+	selfMAC := ""
+	if validIface(iface) {
+		selfMAC = ifaceHardwareAddr(iface)
+	}
+	clients, ipByMAC := s.mergeClients(raw, iface, selfMAC)
 
 	// 认不出热点口时，只有邻居表里那个口本身长得像热点口才拿来用。
 	// 否则热点关着的时候会把家里的 WiFi（wlan0）当成热点，把一屋子上网设备
@@ -168,9 +172,6 @@ func (s *Service) build() map[string]any {
 
 	// 有些机型的 station dump 会把 AP 自己的接口 MAC 也列进来，形成一台「没有 IP 的幽灵设备」。
 	// 它不是客户端，出现在列表里既误导又会被当成在线设备参与统计。
-	if m := ifaceHardwareAddr(iface); m != "" {
-		clients = dropClientMO(clients, m)
-	}
 
 	counters := s.col.CollectCounters()
 	s.updateRates(counters, now)
@@ -363,7 +364,7 @@ func (s *Service) updateClientRates(stations []Station, now time.Time) {
 	s.clientPrevAt = now
 }
 
-func (s *Service) mergeClients(raw RawClients, iface string) ([]Client, map[string]string) {
+func (s *Service) mergeClients(raw RawClients, iface, selfMAC string) ([]Client, map[string]string) {
 	byMAC := map[string]*Client{}
 	ipByMAC := map[string]string{}
 	defaultIface := iface
@@ -422,8 +423,14 @@ func (s *Service) mergeClients(raw RawClients, iface string) ([]Client, map[stri
 		c.TxTotal = st.TxBytes
 	}
 
+	// 幽灵 AP 条目必须在这里就剔掉：markSeen 会发"新设备接入"推送，
+	// 如果等 mergeClients 之后再 dropClientMO，就等于先推一次假接入再删掉。
+	// 真机上 wlan1 自己的 MAC（fe:5b:2c:…）每轮都被 station dump 列成一台设备。
 	var list []Client
 	for mac, c := range byMAC {
+		if selfMAC != "" && strings.EqualFold(mac, selfMAC) {
+			continue
+		}
 		c.Vendor = vendorOf(mac)
 		c.SignalBars = signalBars(c.RSSI)
 		c.Name = s.cfg.NameOf(mac)
@@ -1182,6 +1189,8 @@ func ifaceHardwareAddr(iface string) string {
 }
 
 // dropClientMO 把与热点接口 MAC 相同的条目剔掉（幽灵 AP 条目）。
+// 现在这条过滤已经收进 mergeClients（要在发"新设备接入"推送之前），
+// 保留这个函数给测试和历史调用。
 func dropClientMO(clients []Client, mac string) []Client {
 	out := clients[:0]
 	for _, c := range clients {
