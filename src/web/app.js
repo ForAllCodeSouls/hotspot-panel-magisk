@@ -968,7 +968,7 @@
         // 信号
         const bars = $('signal-bars');
         let barHtml = '';
-        for (let i = 0; i < 5; i += 1) {
+        for (let i = 0; i < 4; i += 1) {
             const on = Number(sig.level) >= i + 1 ? ' on' : '';
             barHtml += `<i class="signal-bar${on}"></i>`;
         }
@@ -983,6 +983,25 @@
         if (sig.sinr != null && sig.sinr > 0) row('SINR', `${sig.sinr} dB`);
         if (sig.sim_state) row('SIM', esc(sig.sim_state));
         if (sig.data_state) row('数据', esc(sig.data_state));
+        // 小区那几行：网慢的时候第一件事就是看落在哪个频段、哪个小区，
+        // 是不是被漫游/5G 锚点坑了。
+        const reg = [];
+        if (sig.data_reg) reg.push('数据 ' + esc(sig.data_reg));
+        if (sig.voice_reg) reg.push('语音 ' + esc(sig.voice_reg));
+        if (reg.length) row('注册', reg.join(' · '));
+        if (sig.roaming) row('漫游', esc(sig.roaming === 'NOT_ROAMING' ? '否' : sig.roaming));
+        const cell = [];
+        if (sig.band) cell.push(esc(sig.band));
+        if (sig.bandwidth_khz) cell.push((sig.bandwidth_khz / 1000).toFixed(1) + ' MHz');
+        if (sig.cell_id) cell.push('CI ' + esc(sig.cell_id));
+        if (sig.pci) cell.push('PCI ' + esc(sig.pci));
+        if (sig.tac) cell.push('TAC ' + esc(sig.tac));
+        if (cell.length) row('小区', cell.join(' · '));
+        const nr = [];
+        if (sig.nr_state) nr.push(esc(sig.nr_state));
+        nr.push(sig.nr_available ? '可用' : '不可用');
+        if (sig.radio) nr.push('射频 ' + esc(sig.radio));
+        row('5G', nr.join(' · '));
         $('signal-kv').innerHTML = kv.length ? kv.join('') : `<span class="dim">${esc(sig.error || '没有读到移动网络信息')}</span>`;
 
         // 充电保护

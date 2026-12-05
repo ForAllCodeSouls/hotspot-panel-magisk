@@ -160,8 +160,21 @@ type Signal struct {
 	NetworkType string `json:"network_type"`
 	DataState   string `json:"data_state"`
 	SimState    string `json:"sim_state"`
-	Raw         string `json:"raw,omitempty"`
-	Err         string `json:"error,omitempty"`
+	// 以下来自 mServiceState / mCellIdentity：光有 RSRP 说明不了问题，
+	// "在哪个小区、哪个频段、是不是 5G 锚点、有没有漫游"才解释得了网慢。
+	DataReg   string `json:"data_reg,omitempty"`  // IN_SERVICE / OUT_OF_SERVICE / …
+	VoiceReg  string `json:"voice_reg,omitempty"` // 同上，语音侧
+	Roaming   string `json:"roaming,omitempty"`   // NOT_ROAMING / ROAMING
+	Radio     string `json:"radio,omitempty"`     // LTE / NR / UNKNOWN
+	CellID    int64  `json:"cell_id,omitempty"`   // mCi
+	Pci       int    `json:"pci,omitempty"`       // 物理小区号
+	Tac       int    `json:"tac,omitempty"`       // 跟踪区
+	Band      string `json:"band,omitempty"`      // 频段（B3 / n78 …）
+	Bandwidth int    `json:"bandwidth_khz,omitempty"`
+	NrState   string `json:"nr_state,omitempty"` // NONE / CONNECTED / …
+	NrAvail   bool   `json:"nr_available,omitempty"`
+	Raw       string `json:"raw,omitempty"`
+	Err       string `json:"error,omitempty"`
 }
 
 var (
@@ -247,6 +260,118 @@ func levelFromRsrp(rsrp, rssi int) int {
 	}
 }
 
+var (
+	reSvcDataReg   = regexp.MustCompile(`mDataRegState=(\d+)\(([^)]*)\)`)
+	reSvcVoiceReg  = regexp.MustCompile(`mVoiceRegState=(\d+)\(([^)]*)\)`)
+	reSvcRoaming   = regexp.MustCompile(`roamingType=([A-Z_]+)`)
+	reSvcDataRadio = regexp.MustCompile(`getRilDataRadioTechnology=\d+\(([^)]*)\)`)
+	reSvcCellMci   = regexp.MustCompile(`mCi=(\d+)`)
+	reSvcCellPci   = regexp.MustCompile(`mPci=(\d+)`)
+	reSvcCellTac   = regexp.MustCompile(`mTac=(\d+)`)
+	reSvcCellBands = regexp.MustCompile(`mBands=\[([0-9,]+)\]`)
+	reSvcCellBw    = regexp.MustCompile(`mBandwidth=(\d+)`)
+	reSvcNrState   = regexp.MustCompile(`nrState=([A-Z_]+)`)
+	reSvcNrAvail   = regexp.MustCompile(`isNrAvailable = (true|false)`)
+)
+
+// bandName 把 mBands 里的编号写成人话：LTE 是 B3，5G 是 n78。
+func bandName(band string, radio string) string {
+	band = strings.TrimSpace(band)
+	if band == "" {
+		return ""
+	}
+	if strings.Contains(strings.ToUpper(radio), "NR") {
+		return "n" + band
+	}
+	return "B" + band
+}
+
+// parseServiceState 从 mServiceState 里取注册状态、漫游、小区和 5G 标志。
+//
+// Android 11 的 telephony.registry 是所有 subscription 的记录连在一起，
+// 第一段经常是没插卡/没注册的那一路（OUT_OF_SERVICE、mCi 全空）。所以优先
+// 找 mDataRegState=0(IN_SERVICE) 的那一段，找不到再用第一段兜底。
+func parseServiceState(registry string) (ServiceState, bool) {
+	var st ServiceState
+	lines := strings.Split(registry, "\n")
+	at := -1
+	for i, l := range lines {
+		if !strings.Contains(l, "mServiceState=") {
+			continue
+		}
+		if at < 0 {
+			at = i
+		}
+		if strings.Contains(l, "mDataRegState=0(") {
+			at = i
+			break
+		}
+	}
+	if at < 0 {
+		return st, false
+	}
+	line := lines[at]
+	// 有些版本把 NetworkRegistrationInfo 折到下一行
+	if strings.Count(line, "NetworkRegistrationInfo{") > 0 && !strings.Contains(line, "dataSpecificInfo") && at+1 < len(lines) {
+		line += " " + lines[at+1]
+	}
+	st.OK = true
+	if m := reSvcDataReg.FindStringSubmatch(line); m != nil {
+		st.DataReg = m[2]
+	}
+	if m := reSvcVoiceReg.FindStringSubmatch(line); m != nil {
+		st.VoiceReg = m[2]
+	}
+	if m := reSvcRoaming.FindStringSubmatch(line); m != nil {
+		st.Roaming = m[1]
+	}
+	if m := reSvcDataRadio.FindStringSubmatch(line); m != nil {
+		st.Radio = strings.ToUpper(m[1])
+	}
+	if m := reSvcCellMci.FindStringSubmatch(line); m != nil {
+		st.CellID, _ = strconv.ParseInt(m[1], 10, 64)
+	}
+	if m := reSvcCellPci.FindStringSubmatch(line); m != nil {
+		st.Pci = atoiSafe(m[1])
+	}
+	if m := reSvcCellTac.FindStringSubmatch(line); m != nil {
+		st.Tac = atoiSafe(m[1])
+	}
+	if m := reSvcCellBands.FindStringSubmatch(line); m != nil {
+		bands := strings.Split(m[1], ",")
+		st.Band = bandName(bands[0], st.Radio)
+	}
+	if m := reSvcCellBw.FindStringSubmatch(line); m != nil {
+		st.Bandwidth, _ = strconv.Atoi(m[1])
+	}
+	if m := reSvcNrState.FindStringSubmatch(line); m != nil {
+		st.NrState = m[1]
+	}
+	if m := reSvcNrAvail.FindStringSubmatch(line); m != nil {
+		st.NrAvail = m[1] == "true"
+	}
+	if st.Radio != "" {
+		st.Radio = strings.ReplaceAll(st.Radio, "LTE", "LTE")
+	}
+	return st, true
+}
+
+// ServiceState 是 parseServiceState 的结果，给 Signal 兜底用。
+type ServiceState struct {
+	OK        bool
+	DataReg   string
+	VoiceReg  string
+	Roaming   string
+	Radio     string
+	CellID    int64
+	Pci       int
+	Tac       int
+	Band      string
+	Bandwidth int
+	NrState   string
+	NrAvail   bool
+}
+
 // collectSignal 在真机上取一次信号，运营商/网络类型走 getprop 兜底。
 func collectSignal() Signal {
 	reg := runCmd("dumpsys telephony.registry", 8*time.Second)
@@ -277,6 +402,27 @@ func collectSignal() Signal {
 	s.NetworkType = firstProp(props["gsm.network.type"])
 	s.DataState = firstProp(props["gsm.data.state"])
 	s.SimState = firstProp(props["gsm.sim.state"])
+
+	// gsm.data.state 这个属性在一加 8T / Android 11 上根本不存在，
+	// 面板的"数据"那一行一直是空的。真正可靠的是 mServiceState 里的
+	// mDataRegState，顺手把小区的信息一起取出来。
+	if st, ok := parseServiceState(reg.Out); ok && st.OK {
+		if s.DataState == "" {
+			s.DataState = st.DataReg
+		}
+		s.DataReg = st.DataReg
+		s.VoiceReg = st.VoiceReg
+		s.Roaming = st.Roaming
+		if st.Radio != "" && st.Radio != "UNKNOWN" {
+			s.Radio = st.Radio
+			if !strings.Contains(strings.ToUpper(s.NetworkType), st.Radio) {
+				s.NetworkType = st.Radio
+			}
+		}
+		s.CellID, s.Pci, s.Tac = st.CellID, st.Pci, st.Tac
+		s.Band, s.Bandwidth = st.Band, st.Bandwidth
+		s.NrState, s.NrAvail = st.NrState, st.NrAvail
+	}
 	if s.Operator == "" && s.SimState == "" && s.NetworkType == "" && !s.OK {
 		s.Err = "当前环境读不到移动网络信息（可能是模拟器或 WiFi 平板）"
 	}
