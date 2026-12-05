@@ -2222,7 +2222,7 @@
     // 视频投屏状态。on=true 表示当前是 H.264/MSE 模式（否则跑 MJPEG）。
     const screenVideo = {
         on: false, codec: '', fps: 0, err: '', stopByUser: false,
-        abort: null, reader: null, ms: null, sb: null, objURL: '', queue: [], relink: 0
+        abort: null, reader: null, ms: null, sb: null, objURL: '', queue: [], relink: 0, pumpTimer: null
     };
 
     // HTTP 分块传输会把一个 moof 拦腰切断，而 appendBuffer 只吃完整 box，
@@ -2264,6 +2264,7 @@
         screenVideo.ms = null;
         screenVideo.sb = null;
         screenVideo.queue = [];
+        if (screenVideo.pumpTimer) { clearInterval(screenVideo.pumpTimer); screenVideo.pumpTimer = null; }
         screenVideo.on = false;
         const video = $('screen-video');
         if (video) {
@@ -2288,7 +2289,8 @@
 
         const ctrl = new AbortController();
         screenVideo.abort = ctrl;
-        const res = await fetch(`/api/screen/video?ts=${Date.now()}`, {
+        const q = ($('screen-quality') && $('screen-quality').value) || 'std';
+        const res = await fetch(`/api/screen/video?ts=${Date.now()}&q=${encodeURIComponent(q)}`, {
             credentials: 'same-origin', signal: ctrl.signal
         });
         if (!res.ok) {
@@ -2326,6 +2328,10 @@
 
         const queue = screenVideo.queue;
         let pumping = false;
+        // 定时泵：只靠 updateend 驱动的话，一旦某次 append 迟迟不结束，
+        // 队列就会一直堆着没人推。25ms 兜一次底，代价可以忽略。
+        if (screenVideo.pumpTimer) clearInterval(screenVideo.pumpTimer);
+        screenVideo.pumpTimer = setInterval(() => pump(), 25);
         const pump = () => {
             if (pumping || !queue.length || screenVideo.sb !== sb) return;
             if (sb.updating || ms.readyState !== 'open') return;
@@ -2334,7 +2340,7 @@
             // 逐帧 append 会让 SourceBuffer 一直处于 updating 状态，
             // 播放端只能干等（真机实测时间轴只能跑到实时的 30%）。
             // 一次拼 16 个 box（约 8 个片段、80ms 画面）能把这个开销摊掉。
-            const n = Math.min(queue.length, 16);
+            const n = Math.min(queue.length, 32);
             let total = 0;
             for (let i = 0; i < n; i++) total += queue[i].length;
             const merged = new Uint8Array(total);
@@ -2364,11 +2370,12 @@
                 const start = b.start(0);
                 if (video.currentTime < start || video.currentTime > end) {
                     video.currentTime = Math.max(start, end - 0.25);
-                } else if (end - video.currentTime > 1.2) {
-                    // 领先太多说明解码掉队了，跳到画面前沿；阈值放宽到 1.2s，
-                    // 免得正常波动也触发 seek（每次 seek 都会闪一下）
-                    video.currentTime = end - 0.3;
+                } else if (end - video.currentTime > 0.8) {
+                    // 落后 0.8 秒以上就算掉队，直接贴到画面前沿。
+                    // 监控画面要的是"现在"，不是补播。
+                    video.currentTime = end - 0.15;
                 }
+                if (screenVideo.relink) screenVideo.relink = 0;   // 有画面就重置重连计数
             }
             pump();
         });
@@ -2399,7 +2406,7 @@
                         // MSE 会整段拒绝，画面就定住不动（这正是之前"卡住"的
                         // 由来）。积压太多说明本机解码跟不上，直接重连拿新的
                         // IDR，画面闪一下但能立刻恢复流畅。
-                        if (queue.length > 600) {
+                        if (queue.length > 900) {
                             queue.length = 0;
                             if (screenVideo.abort) screenVideo.abort.abort();
                             screenVideo.relink = 0;
@@ -2414,7 +2421,9 @@
             if (!screenVideo.stopByUser && !screenVideo.err) screenVideo.err = '流已结束';
             // 服务端踢连接多半是分辨率变了（旋转屏幕），自动重连一次拿新参数。
             // 连续失败就停下来，别把浏览器拖进无限重连。
-            if (!screenVideo.stopByUser && screenUI.live && screenVideo.relink < 3) {
+            // 服务端踢连接有两种：换分辨率、客户端跟不上。两种都该重连，
+            // 所以放宽到 30 次；真的连不上（比如没 root）由错误信息兜住。
+            if (!screenVideo.stopByUser && screenUI.live && screenVideo.relink < 30) {
                 screenVideo.relink++;
                 setTimeout(() => {
                     if (screenUI.live && !screenVideo.stopByUser) {
@@ -2661,6 +2670,14 @@
         // 切模式时如果正在播，直接按新模式重连
         $('screen-mode').addEventListener('change', () => {
             if (screenUI.live) screenLive(true);
+        });
+        // 换画质档：服务端要重启编码器，这边重连一次就吃到新尺寸了
+        $('screen-quality').addEventListener('change', () => {
+            if (screenUI.live && screenVideo.on) {
+                screenMsg('正在切换画质…');
+                screenVideoStart().then(() => { screenVideo.on = true; })
+                    .catch((e) => screenMsg('切换失败：' + (e.message || e), 'err'));
+            }
         });
         // 页面切到后台就把编码停掉，别一直烧电
         document.addEventListener('visibilitychange', () => {

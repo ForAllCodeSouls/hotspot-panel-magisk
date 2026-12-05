@@ -29,12 +29,30 @@ import (
 )
 
 const (
-	videoMaxLongSide = 960 // 长边上限，一加 8T 是 1080x2400 → 432x960
-	videoBitrate     = 4500000
-	videoTimeLimit   = 160 // screenrecord 上限 180，留余量
-	videoIdleGap     = 700 * time.Millisecond
-	videoCacheMax    = 120 // 缓存自上个 IDR 起的段，给新客户端秒开
+	videoTimeLimit = 160 // screenrecord 上限 180，留余量
+	videoIdleGap   = 700 * time.Millisecond
+	videoCacheMax  = 240 // 缓存自上个 IDR 起的段，给新客户端秒开
 )
+
+// videoProfile 是一档画质。手机屏幕通常 120Hz，编码器就按 120fps 出帧，
+// 弱机或弱网吃不消。给用户一个往下调的档位，比什么都救急。
+type videoProfile struct {
+	Long    int // 长边像素上限
+	Bitrate int
+}
+
+var videoProfiles = map[string]videoProfile{
+	"low":  {Long: 720, Bitrate: 2000000},  // 324x720
+	"std":  {Long: 960, Bitrate: 4500000},  // 432x960
+	"high": {Long: 1200, Bitrate: 8000000}, // 540x1200
+}
+
+func profileOf(name string) (videoProfile, string) {
+	if p, ok := videoProfiles[name]; ok {
+		return p, name
+	}
+	return videoProfiles["std"], "std"
+}
 
 // errNoVideoYet 表示编码器还没吐出第一帧，前端可以稍后重试。
 var errNoVideoYet = errors.New("编码器还没吐出关键帧")
@@ -77,6 +95,10 @@ type ScreenVideo struct {
 	lastNals [][]byte // 最近一帧的裸 NAL，心跳重封用
 	lastAt   time.Time
 
+	prof     videoProfile
+	profName string
+	dropped  int64 // 因跟不上被踢掉的观看者人次，只做诊断
+
 	running  bool
 	cancel   context.CancelFunc
 	frames   int64
@@ -86,9 +108,12 @@ type ScreenVideo struct {
 }
 
 func newScreenVideo() *ScreenVideo {
+	p, name := profileOf("")
 	return &ScreenVideo{
-		subs:  map[*videoSub]struct{}{},
-		muxer: newMP4Muxer(),
+		subs:     map[*videoSub]struct{}{},
+		muxer:    newMP4Muxer(),
+		prof:     p,
+		profName: name,
 	}
 }
 
@@ -107,6 +132,8 @@ func (v *ScreenVideo) Info() map[string]any {
 		"subs":     len(v.subs),
 		"error":    v.lastErr,
 		"restarts": v.restarts,
+		"profile":  v.profName,
+		"dropped":  v.dropped,
 	}
 	if !v.startAt.IsZero() {
 		out["uptime_s"] = int(time.Since(v.startAt).Seconds())
@@ -140,6 +167,22 @@ func (v *ScreenVideo) Ensure() {
 	v.cancel = cancel
 	v.mu.Unlock()
 	go v.loop(ctx)
+}
+
+// SetProfile 切换到指定画质档。档位真的变了就重启编码器，
+// 老观看者会被断开，前端重连后按新尺寸重新拿 init。
+func (v *ScreenVideo) SetProfile(name string) string {
+	p, key := profileOf(name)
+	v.mu.Lock()
+	if v.profName == key {
+		v.mu.Unlock()
+		return key
+	}
+	v.prof, v.profName = p, key
+	v.mu.Unlock()
+	v.Stop()
+	v.Ensure()
+	return key
 }
 
 // Stop 主动停掉编码，释放 MediaCodec。可重复调用。
@@ -179,14 +222,14 @@ func (v *ScreenVideo) loop(ctx context.Context) {
 }
 
 // screenArgs 按屏幕尺寸算录制参数。
-func screenArgs() []string {
+func screenArgs(p videoProfile) []string {
 	args := []string{
 		"--output-format=h264",
-		fmt.Sprintf("--bit-rate=%d", videoBitrate),
+		fmt.Sprintf("--bit-rate=%d", p.Bitrate),
 		fmt.Sprintf("--time-limit=%d", videoTimeLimit),
 	}
 	if w, h := probeScreenSize(); w > 0 {
-		tw, th := fitSize(w, h, videoMaxLongSide)
+		tw, th := fitSize(w, h, p.Long)
 		args = append(args, fmt.Sprintf("--size=%dx%d", tw, th))
 	}
 	return append(args, "-")
@@ -263,7 +306,15 @@ func (v *ScreenVideo) runOnce(ctx context.Context) error {
 	// 会一直活着但永不出帧（frames 恒为 0），只有重启进程才恢复。
 	ensureAwake()
 
-	cmd := exec.CommandContext(ctx, "/system/bin/screenrecord", screenArgs()...)
+	v.mu.Lock()
+	prof := v.prof
+	// 换档后旧 init 已经不是这个尺寸了，必须清掉，让 Subscribe 重等关键帧
+	v.init = nil
+	v.cache = v.cache[:0]
+	v.width, v.height = 0, 0
+	v.mu.Unlock()
+
+	cmd := exec.CommandContext(ctx, "/system/bin/screenrecord", screenArgs(prof)...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return err
@@ -334,18 +385,21 @@ func (v *ScreenVideo) runOnce(ctx context.Context) error {
 		if len(v.cache) < videoCacheMax {
 			v.cache = append(v.cache, seg)
 		}
-		subs := make([]*videoSub, 0, len(v.subs))
+		// 广播必须在锁内做：失败就直接把这一路关掉，而关 channel 必须和
+		// 发送互斥，否则另一路 emit 正在发就会 panic。
+		// 注意这里**绝不能丢单帧**：H.264 的 P 帧依赖前帧，丢一个之后
+		// MSE 会整段拒收，画面永久定住——这正是"看着看着就不动了"的由来。
 		for s := range v.subs {
-			subs = append(subs, s)
-		}
-		v.mu.Unlock()
-
-		for _, s := range subs {
 			select {
 			case s.ch <- seg:
-			default: // 客户端跟不上就丢这一帧，别把整条链路拖死
+			default:
+				s.close()
+				delete(v.subs, s)
+				v.dropped++
+				log.Printf("投屏观众跟不上，已断开这一路（会让前端重连拿新关键帧）")
 			}
 		}
+		v.mu.Unlock()
 	}
 
 	// pending 是"还没凑齐的一帧"（一个帧可能被拆在两个 chunk 里），
@@ -497,7 +551,7 @@ func (v *ScreenVideo) setParam(sps, pps []byte) {
 	w, h := v.width, v.height
 	if w == 0 {
 		pw, ph := probeScreenSize()
-		w, h = fitSize(pw, ph, videoMaxLongSide)
+		w, h = fitSize(pw, ph, v.prof.Long)
 	}
 	v.muxer.setParam(v.sps, v.pps, w, h)
 	init := v.muxer.Init()
@@ -563,7 +617,7 @@ func (v *ScreenVideo) Subscribe() (*videoSub, error) {
 		v.mu.Unlock()
 		return nil, errNoVideoYet
 	}
-	s := &videoSub{ch: make(chan []byte, 256)}
+	s := &videoSub{ch: make(chan []byte, 512)}
 	v.subs[s] = struct{}{}
 	init := v.init
 	cache := append([][]byte{}, v.cache...)

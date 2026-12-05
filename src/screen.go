@@ -584,6 +584,7 @@ func (h *ScreenHub) Tap(x, y int) (string, error) {
 	if res.Code != 0 {
 		return "", fmt.Errorf("点击失败：%s", res.Fail())
 	}
+	log.Printf("投屏点击 %d,%d", x, y)
 	return fmt.Sprintf("已点击 %d,%d", x, y), nil
 }
 
@@ -603,6 +604,7 @@ func (h *ScreenHub) Swipe(x1, y1, x2, y2, ms int) (string, error) {
 	if h.mock {
 		return fmt.Sprintf("mock 滑动 %d,%d→%d,%d %dms", x1, y1, x2, y2, ms), nil
 	}
+	log.Printf("投屏滑动 %d,%d→%d,%d %dms", x1, y1, x2, y2, ms)
 	res := runCmd(fmt.Sprintf("input swipe %d %d %d %d %d", x1, y1, x2, y2, ms), 4*time.Second)
 	if res.Code != 0 {
 		return "", fmt.Errorf("滑动失败：%s", res.Fail())
@@ -1011,6 +1013,10 @@ func (a *API) handleScreenVideoInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 点探测就顺手把编码器拉起来，等前端连流时已经有关键帧了
+	// 画质档：?q=low|std|high。换档会重启编码器，前端会自己重连。
+	if q := r.URL.Query().Get("q"); q != "" {
+		a.video.SetProfile(q)
+	}
 	a.video.Ensure()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "video": a.video.Info()})
 }
