@@ -277,3 +277,23 @@ func TestMergeClientsIgnoresHomeLAN(t *testing.T) {
 		t.Fatalf("应只保留 wlan1 上的邻居，得到 %d 台", len(list))
 	}
 }
+
+// TestSoftapStartFailed 这个命令失败时退出码依然是 0，只能看文字。
+// 漏判的后果是面板显示"开启成功"，实际热点没起来。
+func TestSoftapStartFailed(t *testing.T) {
+	bad := []string{
+		"Soft AP failed to start. Please check config parameters",
+		"ERROR: something wrong",
+	}
+	for _, s := range bad {
+		if !softapStartFailed(s) {
+			t.Errorf("应判为失败：%q", s)
+		}
+	}
+	good := []string{"Soft AP started successfully", "", "started"}
+	for _, s := range good {
+		if softapStartFailed(s) {
+			t.Errorf("不该判为失败：%q", s)
+		}
+	}
+}

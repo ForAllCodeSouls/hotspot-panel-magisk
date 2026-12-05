@@ -114,11 +114,20 @@ func (s *Service) startHotspot(hc HotspotConfig) (string, error) {
 		return "", err
 	}
 
+	// 已经开着就直接返回：跟系统抢着开，`cmd wifi start-softap` 会打印
+	// "Soft AP failed to start" 但退出码是 0，面板于是显示"成功"，
+	// 实际是两次启动打架。真机上手动点开启 + 开机自启同时触发就撞上了。
+	if s.HotspotActive() {
+		s.cfg.Hotspot = normalized
+		_ = s.cfg.Save()
+		return "热点已在运行", nil
+	}
+
 	var last cmdResult
 	for _, compact := range []bool{false, true} {
 		cmd := buildStartHotspotCommand(normalized, compact)
 		last = runCmd(cmd, 25*time.Second)
-		if last.Code == 0 {
+		if last.Code == 0 && !softapStartFailed(last.Text()) {
 			s.cfg.Hotspot = normalized
 			_ = s.cfg.Save()
 			time.Sleep(600 * time.Millisecond)
@@ -127,11 +136,31 @@ func (s *Service) startHotspot(hc HotspotConfig) (string, error) {
 		}
 	}
 
+	// 退出码 0 但输出说失败（也可能是跟别的启动撞了）：等它真的起来。
+	if last.Code == 0 {
+		for i := 0; i < 6; i++ {
+			time.Sleep(500 * time.Millisecond)
+			if s.HotspotActive() {
+				s.cfg.Hotspot = normalized
+				_ = s.cfg.Save()
+				s.resetPrev()
+				return "热点已开启", nil
+			}
+		}
+	}
+
 	output := last.Text()
 	if output == "" {
 		output = fmt.Sprintf("退出码 %d", last.Code)
 	}
 	return output, fmt.Errorf("热点开启失败：%s", firstLine(output))
+}
+
+// softapStartFailed 判断 `cmd wifi start-softap` 的输出是不是在报失败。
+// 这个命令失败时退出码仍然是 0，只能看文字。
+func softapStartFailed(out string) bool {
+	low := strings.ToLower(out)
+	return strings.Contains(low, "failed") || strings.Contains(low, "error")
 }
 
 func (s *Service) stopHotspot() (string, error) {

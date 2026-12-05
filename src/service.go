@@ -1142,11 +1142,14 @@ func (s *Service) HotspotActive() bool {
 		s.hsMu.Unlock()
 		return active
 	}
-	// 真机：靠 iface 上有地址 + 客户端列表判断，比 dumpsys 稳
+	// 真机：热点口在、带地址，就算开着——不依赖具体网段。
+	// 再退一步用 192.168.4x 网段兜底，覆盖"热点口名字不在白名单里"的老 ROM。
 	active = false
 	if s.col != nil {
-		if snap, ok := s.col.quickHotspotActive(); ok {
-			active = snap
+		if name, ip := s.col.HotspotIface(time.Now()); validIface(name) && ip != "" {
+			active = true
+		} else if snap, ok := s.col.quickHotspotActive(); ok && snap {
+			active = true
 		}
 	}
 	s.hsMu.Lock()
