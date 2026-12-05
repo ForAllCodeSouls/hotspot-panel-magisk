@@ -517,13 +517,23 @@ func (h *ScreenHub) blackoutLoop(stop chan struct{}) {
 			h.mu.Unlock()
 			return
 		}
-		node := h.node
+		node, raw := h.node, h.savedRaw
 		h.mu.Unlock()
 
 		if err := writeIntFile(node, 0); err != nil {
 			h.mu.Lock()
 			h.lastErr = "背光压制失败：" + err.Error()
 			h.mu.Unlock()
+		}
+		// 写完必须复查一次。写背光在锁外，如果正好撞上"关黑屏"，
+		// 就会出现 disableLocked 已经写好原亮度、这里又补一刀 0 的情况——
+		// 状态显示"已恢复亮屏"，手机却还是黑的。真机上踩过。
+		h.mu.Lock()
+		still := h.blackout
+		h.mu.Unlock()
+		if !still {
+			writeIntFile(node, raw)
+			return
 		}
 		n++
 		if n%2 == 0 {
