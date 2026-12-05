@@ -1161,6 +1161,20 @@ canvas {
     color: var(--muted);
 }
 
+/* 黑屏功能残留的「插电常亮」提示：要看得见，别被当成普通说明文字 */
+.dim.warn {
+    color: var(--amber);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.btn.sm {
+    padding: 4px 10px;
+    font-size: 12px;
+}
+
 .module-kv b {
     font-weight: 500;
     word-break: break-all;

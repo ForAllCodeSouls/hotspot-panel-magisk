@@ -2486,6 +2486,8 @@
         if (d.frame_error) row('取帧', d.frame_error);
         $('screen-kv').innerHTML = kv.join('');
         $('btn-screen-blackout').textContent = d.blackout ? '恢复亮屏' : '黑屏（画面保留）';
+        const stayHint = $('screen-stayon-hint');
+        if (stayHint) stayHint.hidden = !d.leftover_stay_on;
 
         // 熄屏时截出来就是一张黑图。不提示的话，用户会以为投屏坏了。
         const cover = $('screen-cover');
@@ -2637,6 +2639,14 @@
             setTimeout(loadScreen, 700);
             screenRefreshFrame(800);
         });
+        const restoreBtn = $('btn-screen-restore-power');
+        if (restoreBtn) {
+            restoreBtn.addEventListener('click', async () => {
+                const r = await api('/api/screen/restore-power', { method: 'POST', body: {} });
+                $('screen-msg').textContent = r.ok ? r.output : ('还原失败：' + (r.error || ''));
+                await loadScreen();
+            });
+        }
         $('btn-screen-blackout').addEventListener('click', async () => {
             const on = !(screenUI.info && screenUI.info.blackout);
             const r = await post('/api/screen/blackout', { enabled: on });

@@ -118,6 +118,7 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("/api/screen/key", a.auth(a.handleScreenKey))
 	mux.HandleFunc("/api/screen/blackout", a.auth(a.handleScreenBlackout))
 	mux.HandleFunc("/api/screen/wake", a.auth(a.handleScreenWake))
+	mux.HandleFunc("/api/screen/restore-power", a.auth(a.handleScreenRestorePower))
 	return mux
 }
 

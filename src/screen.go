@@ -43,8 +43,10 @@ const (
 	screenFPS          = 2
 	screenGrabTimeout  = 4 * time.Second
 	screenBlackoutTick = 2 * time.Second
-	screenMaxViewers   = 4
-	blackoutStateFile  = "screen_blackout.json"
+	// 黑屏最多开这么久，到点自动恢复亮屏（防止进程被硬杀后一直不熄屏）
+	screenBlackoutMax = 30 * time.Minute
+	screenMaxViewers  = 4
+	blackoutStateFile = "screen_blackout.json"
 )
 
 // 1×1 透明 PNG：mock 模式下当占位帧，e2e 靠它的头两个字节判断是 PNG。
@@ -359,6 +361,13 @@ func displayPower() (string, string) {
 
 // ---------------------------------------------------------------- 黑屏开关
 
+// BlackoutOn 当前是否处于黑屏模式。
+func (h *ScreenHub) BlackoutOn() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.blackout
+}
+
 func (h *ScreenHub) SetBlackout(on bool) (string, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -400,7 +409,9 @@ func (h *ScreenHub) enableLocked() (string, error) {
 	}
 	// stayon 只对「插电」生效。没插电时系统照旧按息屏超时灭屏，
 	// Display Power 一变 OFF，画面就成了全黑图。所以黑屏期间把超时拉长。
-	putSettingInt("system", "screen_off_timeout", 1800000)
+	// 只拉 10 分钟：够采几百帧，又不会在进程被硬杀之后让手机 30 分钟不熄屏
+	// （真机上就残留过一个 1800000，用户抱怨"老亮我屏"）。
+	putSettingInt("system", "screen_off_timeout", 600000)
 
 	// 顺序不能反：先让屏幕逻辑上亮着，再关背光。
 	// Display Power 是 OFF 的时候 screencap 只有一张黑图。
@@ -435,7 +446,8 @@ func (h *ScreenHub) enableLocked() (string, error) {
 	go h.blackoutLoop(h.tickStop)
 	h.saveState()
 
-	return fmt.Sprintf("已进入黑屏模式：画面照常输出，背光关闭（原亮度 %d/%d）", raw, max), nil
+	return fmt.Sprintf("已进入黑屏模式：画面照常输出，背光关闭（原亮度 %d/%d），%s 后自动恢复",
+		raw, max, screenBlackoutMax), nil
 }
 
 func (h *ScreenHub) disableLocked() (string, error) {
@@ -443,22 +455,24 @@ func (h *ScreenHub) disableLocked() (string, error) {
 		close(h.tickStop)
 		h.tickStop = nil
 	}
-	h.removeState()
 
 	if h.mock {
 		h.blackout = false
+		h.removeState()
 		return "已恢复亮屏（mock）", nil
 	}
 	if h.node == "" {
 		h.blackout = false
+		h.removeState()
 		return "已退出黑屏（没有记录到背光节点）", nil
 	}
-	// 恢复顺序：先还背光，再还设置，最后还 stayon。
-	// 反过来的话，stayon=false 可能立刻触发灭屏，写回去的值白写。
-	if err := writeIntFile(h.node, h.savedRaw); err != nil {
-		h.blackout = false
-		return "", fmt.Errorf("恢复背光失败：%v", err)
-	}
+
+	// 恢复顺序：先还背光，再还设置，最后还 stayon —— 反过来的话
+	// stayon=false 可能立刻触发灭屏，写回去的亮度值感觉白写。
+	// 但**背光写失败也必须继续还设置**：节点被系统重挂很常见，一旦提前 return，
+	// stay_on_while_plugged_in 和 screen_off_timeout 就会永久留在黑屏时的值，
+	// 表现成"插着电就永不熄屏"。真机上踩过，就是这么留下 7 和 1800000 的。
+	backlightErr := writeIntFile(h.node, h.savedRaw)
 	putSettingInt("system", "screen_brightness", h.savedSet)
 	putSettingInt("system", "screen_brightness_mode", h.savedMode)
 	if h.savedTimeout > 0 {
@@ -466,6 +480,10 @@ func (h *ScreenHub) disableLocked() (string, error) {
 	}
 	setStayOn(h.savedStay != 0)
 	h.blackout = false
+	h.removeState()
+	if backlightErr != nil {
+		return "", fmt.Errorf("恢复背光失败：%v（亮度与常亮设置已还原）", backlightErr)
+	}
 	return fmt.Sprintf("已恢复亮屏（背光 %d）", h.savedRaw), nil
 }
 
@@ -482,6 +500,17 @@ func (h *ScreenHub) blackoutLoop(stop chan struct{}) {
 		case <-ticker.C:
 		}
 		h.mu.Lock()
+		// 忘关的护栏：黑屏最长 screenBlackoutMax，到点自己恢复。
+		// 没有这条，一次黑屏没退出就等于把手机的常亮/息屏超时改了一直不还。
+		if h.blackout && !h.blackoutAt.IsZero() && time.Since(h.blackoutAt) > screenBlackoutMax {
+			if msg, err := h.disableLocked(); err != nil {
+				log.Printf("黑屏超时自动恢复失败：%v", err)
+			} else {
+				log.Printf("黑屏已满 %s，自动恢复：%s", screenBlackoutMax, msg)
+			}
+			h.mu.Unlock()
+			return
+		}
 		if !h.blackout || h.node == "" {
 			h.mu.Unlock()
 			return
@@ -733,8 +762,22 @@ func (h *ScreenHub) Snapshot() map[string]any {
 		cur = readIntFile(node)
 	}
 
+	// 插电常亮 / 息屏超时是黑屏功能会动的两个系统设置。如果上次黑屏没还回去，
+	// 表现就是"手机插着电永远不熄屏"——用户完全不知道是谁改的。
+	// 这里把真实值报给面板，让面板能直接指出并一键还原。
+	stayOn, timeoutMs := 0, 0
+	leftover := false
+	if !h.mock {
+		stayOn = getSettingInt("global", "stay_on_while_plugged_in")
+		timeoutMs = getSettingInt("system", "screen_off_timeout")
+		leftover = !blackout && stayOn != 0
+	}
+
 	out := map[string]any{
 		"ok":               true,
+		"stay_on":          stayOn,
+		"screen_off_ms":    timeoutMs,
+		"leftover_stay_on": leftover,
 		"width":            w,
 		"height":           ht,
 		"display_state":    state,
@@ -776,6 +819,35 @@ func (a *API) handleScreen(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, a.svc.screen.Snapshot())
+}
+
+// handleScreenRestorePower：把黑屏功能动过的两个系统设置还回正常值。
+// 只做"关插电常亮 + 息屏超时不超过 5 分钟"，不碰亮度与自动亮度。
+func (a *API) handleScreenRestorePower(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
+		return
+	}
+	if a.svc.mock {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": "mock 已还原"})
+		return
+	}
+	if a.svc.screen.BlackoutOn() {
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "现在是黑屏模式，先点「恢复亮屏」"})
+		return
+	}
+	runText("svc power stayon false", 3*time.Second)
+	putSettingInt("global", "stay_on_while_plugged_in", 0)
+	timeout := getSettingInt("system", "screen_off_timeout")
+	if timeout <= 0 || timeout > 300000 {
+		putSettingInt("system", "screen_off_timeout", 30000)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"output":     "已关闭插电常亮，息屏超时回到 30 秒",
+		"stay_on":    getSettingInt("global", "stay_on_while_plugged_in"),
+		"timeout_ms": getSettingInt("system", "screen_off_timeout"),
+	})
 }
 
 // handleScreenFrame：单帧 PNG。前端「刷新一次」和点击前的预览都用它。
