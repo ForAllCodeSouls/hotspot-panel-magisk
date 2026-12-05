@@ -61,9 +61,10 @@ type Service struct {
 	// schedSig 记住「上一次下发的定时断网设备集合」，只在到点/过点时重建规则
 	schedSig string
 
-	stopMu      sync.Mutex
-	autoStopAt  time.Time
-	autoStopJob *time.Timer
+	stopMu          sync.Mutex
+	autoStopAt      time.Time
+	autoStopJob     *time.Timer
+	autoStopWarnJob *time.Timer
 
 	qosRunMu   sync.Mutex // 串行化 tc 执行
 	qosStateMu sync.Mutex // 只保护 lastQoS / qosIP
@@ -779,6 +780,10 @@ func (s *Service) ScheduleAutoStop(minutes int) error {
 		s.autoStopJob.Stop()
 		s.autoStopJob = nil
 	}
+	if s.autoStopWarnJob != nil {
+		s.autoStopWarnJob.Stop()
+		s.autoStopWarnJob = nil
+	}
 	if minutes == 0 {
 		s.autoStopAt = time.Time{}
 		return nil
@@ -787,6 +792,21 @@ func (s *Service) ScheduleAutoStop(minutes int) error {
 		return errorf("最长支持 720 分钟（12 小时）")
 	}
 	s.autoStopAt = time.Now().Add(time.Duration(minutes) * time.Minute)
+	// 提前一分钟打声招呼：热点在别人正在用的时候突然断，比提前说一句招人烦得多。
+	if minutes >= 2 {
+		s.autoStopWarnJob = time.AfterFunc(time.Duration(minutes-1)*time.Minute, func() {
+			s.stopMu.Lock()
+			s.autoStopWarnJob = nil
+			s.stopMu.Unlock()
+			s.scene.Speak("提示：热点还有 1 分钟就要关闭了")
+			title, body := "热点即将关闭", "按定时计划，热点还有 1 分钟关闭"
+			for _, r := range sendNotifications(s.cfg.NotifyCopy(), title, body) {
+				if !r.OK {
+					log.Printf("定时关闭提醒发送失败：%s %s", r.Label, r.Error)
+				}
+			}
+		})
+	}
 	s.autoStopJob = time.AfterFunc(time.Duration(minutes)*time.Minute, func() {
 		s.stopMu.Lock()
 		s.autoStopAt = time.Time{}
@@ -796,6 +816,7 @@ func (s *Service) ScheduleAutoStop(minutes int) error {
 			log.Printf("定时关闭热点失败：%v", err)
 		} else {
 			log.Printf("已按定时计划关闭热点")
+			s.scene.AnnounceManual(false)
 		}
 		s.invalidateSnapshot()
 	})
@@ -820,6 +841,10 @@ func (s *Service) cancelAutoStop() {
 	if s.autoStopJob != nil {
 		s.autoStopJob.Stop()
 		s.autoStopJob = nil
+	}
+	if s.autoStopWarnJob != nil {
+		s.autoStopWarnJob.Stop()
+		s.autoStopWarnJob = nil
 	}
 	s.autoStopAt = time.Time{}
 	s.stopMu.Unlock()

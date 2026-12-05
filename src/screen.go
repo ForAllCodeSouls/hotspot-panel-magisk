@@ -43,7 +43,7 @@ import (
 )
 
 const (
-	screenFPS = 4
+	screenFPS = 6
 	// 单帧输出宽度。1080 宽按 2 倍下采样 → 540，字还看得清，
 	// 但 JPEG 只有几十 KB，弱网也拖得动。
 	screenFrameWidth   = 540

@@ -540,6 +540,15 @@ func (h *SceneHub) announce(text string) {
 	_, _, _, _ = h.svc.chime.Speak(SpeechRequest{Text: text, Speak: &speak})
 }
 
+// Speak 无条件念一句（不看不看 SpeakOn/SpeakOff），给"定时关闭前提醒"这类
+// 明确要求出声的地方用。异步，别拖慢调用方。
+func (h *SceneHub) Speak(text string) {
+	if text == "" {
+		return
+	}
+	go h.announce(text)
+}
+
 // AnnounceManual 手动开关热点时也念一句。场景自己调 setHotspot 时不会走这里，
 // 所以不会和场景播报重复。异步跑，别让广播/播报拖慢 HTTP 响应。
 func (h *SceneHub) AnnounceManual(on bool) {
