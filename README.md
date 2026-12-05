@@ -358,6 +358,19 @@ dbg: n=3 code=0 bytes=851 keys=6 text=ok
 
 顺带把「下发失败」的错误描述统一成带退出码的文本，`backend.error` 每轮采集前清空，不再挂着历史红字。
 
+### v1.15.0：智慧充电
+
+手机厂商那套「智能充电/优化充电」的根逻辑：**电池最怕的不是充电次数，而是长时间挂在 100% 满电高压状态**。所以夜里先充到目标电量就停着，快到设定的出门时间再放行充满。
+
+- 保护时段（默认 `23:00~07:00`，跨天可配；`from` 与 `to` 填成一样表示全天生效）
+- 时段内到 `target`（默认 80%）就停，掉到 `target - hysteresis`（默认 5%）才回充
+- 距离 `to` 只剩 `fill_lead_min`（默认 60）分钟时放行充满
+- 温度联动：电池到 `cool_down_c`（默认 0 = 关闭）时目标再自动降 5 个点，且不低于 50%
+
+三个控制器（电量、温度、智慧充电）共用同一个停充开关，仲裁规则统一为：**任一方要求停就停，恢复必须全部松口**。三边的触发原因会合成一句通知，温度排最前（硬约束）。
+
+接口：`POST /api/phone/smart`；状态在 `GET /api/phone` 的 `charge.smart_charge` 里，含 `effective`（温度联动后的实际目标）和 `in_window`（是否在保护时段内）。
+
 ### v1.14.0：充电温控
 
 电池温度过高时停充，降下来再恢复，带自己的冷却窗口。和「充电保护（按电量）」共用同一个停充开关，所以不能两个控制器各写各的——必须在 `applyChargeGuard` 里先把两边的意愿算出来，再合成一次实际动作：
@@ -591,7 +604,7 @@ CI 能替掉一部分真机验证，但不是全部。分三层看：
 
 ```
 .github/workflows/ci.yml     四个 job：build-test / e2e-panel / netns-rules / android-smoke
-scripts/e2e-mock.sh          面板接口端到端断言（162 项，mock 模式，本机就能跑）
+scripts/e2e-mock.sh          面板接口端到端断言（170 项，mock 模式，本机就能跑）
 scripts/netns-rules.sh       在 ap/cl 两个命名空间之间真跑限速与封禁，实测速率与丢包
 scripts/android-smoke.sh     把二进制推进模拟器跑起来，导出能力探测与诊断包
 ```
@@ -616,4 +629,4 @@ sudo ./scripts/netns-rules.sh
 
 测法细节：用一对 veth 把两个命名空间连起来，cl 侧网卡 MAC 写成模块里用的那个地址，然后在 ap 侧下与模块**完全相同**的 `htb + u32 police`（下行）和 `ingress + flower src_mac police`（上行），用 curl 下载与裸 socket 上传测实际字节速率；封禁则是建 `HOTSPOT_BLOCK` 链按 MAC DROP，ping 观察丢包从 0% 到 ~100%，删规则后再看恢复。
 
-截至这版的实际状态：`e2e-mock.sh` 162 项在本机全过；`netns-rules.sh` 在本地容器里因为缺 `CAP_NET_ADMIN` 只跑到 SKIP，**没有真跑过**，第一次 CI 结果要以日志为准；`android-smoke` 同样还没跑过。
+截至这版的实际状态：`e2e-mock.sh` 170 项在本机全过；`netns-rules.sh` 在本地容器里因为缺 `CAP_NET_ADMIN` 只跑到 SKIP，**没有真跑过**，第一次 CI 结果要以日志为准；`android-smoke` 同样还没跑过。

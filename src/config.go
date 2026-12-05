@@ -75,6 +75,7 @@ type Config struct {
 	Notify        []NotifyChannel      `json:"notify_channels"`
 	ChargeGuard   ChargeGuard          `json:"charge_guard"`
 	TempGuard     TempGuard            `json:"temp_guard"`
+	SmartCharge   SmartCharge          `json:"smart_charge"`
 	Router        RouterPolicy         `json:"router"`
 	Chime         ChimeConfig          `json:"chime"`
 	Version       string               `json:"version"`
@@ -118,6 +119,7 @@ func newDefaultConfig(path string) *Config {
 		Notify:      []NotifyChannel{{Type: "system", Enabled: true}},
 		ChargeGuard: ChargeGuard{Enabled: false, StopAt: 80, ResumeAt: 75, MinIntervalMin: 10},
 		TempGuard:   TempGuard{Enabled: false, StopAt: 40, ResumeAt: 36, MinIntervalMin: 5},
+		SmartCharge: SmartCharge{Enabled: false, Target: 80, From: "23:00", To: "07:00", FillLeadMin: 60, Hysteresis: 3, CoolDownC: 0},
 		Router:      RouterPolicy{ACLMode: "off", NotifyJoin: true, Allowed: []string{}},
 
 		Chime:   ChimeConfig{Enabled: true, OnHour: true, OnHalf: false, QuietFrom: 23, QuietTo: 7, SpeakTime: true, Tick: true},
@@ -204,6 +206,15 @@ func LoadConfig(path string) *Config {
 	// 0 表示老配置没这个字段，补默认 5 分钟；和 ChargeGuard 一样，面板不给关冷却的入口
 	if c.TempGuard.MinIntervalMin <= 0 || c.TempGuard.MinIntervalMin > 180 {
 		c.TempGuard.MinIntervalMin = 5
+	}
+	// 老配置没有 smart_charge 段，读出来全是零值；补齐到能用的默认，
+	// 但 Enabled 保持 false，别因为升级就把充电方式改了。
+	if c.SmartCharge.Target == 0 {
+		c.SmartCharge = SmartCharge{Enabled: false, Target: 80, From: "23:00", To: "07:00", FillLeadMin: 60, Hysteresis: 3}
+	} else if fixed, err := normalizeSmartCharge(c.SmartCharge); err == nil {
+		c.SmartCharge = fixed
+	} else {
+		c.SmartCharge.Enabled = false
 	}
 	c.Notify = normalizeNotifyChannels(c.Notify)
 	c.Router.ACLMode = normalizeACLMode(c.Router.ACLMode)
@@ -435,6 +446,19 @@ func (c *Config) TempGuardCopy() TempGuard {
 func (c *Config) SetTempGuard(g TempGuard) {
 	c.mu.Lock()
 	c.TempGuard = g
+	c.mu.Unlock()
+	_ = c.Save()
+}
+
+func (c *Config) SmartChargeCopy() SmartCharge {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.SmartCharge
+}
+
+func (c *Config) SetSmartCharge(sc SmartCharge) {
+	c.mu.Lock()
+	c.SmartCharge = sc
 	c.mu.Unlock()
 	_ = c.Save()
 }

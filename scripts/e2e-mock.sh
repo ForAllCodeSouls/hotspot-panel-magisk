@@ -175,6 +175,17 @@ check "温控恢复阈值落盘" "$(cfg 'c["temp_guard"]["resume_at"]')" "38"
 check "温控最低温度被拒" "$(curl -s -b "$COOKIE" -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"enabled":true,"stop_at":20,"resume_at":18}' "$BASE/api/phone/tempguard")" "400"
 check "温控恢复高于停充被拒" "$(curl -s -b "$COOKIE" -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"enabled":true,"stop_at":40,"resume_at":45}' "$BASE/api/phone/tempguard")" "400"
 check "温控间隔超范围被拒" "$(curl -s -b "$COOKIE" -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"enabled":true,"stop_at":40,"resume_at":36,"min_interval_min":500}' "$BASE/api/phone/tempguard")" "400"
+echo
+echo "[智慧充电]"
+SP() { curl -s -b "$COOKIE" -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d "$1" "$BASE/api/phone/smart"; }
+check "智慧充电保存成功" "$(SP '{"enabled":true,"target":80,"from":"23:00","to":"07:00","fill_lead_min":60,"hysteresis":5,"cool_down_c":40}')" "200"
+check "目标电量落盘" "$(cfg 'c["smart_charge"]["target"]')" "80"
+check "时段落盘" "$(cfg 'c["smart_charge"]["from"]')" "23:00"
+check "出门预留落盘" "$(cfg 'c["smart_charge"]["fill_lead_min"]')" "60"
+check "目标电量过低被拒" "$(SP '{"enabled":true,"target":40,"from":"23:00","to":"07:00"}')" "400"
+check "时间格式非法被拒" "$(SP '{"enabled":true,"target":80,"from":"25:00","to":"07:00"}')" "400"
+check "回差过大被拒" "$(SP '{"enabled":true,"target":80,"from":"23:00","to":"07:00","hysteresis":100}')" "400"
+check "状态里带智慧充电块" "$(curl -s -b "$COOKIE" "$BASE/api/phone" | jget 'd["phone"]["charge"]["smart_charge"]["target"]')" "80"
 check "状态里带温控块" "$(curl -s -b "$COOKIE" "$BASE/api/phone" | jget 'd["phone"]["charge"]["temp_guard"]["enabled"]')" "True"
 check "mock 下测试通知不报错" "$(curl -s -b "$COOKIE" -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' "$BASE/api/phone/notify")" "200"
 

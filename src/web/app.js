@@ -949,6 +949,14 @@
             $('temp-stop').value = tg.stop_at || 40;
             $('temp-resume').value = tg.resume_at || 36;
             $('temp-interval').value = tg.min_interval_min != null ? tg.min_interval_min : 5;
+            const sc = charge.smart_charge || {};
+            $('smart-enabled').checked = sc.enabled === true;
+            $('smart-target').value = sc.target || 80;
+            $('smart-from').value = sc.from || '23:00';
+            $('smart-to').value = sc.to || '07:00';
+            $('smart-lead').value = sc.fill_lead_min != null ? sc.fill_lead_min : 60;
+            $('smart-hyst').value = sc.hysteresis || 5;
+            $('smart-cool').value = sc.cool_down_c || 0;
             phoneFormReady = true;
         }
 
@@ -1009,6 +1017,22 @@
             bits.push('未开启');
         }
         $('temp-note').textContent = bits.join(' · ');
+
+        // 智慧充电
+        const sc = charge.smart_charge || {};
+        $('smart-state').textContent = sc.enabled ? (sc.in_window ? '保护时段内' : '时段外·不干预') : '未开启';
+        const smartBits = [];
+        if (sc.enabled) {
+            const eff = sc.effective != null ? sc.effective : sc.target;
+            const effText = eff !== sc.target ? `${sc.target}%（高温降到 ${eff}%）` : `${sc.target}%`;
+            smartBits.push(`${sc.from}~${sc.to} 保持 ${effText}`);
+            smartBits.push(`${sc.to} 前 ${sc.fill_lead_min} 分钟放行充满`);
+            smartBits.push(charge.smart_hold ? '当前是智慧充电在拦' : '未拦充');
+            if (sc.cool_down_c > 0) smartBits.push(`${sc.cool_down_c}℃ 起目标下调`);
+        } else {
+            smartBits.push('关闭中，充电不受时段限制');
+        }
+        $('smart-note').textContent = smartBits.join(' · ');
     }
 
     async function saveTempGuard() {
@@ -1022,6 +1046,29 @@
         button.disabled = true;
         try {
             const data = await api('/api/phone/tempguard', { method: 'POST', body: JSON.stringify(body) });
+            toast('ok', data.output || '已保存');
+            phoneFormReady = false;
+        } catch (err) {
+            toast('err', err.message);
+        } finally {
+            button.disabled = false;
+        }
+    }
+
+    async function saveSmart() {
+        const body = {
+            enabled: $('smart-enabled').checked,
+            target: Number($('smart-target').value) || 80,
+            from: $('smart-from').value.trim() || '23:00',
+            to: $('smart-to').value.trim() || '07:00',
+            fill_lead_min: Number($('smart-lead').value) || 0,
+            hysteresis: Number($('smart-hyst').value) || 5,
+            cool_down_c: Number($('smart-cool').value) || 0,
+        };
+        const button = $('btn-smart-save');
+        button.disabled = true;
+        try {
+            const data = await api('/api/phone/smart', { method: 'POST', body: JSON.stringify(body) });
             toast('ok', data.output || '已保存');
             phoneFormReady = false;
         } catch (err) {
@@ -1536,6 +1583,7 @@
         $('btn-deep-refresh').addEventListener('click', () => loadDeep(true));
         $('btn-charge-save').addEventListener('click', saveCharge);
         $('btn-temp-save').addEventListener('click', saveTempGuard);
+        $('btn-smart-save').addEventListener('click', saveSmart);
         $('btn-chime-save').addEventListener('click', saveChime);
         $('btn-chime-test').addEventListener('click', testChime);
         $('btn-speak').addEventListener('click', () => speakCustom(true));

@@ -217,6 +217,23 @@
                 </div>
 
                 <div class="phone-block">
+                    <div class="phone-block-title">智慧充电 <span class="dim" id="smart-state">—</span></div>
+                    <label class="check-row"><input type="checkbox" id="smart-enabled"><span>时段内守目标电量，快出门再充满</span></label>
+                    <div class="row">
+                        <div class="field"><label>目标（%）</label><input id="smart-target" type="number" min="50" max="100"></div>
+                        <div class="field"><label>开始</label><input id="smart-from" placeholder="23:00"></div>
+                        <div class="field"><label>结束</label><input id="smart-to" placeholder="07:00"></div>
+                    </div>
+                    <div class="row">
+                        <div class="field"><label>提前充满（分钟）</label><input id="smart-lead" type="number" min="0" max="720"></div>
+                        <div class="field"><label>回差（%）</label><input id="smart-hyst" type="number" min="1" max="20"></div>
+                        <div class="field"><label>降温联动（℃）</label><input id="smart-cool" type="number" min="0" max="60"></div>
+                        <button class="btn" id="btn-smart-save">保存</button>
+                    </div>
+                    <div class="dim" id="smart-note">—</div>
+                </div>
+
+                <div class="phone-block">
                     <div class="phone-block-title">充电温控 <span class="dim" id="temp-cur">—</span></div>
                     <label class="check-row"><input type="checkbox" id="temp-enabled"><span>电池过热时停止充电</span></label>
                     <div class="row">

@@ -1075,27 +1075,30 @@ func (a *alerter) setLevel(lv alertLevel) {
 
 // PhoneHub 负责采集手机状态、执行充电保护、触发告警。
 type PhoneHub struct {
-	mock           bool
-	mu             sync.Mutex
-	at             time.Time
-	data           map[string]any
-	node           chargeNode
-	nodeOK         bool
-	nodeOnce       sync.Once
-	stopped        bool      // 硬件当前是否处于停充
-	holdLevel      bool      // 电量保护要求停充
-	holdTemp       bool      // 温控要求停充
-	lastStop       time.Time // 上次电量侧真正停充的时刻
-	lastResume     time.Time // 上次电量侧真正恢复的时刻
-	lastTempStop   time.Time // 上次温控停充的时刻，和电量侧分开计时
-	lastTempResume time.Time // 上次温控恢复的时刻
-	lastVerify     time.Time // 上次核对节点实际值
-	rewrites       int       // 系统把停充改回去、被我们重写的次数
-	lastTick       time.Time // 上次轮询心跳，用于判断轮询有没有卡住
-	lastPlugged    string    // 上次看到的供电状态，用于识别"插上/拔掉电源"那一刻
-	deep           deepCache // 深度诊断结果缓存
-	alerts         *alerter
-	mockAPN        int
+	mock            bool
+	mu              sync.Mutex
+	at              time.Time
+	data            map[string]any
+	node            chargeNode
+	nodeOK          bool
+	nodeOnce        sync.Once
+	stopped         bool      // 硬件当前是否处于停充
+	holdLevel       bool      // 电量保护要求停充
+	holdTemp        bool      // 温控要求停充
+	holdSmart       bool      // 智慧充电要求停充
+	lastStop        time.Time // 上次电量侧真正停充的时刻
+	lastResume      time.Time // 上次电量侧真正恢复的时刻
+	lastTempStop    time.Time // 上次温控停充的时刻，和电量侧分开计时
+	lastTempResume  time.Time // 上次温控恢复的时刻
+	lastSmartStop   time.Time // 上次智慧充电停充的时刻
+	lastSmartResume time.Time // 上次智慧充电回充的时刻
+	lastVerify      time.Time // 上次核对节点实际值
+	rewrites        int       // 系统把停充改回去、被我们重写的次数
+	lastTick        time.Time // 上次轮询心跳，用于判断轮询有没有卡住
+	lastPlugged     string    // 上次看到的供电状态，用于识别"插上/拔掉电源"那一刻
+	deep            deepCache // 深度诊断结果缓存
+	alerts          *alerter
+	mockAPN         int
 }
 
 func NewPhoneHub(mock bool) *PhoneHub {
@@ -1223,6 +1226,7 @@ func (h *PhoneHub) chargeState(cfg *Config, b PhoneBattery) map[string]any {
 	stopped := h.stopped
 	holdLevel := h.holdLevel
 	holdTemp := h.holdTemp
+	holdSmart := h.holdSmart
 	lastStop := h.lastStop
 	lastResume := h.lastResume
 	rewrites := h.rewrites
@@ -1254,7 +1258,20 @@ func (h *PhoneHub) chargeState(cfg *Config, b PhoneBattery) map[string]any {
 	if cooldown != "" {
 		out["cooldown"] = cooldown
 	}
+	smart := cfg.SmartChargeCopy()
 	out["level_hold"] = holdLevel
+	out["smart_hold"] = holdSmart
+	out["smart_charge"] = map[string]any{
+		"enabled":       smart.Enabled,
+		"target":        smart.Target,
+		"effective":     effectiveTarget(smart, b.TempC),
+		"from":          smart.From,
+		"to":            smart.To,
+		"fill_lead_min": smart.FillLeadMin,
+		"hysteresis":    smart.Hysteresis,
+		"cool_down_c":   smart.CoolDownC,
+		"in_window":     smartWindow(smart.From, smart.To, time.Now()),
+	}
 	out["temp_hold"] = holdTemp
 	out["temp_guard"] = map[string]any{
 		"enabled":          temp.Enabled,
@@ -1271,6 +1288,8 @@ func (h *PhoneHub) chargeState(cfg *Config, b PhoneBattery) map[string]any {
 		out["hint"] = "本机没有可写的停充节点，充电保护不可用"
 	} else if stopped {
 		switch {
+		case holdSmart && !holdTemp && !holdLevel:
+			out["hint"] = fmt.Sprintf("智慧充电中：保持 %d%%，%s 前再放行充满", effectiveTarget(smart, b.TempC), smart.To)
 		case holdTemp && holdLevel:
 			out["hint"] = fmt.Sprintf("已停充：温度要降到 %d℃ 以下、电量要降到 %d%% 以下，两边都满足才恢复", temp.ResumeAt, guard.ResumeAt)
 		case holdTemp:
@@ -1412,14 +1431,16 @@ func (h *PhoneHub) applyChargeGuard(cfg *Config, b PhoneBattery) {
 
 	now := time.Now()
 	h.mu.Lock()
-	holdLevel, holdTemp := h.holdLevel, h.holdTemp
+	holdLevel, holdTemp, holdSmart := h.holdLevel, h.holdTemp, h.holdSmart
 	stopped := h.stopped
 	lastStop, lastResume := h.lastStop, h.lastResume
 	lastTempStop, lastTempResume := h.lastTempStop, h.lastTempResume
+	lastSmartStop, lastSmartResume := h.lastSmartStop, h.lastSmartResume
 	lastVerify := h.lastVerify
 	h.mu.Unlock()
 
-	levelMsg, tempMsg := "", ""
+	smart := cfg.SmartChargeCopy()
+	levelMsg, tempMsg, smartMsg := "", "", ""
 
 	// ---- 电量侧：沿用 decideCharge，冷却按它自己的 lastStop/lastResume 走
 	if !guard.Enabled {
@@ -1455,13 +1476,30 @@ func (h *PhoneHub) applyChargeGuard(cfg *Config, b PhoneBattery) {
 		}
 	}
 
-	// 两个控制器共用同一个开关：任一方要求停就停，恢复也必须两边都松口。
-	want := holdLevel || holdTemp
+	// ---- 智慧充电：保护时段内守目标电量，快出门才放行充满
+	if !smart.Enabled {
+		holdSmart = false
+	} else {
+		hold, reason := decideSmart(smart, b.Level, b.TempC, holdSmart, now)
+		if hold != holdSmart {
+			smartMsg = reason
+			if hold {
+				lastSmartStop = now
+			} else {
+				lastSmartResume = now
+			}
+			holdSmart = hold
+		}
+	}
+
+	// 三个控制器共用同一个开关：任一方要求停就停，恢复也必须全部松口。
+	want := holdLevel || holdTemp || holdSmart
 
 	h.mu.Lock()
-	h.holdLevel, h.holdTemp = holdLevel, holdTemp
+	h.holdLevel, h.holdTemp, h.holdSmart = holdLevel, holdTemp, holdSmart
 	h.lastStop, h.lastResume = lastStop, lastResume
 	h.lastTempStop, h.lastTempResume = lastTempStop, lastTempResume
+	h.lastSmartStop, h.lastSmartResume = lastSmartStop, lastSmartResume
 	h.mu.Unlock()
 
 	if want != stopped {
@@ -1476,7 +1514,7 @@ func (h *PhoneHub) applyChargeGuard(cfg *Config, b PhoneBattery) {
 		h.lastVerify = now
 		h.mu.Unlock()
 
-		msg := joinGuardReasons(tempMsg, levelMsg)
+		msg := joinGuardReasons(tempMsg, smartMsg, levelMsg)
 		if msg == "" {
 			msg = fmt.Sprintf("当前电量 %d%%，温度 %.1f℃", b.Level, b.TempC)
 		}
@@ -1538,15 +1576,14 @@ func decideTemp(g TempGuard, tempC float64, holding bool, now, lastStop, lastRes
 
 // joinGuardReasons 把温控与电量两边的原因合成一句。温度排前面，
 // 因为温度是"必须马上停"的硬约束，电量到上限相对温和。
-func joinGuardReasons(tempMsg, levelMsg string) string {
-	switch {
-	case tempMsg != "" && levelMsg != "":
-		return tempMsg + "；" + levelMsg
-	case tempMsg != "":
-		return tempMsg
-	default:
-		return levelMsg
+func joinGuardReasons(parts ...string) string {
+	out := []string{}
+	for _, p := range parts {
+		if p != "" {
+			out = append(out, p)
+		}
 	}
+	return strings.Join(out, "；")
 }
 
 // notifyGuard 把充电保护的主动动作也推出去——用户设了保护，就该知道它什么时候动了手。
@@ -1633,6 +1670,17 @@ func (h *PhoneHub) DiagnoseAPN() APNDiag {
 
 // SetChargeGuard 保存并立即应用一次。
 // SetTempGuard 保存温控参数并立刻按当前温度评估一次。
+// SetSmartCharge 保存智慧充电参数并立刻按当前电量/温度评估一次。
+func (h *PhoneHub) SetSmartCharge(cfg *Config, sc SmartCharge) error {
+	clean, err := normalizeSmartCharge(sc)
+	if err != nil {
+		return err
+	}
+	cfg.SetSmartCharge(clean)
+	h.applyChargeGuard(cfg, h.readBattery())
+	return nil
+}
+
 func (h *PhoneHub) SetTempGuard(cfg *Config, enabled bool, stopAt, resumeAt, minIntervalMin int) error {
 	if stopAt < 30 || stopAt > 70 {
 		return fmt.Errorf("停充温度应在 30~70℃ 之间")

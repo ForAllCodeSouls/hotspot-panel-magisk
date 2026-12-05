@@ -71,6 +71,7 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("/api/phone/alerts", a.auth(a.handlePhoneAlerts))
 	mux.HandleFunc("/api/phone/charge", a.auth(a.handlePhoneCharge))
 	mux.HandleFunc("/api/phone/tempguard", a.auth(a.handlePhoneTempGuard))
+	mux.HandleFunc("/api/phone/smart", a.auth(a.handlePhoneSmart))
 	mux.HandleFunc("/api/phone/notify", a.auth(a.handlePhoneNotify))
 	mux.HandleFunc("/api/notify/channels", a.auth(a.handleNotifyChannels))
 	mux.HandleFunc("/api/notify/test", a.auth(a.handleNotifyTest))
@@ -800,6 +801,41 @@ func (a *API) handlePhoneTempGuard(w http.ResponseWriter, r *http.Request) {
 		}
 		msg = fmt.Sprintf("充电温控已开启：%d℃ 停充，降到 %d℃ 恢复，两次动作之间至少隔 %d 分钟",
 			body.StopAt, body.ResumeAt, interval)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": msg})
+}
+
+// handlePhoneSmart：智慧充电。保护时段内守目标电量，出门前再放行充满。
+func (a *API) handlePhoneSmart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
+		return
+	}
+	if a.svc.phone == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "手机信息还没就绪"})
+		return
+	}
+	var body SmartCharge
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体不是合法 JSON"})
+		return
+	}
+	if body.Enabled && a.svc.phone.chargeNodePath() == "" {
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "本机没有可写的停充节点，智慧充电用不了"})
+		return
+	}
+	if err := a.svc.phone.SetSmartCharge(a.svc.cfg, body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	a.svc.invalidateSnapshot()
+	msg := "智慧充电已关闭"
+	if body.Enabled {
+		msg = fmt.Sprintf("智慧充电已开启：%s~%s 之间保持 %d%%，%s 前 %d 分钟放行充满（回差 %d%%）",
+			body.From, body.To, body.Target, body.To, body.FillLeadMin, body.Hysteresis)
+		if body.CoolDownC > 0 {
+			msg += fmt.Sprintf("；电池到 %d℃ 时目标再降 5%%", body.CoolDownC)
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": msg})
 }
