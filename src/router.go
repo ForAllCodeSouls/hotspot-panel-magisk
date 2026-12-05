@@ -431,7 +431,12 @@ func (t *TrafficStore) Apply(iface string, clients []Client) []string {
 	t.lastAt = time.Time{}
 	t.baseline = true
 	if n == 0 {
-		t.readErr = "没有可计数的客户端（缺 IPv4 地址）"
+		if len(clients) == 0 {
+			// 热点开着但一台设备都没接：这不是故障，别用"未挂载"吓人。
+			t.readErr = "暂无接入设备，还没有可计的流量"
+		} else {
+			t.readErr = "没有可计数的客户端（缺 IPv4 地址）"
+		}
 	}
 	if len(errs) > 0 {
 		t.readErr = strings.Join(errs, "; ")
@@ -492,7 +497,9 @@ func (t *TrafficStore) ingestLocked(out string, now time.Time) {
 	t.dbgBytes = len(out)
 	t.dbgKeys = len(cur)
 	if len(cur) == 0 {
-		t.readErr = "计数链为空或未挂载"
+		if t.readErr == "" {
+			t.readErr = "暂无流量计数（没有设备在转发）"
+		}
 	} else {
 		t.readErr = ""
 		t.installed = true

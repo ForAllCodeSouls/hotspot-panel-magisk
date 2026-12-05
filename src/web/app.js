@@ -610,8 +610,10 @@
                     </div>`;
             }).join('')
             : '<div class="empty">今天还没有流量记录</div>';
+        // "暂无接入设备"这类只是没流量，不是坏了；只有真出错才用"计数异常"。
+        const softErr = t.error && /暂无|没有/.test(t.error);
         $('flow-help').textContent = t.error
-            ? `计数异常：${t.error}`
+            ? (softErr ? t.error : `计数异常：${t.error}`)
             : (t.installed === false && items.length
                 ? '计数链未安装（可能不是 root），下面的数字来自上一次成功采样'
                 : '按客户端 IP 在 iptables 上双向计数，只统计经过热点转发的真实流量，不包含手机自己的上网。');
@@ -1065,14 +1067,17 @@
             barHtml += `<i class="signal-bar${on}"></i>`;
         }
         bars.innerHTML = barHtml;
-        $('signal-level').textContent = sig.ok ? `${sig.level}/4` : '—';
+        $('signal-level').textContent = !sig.ok
+            ? '—'
+            : (sig.data_reg === 'OUT_OF_SERVICE' ? '无服务' : `${sig.level}/4`);
         const kv = [];
         const row = (k, v) => kv.push(`<div class="kv-row"><span>${k}</span><b>${v}</b></div>`);
         if (sig.operator) row('运营商', esc(sig.operator));
         if (sig.network_type) row('网络', esc(sig.network_type));
         if (sig.rsrp != null && sig.rsrp < 0) row('RSRP', `${sig.rsrp} dBm`);
         if (sig.rsrq != null && sig.rsrq < 0) row('RSRQ', `${sig.rsrq} dB`);
-        if (sig.sinr != null && sig.sinr > 0) row('SINR', `${sig.sinr} dB`);
+        // SINR 是 dB，可以略大于 0（好的时候 20+），但不能是 2147483647 这种哨兵值。
+        if (sig.sinr != null && sig.sinr > 0 && sig.sinr < 100) row('SINR', `${sig.sinr} dB`);
         if (sig.sim_state) row('SIM', esc(sig.sim_state));
         if (sig.data_state) row('数据', esc(sig.data_state));
         // 小区那几行：网慢的时候第一件事就是看落在哪个频段、哪个小区，
@@ -1094,6 +1099,7 @@
         nr.push(sig.nr_available ? '可用' : '不可用');
         if (sig.radio) nr.push('射频 ' + esc(sig.radio));
         row('5G', nr.join(' · '));
+        if (sig.hint) kv.unshift(`<div class="kv-row"><span class="warn-text">${esc(sig.hint)}</span></div>`);
         $('signal-kv').innerHTML = kv.length ? kv.join('') : `<span class="dim">${esc(sig.error || '没有读到移动网络信息')}</span>`;
 
         // 充电保护

@@ -173,6 +173,7 @@ type Signal struct {
 	Bandwidth int    `json:"bandwidth_khz,omitempty"`
 	NrState   string `json:"nr_state,omitempty"` // NONE / CONNECTED / …
 	NrAvail   bool   `json:"nr_available,omitempty"`
+	Hint      string `json:"hint,omitempty"`
 	Raw       string `json:"raw,omitempty"`
 	Err       string `json:"error,omitempty"`
 }
@@ -214,16 +215,16 @@ func parseSignal(registry string) Signal {
 		s.Level = atoiSafe(m[1])
 	}
 	if m := reSigRsrp.FindStringSubmatch(seg); m != nil {
-		s.Rsrp = atoiSafe(m[1])
+		s.Rsrp = sanitizeDbm(atoiSafe(m[1]))
 	}
 	if m := reSigRsrq.FindStringSubmatch(seg); m != nil {
-		s.Rsrq = atoiSafe(m[1])
+		s.Rsrq = sanitizeDbm(atoiSafe(m[1]))
 	}
 	if m := reSigRssi.FindStringSubmatch(seg); m != nil {
-		s.Rssi = atoiSafe(m[1])
+		s.Rssi = sanitizeDbm(atoiSafe(m[1]))
 	}
 	if m := reSigSinr.FindStringSubmatch(seg); m != nil {
-		s.Sinr = atoiSafe(m[1])
+		s.Sinr = sanitizeSinr(atoiSafe(m[1]))
 	}
 	if s.Level < 0 && s.Rsrp == -1 && s.Rssi == -1 {
 		s.Err = "信号字段没解析出来"
@@ -423,6 +424,14 @@ func collectSignal() Signal {
 		s.Band, s.Bandwidth = st.Band, st.Bandwidth
 		s.NrState, s.NrAvail = st.NrState, st.NrAvail
 	}
+	// 没有信号时安卓给的是哨兵值（已在上面的 sanitizeDbm 拦掉），
+	// 面板上不该只剩一堆 0，应该一句话讲清为什么：没服务。
+	if s.DataReg == "OUT_OF_SERVICE" || s.VoiceReg == "OUT_OF_SERVICE" {
+		if s.Rsrp == -1 && s.Rssi == -1 && s.Sinr == -1 {
+			s.Hint = "当前没有服务：数据/语音都没注册上（没信号、被停机或飞行模式）"
+			s.Level = 0
+		}
+	}
 	if s.Operator == "" && s.SimState == "" && s.NetworkType == "" && !s.OK {
 		s.Err = "当前环境读不到移动网络信息（可能是模拟器或 WiFi 平板）"
 	}
@@ -464,7 +473,9 @@ func firstProp(value string) string {
 	value = strings.TrimSpace(strings.Trim(strings.TrimSpace(value), "[]"))
 	for _, part := range strings.Split(value, ",") {
 		part = strings.TrimSpace(part)
-		if part == "" || part == "null" || part == "unknown" {
+		// 用 isNullProp 而不是硬比 "unknown"：真机上 gsm.network.type 给的是
+		// 首字母大写的 "Unknown"，大小写敏感的比较漏掉它，面板上就显示"网络 Unknown"。
+		if isNullProp(part) {
 			continue
 		}
 		return part

@@ -1003,7 +1003,28 @@ func cleanMultiSim(raw string) string {
 
 func isNullProp(value string) bool {
 	value = strings.TrimSpace(strings.ToLower(value))
-	return value == "" || value == "null" || value == "unknown"
+	return value == "" || value == "null" || value == "unknown" || value == "unavailable"
+}
+
+// sanitizeDbm 拦掉"没有信号"时的哨兵值。
+//
+// 安卓 SignalStrength 在没有测量值时给的是 Integer.MAX_VALUE（2147483647），
+// 6~7 位数字直接漏到面板上就是 "SINR 2147483647 dB" 这种鬼东西。
+// dBm 只可能是负数，所以凡是 >=0 的一律当成"没测到"。
+func sanitizeDbm(v int) int {
+	if v >= 0 {
+		return -1
+	}
+	return v
+}
+
+// sanitizeSinr 同理，但 SINR 是正数（dB），只能靠"大得离谱"识别哨兵。
+// 实测好的时候 20~30 dB，2147483647 是没测到。
+func sanitizeSinr(v int) int {
+	if v > 100 {
+		return -1
+	}
+	return v
 }
 
 func parseSignalLevel(text string) (*int, *int) {
@@ -1017,7 +1038,7 @@ func parseSignalLevel(text string) (*int, *int) {
 	for _, key := range []string{"rsrp", "rssi", "ss", "dbm"} {
 		pattern := regexp.MustCompile(key + `=(-?\d+)`)
 		if match := pattern.FindStringSubmatch(text); match != nil {
-			if v, ok := atoi(match[1]); ok {
+			if v, ok := atoi(match[1]); ok && v < 0 {
 				dbm = intPtr(v)
 				break
 			}
