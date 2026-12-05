@@ -422,6 +422,12 @@ check "耗电条目带占比" "$(curl -s -b "$COOKIE" "$BASE/api/power/drain" | 
 check "强制刷新可用" "$(code 200 -b "$COOKIE" "$BASE/api/power/drain?force=1")" "200"
 
 echo
+echo "[兜底路由]"
+check "不存在的接口回 404" "$(code 404 -b "$COOKIE" "$BASE/api/no-such-thing")" "404"
+check "不存在的接口回 JSON 而不是整页 HTML" "$(curl -s -b "$COOKIE" "$BASE/api/no-such-thing" | jget 'd["ok"]')" "False"
+check "首页仍能打开" "$(code 200 "$BASE/")" "200"
+
+echo
 echo "[进程存活]"
 if kill -0 "$PID" 2>/dev/null; then ok "全部请求后进程仍存活"; else bad "进程已退出"; fi
 

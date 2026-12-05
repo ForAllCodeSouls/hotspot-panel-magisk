@@ -41,7 +41,16 @@ func NewAPI(svc *Service, cfg *Config) *API {
 
 func (a *API) Routes() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/", a.serveFile("index.html", "text/html; charset=utf-8"))
+	// 兜底路由：页面文件直接吐 HTML，但 /api/ 下一律回 JSON 404。
+	// 之前漏了这一步，接口名打错就会拿到一整页 index.html（200 + HTML），
+	// 前端 res.json() 直接抛 "Unexpected token '<'"，排查方向全跑偏。
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "接口不存在：" + r.URL.Path})
+			return
+		}
+		a.serveFile("index.html", "text/html; charset=utf-8")(w, r)
+	})
 	mux.HandleFunc("/index.html", a.serveFile("index.html", "text/html; charset=utf-8"))
 	mux.HandleFunc("/style.css", a.serveFile("style.css", "text/css; charset=utf-8"))
 	mux.HandleFunc("/app.js", a.serveFile("app.js", "application/javascript; charset=utf-8"))
