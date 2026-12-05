@@ -136,13 +136,17 @@ func TestDecideSceneManualHold(t *testing.T) {
 		ManualHoldMin: 15,
 		Schedules:     []SceneRule{{Enabled: boolPtr(true), From: "00:00", To: "23:59", Mode: modeOff}},
 	}
-	markSceneManual(time.Now(), 15)
-	d := decideScene(sceneAt(12, 0), sc, true, -1, false, nil)
+	// 冷却期是真实时钟语义（"这个进程刚才被人手动按过"），
+	// 所以这里必须用 time.Now()，不能拿固定的 12:00 去比——
+	// 之前在 CI（UTC 05:5x）就因为这个跑挂：本地 13:55 算在冷却里，UTC 05:55 算出还没到。
+	now := time.Now()
+	markSceneManual(now, 15)
+	d := decideScene(now, sc, true, -1, false, nil)
 	if !d.Held {
 		t.Fatal("手动冷却期内应该放弃干预")
 	}
 	resetManualHold()
-	d = decideScene(sceneAt(12, 0), sc, true, -1, false, nil)
+	d = decideScene(time.Now(), sc, true, -1, false, nil)
 	if d.Held {
 		t.Fatal("冷却期结束后应该恢复干预")
 	}
