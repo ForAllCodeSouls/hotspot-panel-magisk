@@ -1476,6 +1476,7 @@
             $('chime-half').checked = cfg.on_half === true;
             $('chime-tick').checked = cfg.tick !== false;
             $('chime-speak').checked = cfg.speak_time !== false;
+            $('chime-boost').checked = cfg.boost_volume !== false;
             $('chime-quiet-from').value = cfg.quiet_from != null ? cfg.quiet_from : 23;
             $('chime-quiet-to').value = cfg.quiet_to != null ? cfg.quiet_to : 7;
             chimeFormReady = true;
@@ -1525,6 +1526,7 @@
             quiet_from: Number($('chime-quiet-from').value),
             quiet_to: Number($('chime-quiet-to').value),
             speak_time: $('chime-speak').checked,
+            boost_volume: $('chime-boost').checked,
             tick: $('chime-tick').checked,
         };
         const button = $('btn-chime-save');

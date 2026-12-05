@@ -306,3 +306,16 @@ func TestSpeakMock(t *testing.T) {
 		t.Fatalf("只响一声不该报错：%v", err)
 	}
 }
+
+// 报时前的音量探测：真机输出是 "volume is 2 in range [0..30]"。
+func TestParseVolume(t *testing.T) {
+	if c, m := parseVolume("volume is 2 in range [0..30]"); c != 2 || m != 30 {
+		t.Fatalf("得到 %d/%d", c, m)
+	}
+	if c, m := parseVolume("volume is 11 in range [0..15]"); c != 11 || m != 15 {
+		t.Fatalf("得到 %d/%d", c, m)
+	}
+	if _, m := parseVolume("playback stream is not found"); m != 0 {
+		t.Fatalf("读不到时上限应为 0，得到 %d", m)
+	}
+}

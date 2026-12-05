@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +23,9 @@ type ChimeConfig struct {
 	QuietTo   int  `json:"quiet_to"`
 	SpeakTime bool `json:"speak_time"`
 	Tick      bool `json:"tick"`
+	// BoostVolume：报时前把媒体音量临时抬到听得见的档，播完自动还原。
+	// 手机上定这个开关是因为媒体音量常年停在 2/30，「播报听不见」十次有九次是它。
+	BoostVolume bool `json:"boost_volume"`
 }
 
 // ChimeHub 负责「到点响一下」：判断该不该响、走哪条链路响、记住上次响的结果。
@@ -243,6 +247,50 @@ func (h *ChimeHub) hasApp() bool {
 	return installed
 }
 
+// boostMediaVolume 临时把媒体音量抬到能听见的档，返回还原函数。
+//
+// 判据很简单：读当前音量，低于 8 就调到 8（30 档的机器上大约 1/4），
+// 报时结束后 15 秒还原。改不动（没权限 / ROM 不支持）就静默跳过，
+// 不能因为调音量失败把报时也搭进去。
+func (h *ChimeHub) boostMediaVolume() func() {
+	out := h.exec("cmd media_session volume --stream 3 --get", 4*time.Second)
+	cur, max := parseVolume(out.Out)
+	if max <= 0 {
+		return func() {}
+	}
+	target := 8
+	if max < 10 {
+		target = max / 2
+	}
+	if target > max {
+		target = max
+	}
+	if cur >= target {
+		return func() {}
+	}
+	if r := h.exec(fmt.Sprintf("cmd media_session volume --stream 3 --set %d", target), 4*time.Second); r.Code != 0 {
+		return func() {}
+	}
+	return func() {
+		time.Sleep(15 * time.Second)
+		h.exec(fmt.Sprintf("cmd media_session volume --stream 3 --set %d", cur), 4*time.Second)
+	}
+}
+
+// parseVolume 从 `volume is 2 in range [0..30]` 里取当前值和上限。
+func parseVolume(text string) (cur, max int) {
+	m := reVolume.FindStringSubmatch(text)
+	if m == nil {
+		return 0, 0
+	}
+	cur, _ = strconv.Atoi(m[1])
+	max, _ = strconv.Atoi(m[2])
+	return cur, max
+}
+
+// 注意别写成 [^0-9]*(\d+)：那会把 "[0..30]" 里的 0 当成上限。
+var reVolume = regexp.MustCompile(`volume is (\d+) in range \[\d+\.\.(\d+)\]`)
+
 // player 探测本机可用的命令行播放器（缓存 10 分钟），空字符串表示都没有。
 func (h *ChimeHub) player() string {
 	now := h.now()
@@ -285,6 +333,13 @@ func (h *ChimeHub) Fire(at time.Time, force bool) (via string, text string, err 
 func (h *ChimeHub) play(cfg ChimeConfig, text string, speak bool, rate float64) (string, error) {
 	if h.mock {
 		return "mock", nil
+	}
+
+	// 调音量放在最前面：App、tinyplay、通知三条链路都吃媒体音量。
+	// 还原得丢进 goroutine——这里 sleep 15 秒会把 /api/sound/test 卡成 15 秒才回。
+	if cfg.BoostVolume && speak {
+		restore := h.boostMediaVolume()
+		defer func() { go restore() }()
 	}
 
 	if h.hasApp() {

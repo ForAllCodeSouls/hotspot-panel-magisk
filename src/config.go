@@ -134,7 +134,7 @@ func newDefaultConfig(path string) *Config {
 		SmartCharge: SmartCharge{Enabled: false, Target: 80, From: "23:00", To: "07:00", FillLeadMin: 60, Hysteresis: 3, CoolDownC: 0},
 		Router:      RouterPolicy{ACLMode: "off", NotifyJoin: true, Allowed: []string{}},
 
-		Chime:   ChimeConfig{Enabled: true, OnHour: true, OnHalf: false, QuietFrom: 23, QuietTo: 7, SpeakTime: true, Tick: true},
+		Chime:   ChimeConfig{Enabled: true, OnHour: true, OnHalf: false, QuietFrom: 23, QuietTo: 7, SpeakTime: true, Tick: true, BoostVolume: true},
 		Scene:   SceneConfig{Boot: BootRule{Enabled: true, DelaySec: 25}, ManualHoldMin: 15, SpeakOn: true, SpeakOff: true, Geo: GeoFence{RadiusM: 50, HysteresisM: 30, Mode: geoHome, MaxAgeMin: 10, AutoEnable: true}, WiFi: WiFiTrigger{Mode: modeOn}},
 		Power:   PowerConfig{Enabled: false, Profile: profileBalanced, AutoSaverBelow: 20, AutoRestoreAbove: 30, TempLimitC: 42, KeepForClients: true},
 		Version: Version,
