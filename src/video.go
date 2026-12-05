@@ -108,6 +108,7 @@ type ScreenVideo struct {
 }
 
 func newScreenVideo() *ScreenVideo {
+	cleanupStaleRecorder()
 	p, name := profileOf("")
 	return &ScreenVideo{
 		subs:     map[*videoSub]struct{}{},
@@ -115,6 +116,15 @@ func newScreenVideo() *ScreenVideo {
 		prof:     p,
 		profName: name,
 	}
+}
+
+// cleanupStaleRecorder 收尸上一次进程留下的 screenrecord。
+// 面板被 kill -9 时子进程会变成孤儿继续占着 MediaCodec，再起新的就会互相
+// 抢编码器——真机上见过 4 个 screenrecord 并存、画面反而卡成一帧。
+// 只按我们独有的参数特征杀，不动用户自己录屏的那个。
+func cleanupStaleRecorder() {
+	runCmd(`pkill -f "screenrecord --output-format=h264"`, 2*time.Second)
+	time.Sleep(300 * time.Millisecond)
 }
 
 // Info 给前端探测用。

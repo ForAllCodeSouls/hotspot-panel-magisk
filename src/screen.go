@@ -1013,10 +1013,6 @@ func (a *API) handleScreenVideoInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 点探测就顺手把编码器拉起来，等前端连流时已经有关键帧了
-	// 画质档：?q=low|std|high。换档会重启编码器，前端会自己重连。
-	if q := r.URL.Query().Get("q"); q != "" {
-		a.video.SetProfile(q)
-	}
 	a.video.Ensure()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "video": a.video.Info()})
 }
@@ -1055,6 +1051,10 @@ func (a *API) handleScreenVideo(w http.ResponseWriter, r *http.Request) {
 		a.mu.Unlock()
 	}()
 
+	// 画质档：?q=low|std|high。换档会重启编码器，前端重连后吃新尺寸。
+	if q := r.URL.Query().Get("q"); q != "" {
+		a.video.SetProfile(q)
+	}
 	a.video.Ensure()
 
 	// 等第一组 SPS/PPS 到位，最多 4 秒（冷启动要拉 MediaCodec）。
