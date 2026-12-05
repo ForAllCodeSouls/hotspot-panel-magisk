@@ -2286,7 +2286,9 @@
 
     // 起一路 H.264 流：fetch → 拆 box → MediaSource → <video>。
     // 任何一步不行都抛错，由调用方退回 MJPEG。
-    async function screenVideoStart() {
+    // wake=true 只在用户亲手点「实时画面」时传：服务端会用 KEYCODE_WAKEUP
+    // 把屏幕点亮（不动锁屏）。自动重连一律不传，不能替用户决定亮屏。
+    async function screenVideoStart(wake) {
         screenVideoStop();
         screenVideo.stopByUser = false;
         screenVideo.err = '';
@@ -2294,7 +2296,8 @@
         const ctrl = new AbortController();
         screenVideo.abort = ctrl;
         const q = ($('screen-quality') && $('screen-quality').value) || 'std';
-        const res = await fetch(`/api/screen/video?ts=${Date.now()}&q=${encodeURIComponent(q)}`, {
+        const wakeArg = wake ? '&wake=1' : '';
+        const res = await fetch(`/api/screen/video?ts=${Date.now()}&q=${encodeURIComponent(q)}${wakeArg}`, {
             credentials: 'same-origin', signal: ctrl.signal
         });
         if (!res.ok) {
@@ -2431,7 +2434,7 @@
                 screenVideo.relink++;
                 setTimeout(() => {
                     if (screenUI.live && !screenVideo.stopByUser) {
-                        screenVideoStart().then(() => {
+                        screenVideoStart(false).then(() => {
                             screenVideo.on = true;
                             screenVideo.relink = 0;
                             $('screen-stage').classList.add('video');
@@ -2521,7 +2524,7 @@
         }
     }
 
-    async function screenLive(on) {
+    async function screenLive(on, userGesture) {
         screenUI.live = on;
         screenUI.touched = true;
         $('btn-screen-live').textContent = on ? '停止实时' : '实时画面';
@@ -2553,7 +2556,7 @@
 
         screenMsg('正在拉起 H.264 硬编…');
         try {
-            await screenVideoStart();
+            await screenVideoStart(!!userGesture);
             if (!screenUI.live) { screenVideoStop(); return; }  // 启动途中被停掉
             $('screen-stage').classList.add('video');
             screenVideo.on = true;
@@ -2638,7 +2641,7 @@
     }
 
     function bindScreen() {
-        $('btn-screen-live').addEventListener('click', () => screenLive(!screenUI.live));
+        $('btn-screen-live').addEventListener('click', () => screenLive(!screenUI.live, true));
         $('btn-screen-refresh').addEventListener('click', async () => {
             screenLive(false);
             await loadScreen();
@@ -2693,13 +2696,13 @@
         $('screen-video').addEventListener('click', screenTapAt);
         // 切模式时如果正在播，直接按新模式重连
         $('screen-mode').addEventListener('change', () => {
-            if (screenUI.live) screenLive(true);
+            if (screenUI.live) screenLive(true, false);
         });
         // 换画质档：服务端要重启编码器，这边重连一次就吃到新尺寸了
         $('screen-quality').addEventListener('change', () => {
             if (screenUI.live && screenVideo.on) {
                 screenMsg('正在切换画质…');
-                screenVideoStart().then(() => { screenVideo.on = true; })
+                screenVideoStart(false).then(() => { screenVideo.on = true; })
                     .catch((e) => screenMsg('切换失败：' + (e.message || e), 'err'));
             }
         });

@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.hotspot.panel"
-    android:versionCode="1117"
-    android:versionName="1.19.17">
+    android:versionCode="1118"
+    android:versionName="1.19.18">
 
     <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="33" />
 

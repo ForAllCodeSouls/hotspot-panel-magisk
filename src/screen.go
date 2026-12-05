@@ -1251,14 +1251,25 @@ func (a *API) handleScreenVideo(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	// 屏幕熄着就没必要起编码器：screenrecord 在 Dozing 下不出帧，
-	// 起来也只能让前端干等 4 秒。直接告诉前端"先点唤醒"。
+	// 起来也只能让前端干等 4 秒。
+	//
+	// 只有用户当次点击「实时画面」（带 wake=1）才允许点亮屏幕——那是一个
+	// 明确的"我要看手机"的动作。自动重连、页面定时刷新一律不带，免得
+	// 用户半夜被自己手机亮醒还找不到原因。
+	// 唤醒只发 KEYCODE_WAKEUP，不碰锁屏：画面停在锁屏页，解锁仍需本人。
 	if !a.svc.mock && !screenIsAwake() {
-		writeJSON(w, http.StatusConflict, map[string]any{
-			"ok":            false,
-			"error":         errScreenAsleep.Error(),
-			"display_state": "OFF",
-		})
-		return
+		if r.URL.Query().Get("wake") == "1" {
+			runText("input keyevent 224", 2*time.Second)
+			time.Sleep(350 * time.Millisecond)
+		}
+		if !screenIsAwake() {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"ok":            false,
+				"error":         errScreenAsleep.Error(),
+				"display_state": "OFF",
+			})
+			return
+		}
 	}
 
 	// 画质档：?q=low|std|high。换档会重启编码器，前端重连后吃新尺寸。
