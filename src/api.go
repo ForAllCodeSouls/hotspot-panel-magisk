@@ -68,6 +68,7 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("/api/phone", a.auth(a.handlePhone))
 	mux.HandleFunc("/api/phone/apn", a.auth(a.handlePhoneAPN))
 	mux.HandleFunc("/api/phone/apn/diag", a.auth(a.handleAPNDiag))
+	mux.HandleFunc("/api/phone/apn/restore", a.auth(a.handleAPNRestore))
 	mux.HandleFunc("/api/phone/alerts", a.auth(a.handlePhoneAlerts))
 	mux.HandleFunc("/api/phone/charge", a.auth(a.handlePhoneCharge))
 	mux.HandleFunc("/api/phone/tempguard", a.auth(a.handlePhoneTempGuard))
@@ -669,7 +670,12 @@ func (a *API) handlePhoneAPN(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		list, errText := a.svc.phone.ListAPN()
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "list": list, "error": errText})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":       true,
+			"list":     list,
+			"error":    errText,
+			"original": a.cfg.APNOriginalCopy(),
+		})
 	case http.MethodPost:
 		var body struct {
 			ID int `json:"id"`
@@ -678,7 +684,7 @@ func (a *API) handlePhoneAPN(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
 			return
 		}
-		output, attempts, err := a.svc.phone.SwitchAPN(body.ID)
+		output, attempts, err := a.svc.phone.SwitchAPN(body.ID, a.cfg)
 		if err != nil {
 			writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": err.Error(), "attempts": attempts})
 			return
@@ -688,6 +694,24 @@ func (a *API) handlePhoneAPN(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 GET/POST"})
 	}
+}
+
+func (a *API) handleAPNRestore(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
+		return
+	}
+	if a.svc.phone == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "手机信息还没就绪"})
+		return
+	}
+	output, attempts, err := a.svc.phone.RestoreAPN(a.cfg)
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": err.Error(), "attempts": attempts})
+		return
+	}
+	a.svc.invalidateSnapshot()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": output, "attempts": attempts})
 }
 
 func (a *API) handlePhoneAlerts(w http.ResponseWriter, r *http.Request) {

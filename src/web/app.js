@@ -1089,6 +1089,19 @@
             } else {
                 $('apn-note').textContent = `共 ${list.length} 条，当前：${(list.find((x) => x.current) || {}).name || '未知'}`;
             }
+            const orig = $('apn-original');
+            if (orig) {
+                if (data.original && data.original.apn) {
+                    const cur = (list.find((x) => x.current) || {});
+                    const same = cur.apn === data.original.apn;
+                    orig.hidden = false;
+                    orig.textContent = same
+                        ? `已备份原始 APN：${data.original.apn}（和当前一致）`
+                        : `已备份原始 APN：${data.original.apn} · ${data.original.at}，点「还原原始 APN」可切回`;
+                } else {
+                    orig.hidden = true;
+                }
+            }
             if (!list.length) {
                 select.innerHTML = '<option value="0">没有可用的 APN</option>';
                 return;
@@ -1257,6 +1270,21 @@
         try {
             const data = await api('/api/phone/apn', { method: 'POST', body: JSON.stringify({ id }) });
             toast('ok', data.output || '已切换');
+            setTimeout(loadAPN, 1500);
+        } catch (err) {
+            toast('err', err.message);
+            renderAPNAttempts(err.payload && err.payload.attempts);
+        } finally {
+            button.disabled = false;
+        }
+    }
+
+    async function restoreAPN() {
+        const button = $('btn-apn-restore');
+        button.disabled = true;
+        try {
+            const data = await api('/api/phone/apn/restore', { method: 'POST', body: '{}' });
+            toast('ok', data.output || '已还原');
             setTimeout(loadAPN, 1500);
         } catch (err) {
             toast('err', err.message);
@@ -1574,6 +1602,7 @@
         $('btn-alert-save').addEventListener('click', saveAlerts);
         $('btn-alert-test').addEventListener('click', testNotify);
         $('btn-apn-switch').addEventListener('click', switchAPN);
+        $('btn-apn-restore').addEventListener('click', restoreAPN);
         $('btn-apn-refresh').addEventListener('click', loadAPN);
         $('btn-apn-diag').addEventListener('click', diagAPN);
         $('btn-deep-load').addEventListener('click', () => loadDeep(false));

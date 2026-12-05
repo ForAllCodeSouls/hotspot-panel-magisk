@@ -78,6 +78,7 @@ type Config struct {
 	SmartCharge   SmartCharge          `json:"smart_charge"`
 	Router        RouterPolicy         `json:"router"`
 	Chime         ChimeConfig          `json:"chime"`
+	APNOriginal   *APNBackup           `json:"apn_original,omitempty"`
 	Version       string               `json:"version"`
 
 	path string
@@ -472,6 +473,52 @@ func (c *Config) ChimeCopy() ChimeConfig {
 func (c *Config) SetChime(v ChimeConfig) {
 	c.mu.Lock()
 	c.Chime = v
+	c.mu.Unlock()
+	_ = c.Save()
+}
+
+// APNBackup 是「切换前那一刻」preferapn 行的完整快照。
+//
+// switchAPN 用的是真机上唯一生效的路径：把目标 APN 的字段抄进 preferapn 那一行
+// （改 id 或调 setPreferredApn 都被系统静默丢弃）。代价是这一行的原内容被覆盖，
+// 而用户自建的 APN（如 5gnet-pro）在 carriers 表里往往只有这一行，
+// 切到别的 APN 之后就再也找不回来了。所以首次切换前必须整行存一份。
+type APNBackup struct {
+	ID              int    `json:"id"`
+	APN             string `json:"apn"`
+	Name            string `json:"name"`
+	Type            string `json:"type"`
+	User            string `json:"user"`
+	Password        string `json:"password"`
+	Proxy           string `json:"proxy"`
+	Port            string `json:"port"`
+	Server          string `json:"server"`
+	Protocol        string `json:"protocol"`
+	RoamingProtocol string `json:"roaming_protocol"`
+	SubID           int    `json:"sub_id"`
+	At              string `json:"at"`
+}
+
+// APNOriginalCopy 返回原 APN 备份的副本，没有备份时返回 nil。
+func (c *Config) APNOriginalCopy() *APNBackup {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.APNOriginal == nil {
+		return nil
+	}
+	cp := *c.APNOriginal
+	return &cp
+}
+
+// SetAPNOriginal 写入/清除原 APN 备份。传 nil 表示清除。
+func (c *Config) SetAPNOriginal(b *APNBackup) {
+	c.mu.Lock()
+	if b == nil {
+		c.APNOriginal = nil
+	} else {
+		cp := *b
+		c.APNOriginal = &cp
+	}
 	c.mu.Unlock()
 	_ = c.Save()
 }

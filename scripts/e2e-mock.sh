@@ -158,6 +158,8 @@ check "非法 APN id 被拒" "$(curl -s -b "$COOKIE" -o /dev/null -w '%{http_cod
 check "APN 诊断接口可用" "$(curl -s -b "$COOKIE" "$BASE/api/phone/apn/diag" | jget 'd["diag"]["root"]')" "True"
 check "诊断带 preferapn 原文" "$(curl -s -b "$COOKIE" "$BASE/api/phone/apn/diag" | jget '"Row:" in d["diag"]["prefer_raw"]')" "True"
 check "诊断带一条建议" "$(curl -s -b "$COOKIE" "$BASE/api/phone/apn/diag" | jget 'len(d["diag"]["hints"]) > 0')" "True"
+check "APN 列表带 original 字段" "$(curl -s -b "$COOKIE" "$BASE/api/phone/apn" | jget '"original" in d')" "True"
+check "还原原始 APN 接口可用" "$(curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{}' "$BASE/api/phone/apn/restore" | jget 'bool(d["ok"])')" "True"
 
 curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json'     -d '{"enabled":true,"warn":25,"critical":12,"emergency":4,"renotify_min":10}' "$BASE/api/phone/alerts" >/dev/null
 check "告警阈值落到 config" "$(cfg 'c["phone_alerts"]["warn"]')" "25"

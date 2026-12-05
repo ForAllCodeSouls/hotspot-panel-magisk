@@ -368,7 +368,7 @@ func TestPhoneHubMock(t *testing.T) {
 		t.Errorf("mock 默认 APN 应为 1，实际 %d", cur)
 	}
 
-	if _, _, err := hub.SwitchAPN(3); err != nil {
+	if _, _, err := hub.SwitchAPN(3, nil); err != nil {
 		t.Fatalf("mock 切换 APN 失败：%v", err)
 	}
 	list2, _ := hub.ListAPN()
@@ -378,7 +378,7 @@ func TestPhoneHubMock(t *testing.T) {
 		}
 	}
 
-	if _, _, err := hub.SwitchAPN(0); err == nil {
+	if _, _, err := hub.SwitchAPN(0, nil); err == nil {
 		t.Error("APN id 0 应被拒绝")
 	}
 }

@@ -769,6 +769,98 @@ func switchAPN(id int) (string, []APNAttempt, error) {
 	return fmt.Sprintf("数据库里已切换为 %s，但拨号仍显示 %s，稍等一会再看", target.APN, state), attempts, nil
 }
 
+// snapshotAPN 把 carriers 表里指定 id 的一行整行取下来做备份。
+func snapshotAPN(id int) *APNBackup {
+	row, err := queryAPNRow(id)
+	if err != nil || row == nil || row.APN == "" {
+		return nil
+	}
+	return &APNBackup{
+		ID:              row.ID,
+		APN:             row.APN,
+		Name:            row.Name,
+		Type:            row.Type,
+		User:            row.User,
+		Password:        row.Password,
+		Proxy:           row.Proxy,
+		Port:            row.Port,
+		Server:          row.Server,
+		Protocol:        row.Protocol,
+		RoamingProtocol: row.RoamingProtocol,
+		SubID:           row.SubID,
+		At:              time.Now().Format("2006-01-02 15:04"),
+	}
+}
+
+// restoreAPN 把备份写回 preferapn 行，相当于「撤销切换」。
+func restoreAPN(b *APNBackup) (string, []APNAttempt, error) {
+	if b == nil || b.APN == "" {
+		return "", nil, fmt.Errorf("还没有备份过原始 APN（第一次切换时才会自动备份）")
+	}
+	// 写到当前 preferapn 行上：用户可能换过卡，备份里那个 id 已经不代表当前数据卡。
+	dst := currentAPNID()
+	if dst <= 0 {
+		dst = b.ID
+	}
+	if dst <= 0 {
+		return "", nil, fmt.Errorf("读不到当前首选 APN，无法还原")
+	}
+	row := &APNRow{
+		ID:              dst,
+		APN:             b.APN,
+		Name:            b.Name,
+		Type:            b.Type,
+		User:            b.User,
+		Password:        b.Password,
+		Proxy:           b.Proxy,
+		Port:            b.Port,
+		Server:          b.Server,
+		Protocol:        b.Protocol,
+		RoamingProtocol: b.RoamingProtocol,
+		SubID:           b.SubID,
+	}
+	args := buildAPNCopyArgs(row)
+	cmd := fmt.Sprintf("content update --uri content://telephony/carriers --where _id=%d %s", dst, strings.Join(args, " "))
+	res := runCmd(cmd, 12*time.Second)
+	attempts := []APNAttempt{{
+		Strategy: "restore original row",
+		Command:  cmd,
+		Code:     res.Code,
+		OK:       res.OK(),
+		Output:   firstLine(res.Text()),
+	}}
+
+	cur, _ := queryAPNRow(dst)
+	if cur == nil || cur.APN != b.APN {
+		got := ""
+		if cur != nil {
+			got = cur.APN
+		}
+		return "", attempts, fmt.Errorf("还原失败：目标是 %s，写后这一行是 %s", b.APN, got)
+	}
+
+	restartData()
+	deadline := time.Now().Add(15 * time.Second)
+	state := ""
+	for {
+		state = dataConnExtra()
+		if state == b.APN || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(2 * time.Second)
+	}
+	attempts = append(attempts, APNAttempt{
+		Strategy: "verify after data restart",
+		Command:  "dumpsys connectivity | extra:",
+		OK:       state == b.APN,
+		Output:   "拨号 APN：" + state,
+	})
+	if state == b.APN {
+		return fmt.Sprintf("已还原为 %s（备份时间 %s）并重拨成功", b.APN, b.At), attempts, nil
+	}
+	return fmt.Sprintf("数据库里已还原为 %s，但拨号仍显示 %s，稍等再看", b.APN, state), attempts, nil
+}
+
 // APNDiag 是 APN 排障快照：每一行都是真机上跑出来的原文。
 type APNDiag struct {
 	Root         bool         `json:"root"`
@@ -1657,7 +1749,10 @@ func (h *PhoneHub) ListAPN() ([]APN, string) {
 }
 
 // SwitchAPN 切换首选 APN，返回逐条尝试记录方便排障。
-func (h *PhoneHub) SwitchAPN(id int) (string, []APNAttempt, error) {
+//
+// cfg 用来存「切换前的原始行」。这一步不能省：切换的实现是覆盖 preferapn 行，
+// 用户自建的 APN 切走后在 carriers 表里就没了，没备份就永远回不去。
+func (h *PhoneHub) SwitchAPN(id int, cfg *Config) (string, []APNAttempt, error) {
 	if h.mock {
 		if id <= 0 {
 			return "", nil, fmt.Errorf("APN id 不合法")
@@ -1667,7 +1762,38 @@ func (h *PhoneHub) SwitchAPN(id int) (string, []APNAttempt, error) {
 		h.mu.Unlock()
 		return fmt.Sprintf("已切换 APN（id=%d，mock 模式不重启数据）", id), nil, nil
 	}
+	h.backupOriginalAPN(cfg)
 	return switchAPN(id)
+}
+
+// backupOriginalAPN 在首次切换前把 preferapn 行整行存进配置。
+// 已经有备份、且备份的就是「当前这一行」时不动它——否则切几次之后
+// 备份会被后来覆盖过的内容顶掉，那种备份没有任何意义。
+func (h *PhoneHub) backupOriginalAPN(cfg *Config) {
+	if cfg == nil {
+		return
+	}
+	cur := currentAPNID()
+	if cur <= 0 {
+		return
+	}
+	if old := cfg.APNOriginalCopy(); old != nil && old.ID == cur && old.APN != "" {
+		return
+	}
+	if b := snapshotAPN(cur); b != nil {
+		cfg.SetAPNOriginal(b)
+	}
+}
+
+// RestoreAPN 把备份的原 APN 写回去。
+func (h *PhoneHub) RestoreAPN(cfg *Config) (string, []APNAttempt, error) {
+	if h.mock {
+		return "已还原原始 APN（mock）", nil, nil
+	}
+	if cfg == nil {
+		return "", nil, fmt.Errorf("配置不可用")
+	}
+	return restoreAPN(cfg.APNOriginalCopy())
 }
 
 // DiagnoseAPN 供 /api/phone/apn/diag 使用。

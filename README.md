@@ -358,7 +358,7 @@ dbg: n=3 code=0 bytes=851 keys=6 text=ok
 
 顺带把「下发失败」的错误描述统一成带退出码的文本，`backend.error` 每轮采集前清空，不再挂着历史红字。
 
-### v1.15.1：两个真机 Bug（APN 编码、背光节点）
+### v1.16.0：两个真机 Bug（APN 编码、背光节点）+ 切换前备份
 
 这两个都是 v1.15.0 装上真机后才暴露的，本地 e2e 和单测都测不出来，因为它们依赖真机的 ROM 数据与 SELinux 域。
 
@@ -376,7 +376,13 @@ dbg: n=3 code=0 bytes=851 keys=6 text=ok
 
 根因是权限面不一致：`pickNode` 用进程内 `os.Stat` / `os.ReadFile` 探测 sysfs，而 `hotspotd` 跑在 `u:r:magisk:s0` 域，SELinux enforcing 下直接读会被拒（`readIntFile` 拿不到值就返回 0，和「文件不存在」长得一模一样）。面板其它命令都走 `su`，只有背光这一块漏了。
 
-修法：`pickNode` 改成一条 shell 探测（`for d in ...; do cat max_brightness; done`），`readIntFile` / `writeIntFile` 保留进程内快路径、失败后自动退回 shell。现在能正确选到 `panel0-backlight`，max=2047。
+修法：`pickNode` 改成一条 shell 探测（`for d in ...; do cat max_brightness; done`），`readIntFile` / `writeIntFile` 保留进程内快路径、失败后自动退回 shell。现在能正确选到 `panel0-backlight`，max=2047。真机验证：黑屏时 `brightness=0` 而 `display_state=ON`，`screencap` 抓到的仍是完整画面（960KB、平均亮度 27.8/255），退出后息屏超时还原成 30000。
+
+**3）APN 切换会把 preferapn 那一行的原内容冲掉。**
+
+这是 `switchAPN` 的设计代价：真机上唯一生效的路径就是把目标 APN 的字段抄进 `current=1` 那一行（改 id 或调 `setPreferredApn` 都会被系统静默丢弃）。问题在于用户自建的 APN（比如这条 `5gnet-pro`）在 carriers 表里往往只有这一行，切走之后就再也找不回来。
+
+现在第一次切换前会把该行整行快照存进 `config.json` 的 `apn_original`（apn/name/type/user/password/proxy/port/server/protocol/sub_id），面板上多一个「还原原始 APN」，接口是 `POST /api/phone/apn/restore`。`GET /api/phone/apn` 也带上 `original` 字段，前端据此显示「已备份：xxx · 时间」。
 
 ### v1.15.0：智慧充电
 
@@ -624,7 +630,7 @@ CI 能替掉一部分真机验证，但不是全部。分三层看：
 
 ```
 .github/workflows/ci.yml     四个 job：build-test / e2e-panel / netns-rules / android-smoke
-scripts/e2e-mock.sh          面板接口端到端断言（170 项，mock 模式，本机就能跑）
+scripts/e2e-mock.sh          面板接口端到端断言（172 项，mock 模式，本机就能跑）
 scripts/netns-rules.sh       在 ap/cl 两个命名空间之间真跑限速与封禁，实测速率与丢包
 scripts/android-smoke.sh     把二进制推进模拟器跑起来，导出能力探测与诊断包
 ```
@@ -649,4 +655,4 @@ sudo ./scripts/netns-rules.sh
 
 测法细节：用一对 veth 把两个命名空间连起来，cl 侧网卡 MAC 写成模块里用的那个地址，然后在 ap 侧下与模块**完全相同**的 `htb + u32 police`（下行）和 `ingress + flower src_mac police`（上行），用 curl 下载与裸 socket 上传测实际字节速率；封禁则是建 `HOTSPOT_BLOCK` 链按 MAC DROP，ping 观察丢包从 0% 到 ~100%，删规则后再看恢复。
 
-截至这版的实际状态：`e2e-mock.sh` 170 项在本机全过；`netns-rules.sh` 在本地容器里因为缺 `CAP_NET_ADMIN` 只跑到 SKIP，**没有真跑过**，第一次 CI 结果要以日志为准；`android-smoke` 同样还没跑过。
+截至这版的实际状态：`e2e-mock.sh` 172 项在本机全过；`netns-rules.sh` 在本地容器里因为缺 `CAP_NET_ADMIN` 只跑到 SKIP，**没有真跑过**，第一次 CI 结果要以日志为准；`android-smoke` 同样还没跑过。
