@@ -413,12 +413,12 @@ func (h *ScreenHub) enableLocked() (string, error) {
 	// （真机上就残留过一个 1800000，用户抱怨"老亮我屏"）。
 	putSettingInt("system", "screen_off_timeout", 600000)
 
-	// 顺序不能反：先让屏幕逻辑上亮着，再关背光。
-	// Display Power 是 OFF 的时候 screencap 只有一张黑图。
+	// 屏幕已经熄着就什么都不动。熄屏时 screencap 本来就是全黑帧，开黑屏
+	// 没有意义；而为了"进黑屏"去点亮屏幕，正是用户抱怨"老亮我屏"的来源。
+	// 让用户先自己点「唤醒」，再去开黑屏。
 	state, _ := displayPower()
 	if state != "ON" {
-		runText("input keyevent 224", 2*time.Second)
-		time.Sleep(300 * time.Millisecond)
+		return "", fmt.Errorf("屏幕现在是熄着的，画面本来就是黑的；要开黑屏请先点「唤醒」")
 	}
 	setStayOn(true)
 
