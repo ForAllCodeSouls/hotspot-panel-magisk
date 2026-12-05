@@ -214,6 +214,20 @@ func (m *mp4Muxer) avcC() []byte {
 	payload = append(payload, 1) // numOfPictureParameterSets
 	payload = append(payload, u16(len(m.pps))...)
 	payload = append(payload, m.pps...)
+
+	// ISO 14496-15 规定：profile 为 100/110/122/144（High 系列）时，
+	// avcC 后面必须再跟色度格式和位深，否则严格的解析器会认为这段
+	// 描述不完整。一加 8T 的 screenrecord 吐的是 avc1.64002A（High 4.2），
+	// 正好命中这一条，必须补。
+	switch m.sps[1] {
+	case 100, 110, 122, 144:
+		payload = append(payload,
+			0xfd, // 6 位保留 + chroma_format=1（4:2:0）
+			0xf8, // 5 位保留 + bit_depth_luma_minus8=0
+			0xf8, // 5 位保留 + bit_depth_chroma_minus8=0
+			0x00, // numOfSequenceParameterSetExt
+		)
+	}
 	return box("avcC", payload)
 }
 

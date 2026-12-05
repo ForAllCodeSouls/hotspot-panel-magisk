@@ -358,6 +358,16 @@ dbg: n=3 code=0 bytes=851 keys=6 text=ok
 
 顺带把「下发失败」的错误描述统一成带退出码的文本，`backend.error` 每轮采集前清空，不再挂着历史红字。
 
+### v1.17.3：修时间轴快放 + 补 High profile 的 avcC 字段
+
+真机上把面板塞进一台无头浏览器实跑，量出来的问题：
+
+- **画面快放 1.5 倍**。5.05 秒的真实时间，视频时间轴只走了 3.3 秒，`currentTime` 追着 `buffered.end` 跑，动作明显加速。根因是时间戳按"距上一帧的到达间隔"给：管道一次 `Read`（64KB 起）会带回好几帧，只有第一帧能拿到真实间隔，后面每帧都撞上 1ms 下限，整批被压扁。改成"本批到达间隔 ÷ 本批帧数"均摊，并把单帧时长钳在 6ms~50ms。
+- **`avcC` 缺色度和位深**。ISO 14496-15 规定 profile 为 100/110/122/144（High 系列）时，`avcC` 尾部必须再跟 chroma_format / bit_depth_luma / bit_depth_chroma / SPS-ext 四个字节。一加 8T 的 `screenrecord` 吐的正是 `avc1.64002A`（High 4.2），之前这段是缺的，严格的解析器会拒。补齐后 ffprobe 读出 `profile=High`，新增 `TestMP4HighProfileExt` 闭环验证。
+- **心跳不再计入帧率**。静止时补的重复帧会拉高 `fps`，现在单独统计，面板上的帧率是真实编码帧率。
+
+无头浏览器实测（540x1200 / H.264 High 4.2 / 软解）：滞后稳定在 0.2~0.35 秒，丢帧 2.6%，`readyState=4` 持续播放，点击坐标按 `object-fit:contain` 换算后落点正确。
+
 ### v1.17.0：投屏换成 H.264 硬编（真 30fps）+ 点击坐标修正
 
 上一版的实时画面是 `screencap -p` 循环截图，真机上量到 **760ms 一帧**——PNG 的 zlib 压缩全压在 CPU 上，所以最理想的 2fps 都跑不满，实际是 1fps 出头的幻灯片，点完屏幕要等一秒多才看到反应，用起来像"不能点"。
@@ -679,7 +689,7 @@ CI 能替掉一部分真机验证，但不是全部。分三层看：
 
 ```
 .github/workflows/ci.yml     四个 job：build-test / e2e-panel / netns-rules / android-smoke
-scripts/e2e-mock.sh          面板接口端到端断言（175 项，mock 模式，本机就能跑）
+scripts/e2e-mock.sh          面板接口端到端断言（178 项，mock 模式，本机就能跑）
 scripts/netns-rules.sh       在 ap/cl 两个命名空间之间真跑限速与封禁，实测速率与丢包
 scripts/android-smoke.sh     把二进制推进模拟器跑起来，导出能力探测与诊断包
 ```
@@ -704,4 +714,4 @@ sudo ./scripts/netns-rules.sh
 
 测法细节：用一对 veth 把两个命名空间连起来，cl 侧网卡 MAC 写成模块里用的那个地址，然后在 ap 侧下与模块**完全相同**的 `htb + u32 police`（下行）和 `ingress + flower src_mac police`（上行），用 curl 下载与裸 socket 上传测实际字节速率；封禁则是建 `HOTSPOT_BLOCK` 链按 MAC DROP，ping 观察丢包从 0% 到 ~100%，删规则后再看恢复。
 
-截至这版的实际状态：`e2e-mock.sh` 175 项在本机全过；`netns-rules.sh` 在本地容器里因为缺 `CAP_NET_ADMIN` 只跑到 SKIP，**没有真跑过**，第一次 CI 结果要以日志为准；`android-smoke` 同样还没跑过。
+截至这版的实际状态：`e2e-mock.sh` 178 项在本机全过；`netns-rules.sh` 在本地容器里因为缺 `CAP_NET_ADMIN` 只跑到 SKIP，**没有真跑过**，第一次 CI 结果要以日志为准；`android-smoke` 同样还没跑过。

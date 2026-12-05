@@ -296,17 +296,23 @@ func (v *ScreenVideo) runOnce(ctx context.Context) error {
 	}()
 
 	// emit 把一帧封成 moof+mdat 并广播给所有订阅者。
-	emit := func(nals [][]byte, idr bool) {
+	// ticks 必须由调用方算好：管道一次 Read 会带回好几帧，它们的到达时间
+	// 几乎相同，如果每帧各自取"距上一帧的间隔"，除第一帧外全会被压到下限，
+	// 时间轴被压短（真机上实测快放 1.5 倍）。所以按"本批到达间隔 ÷ 本批帧数"
+	// 均摊，下面的调用点就是这么算的。
+	emit := func(nals [][]byte, idr bool, ticks uint32, hb bool) {
 		if len(nals) == 0 {
 			return
 		}
 		v.mu.Lock()
-		seg := v.muxer.Segment(nals, idr, v.gapLocked())
+		seg := v.muxer.Segment(nals, idr, ticks)
 		if seg == nil {
 			v.mu.Unlock()
 			return
 		}
-		v.frames++
+		if !hb {
+			v.frames++
+		}
 		v.lastAt = time.Now()
 		v.lastNals = nals
 		if idr {
@@ -329,19 +335,23 @@ func (v *ScreenVideo) runOnce(ctx context.Context) error {
 		}
 	}
 
-	var cur [][]byte
-	curIDR := false
+	// pending 是"还没凑齐的一帧"（一个帧可能被拆在两个 chunk 里），
+	// 凑齐后在下面按批排放。
+	var pending [][]byte
+	pendingIDR := false
 	flush := func() {
-		if len(cur) > 0 {
-			emit(cur, curIDR)
+		if len(pending) > 0 {
+			emit(pending, pendingIDR, v.gapLocked(), false)
 		}
-		cur = nil
-		curIDR = false
+		pending = nil
+		pendingIDR = false
 	}
 
 	parser := newAnnexBParser()
 	ticker := time.NewTicker(videoIdleGap / 2)
 	defer ticker.Stop()
+
+	var lastChunkAt time.Time
 
 	for {
 		select {
@@ -361,6 +371,16 @@ func (v *ScreenVideo) runOnce(ctx context.Context) error {
 				}
 				return nil
 			}
+			now := time.Now()
+			var dt time.Duration
+			if !lastChunkAt.IsZero() {
+				dt = now.Sub(lastChunkAt)
+			}
+			lastChunkAt = now
+
+			// 先把这批数据切成完整帧，尾部不完整的留在 pending 里等下一批。
+			var frames [][][]byte
+			var idrs []bool
 			for _, nal := range parser.feed(chunk) {
 				switch nalType(nal) {
 				case 7:
@@ -368,14 +388,32 @@ func (v *ScreenVideo) runOnce(ctx context.Context) error {
 				case 8:
 					v.setParam(nil, nal)
 				case 1, 5:
-					if len(cur) > 0 && firstSliceOfFrame(nal) {
-						flush()
+					if len(pending) > 0 && firstSliceOfFrame(nal) {
+						frames = append(frames, pending)
+						idrs = append(idrs, pendingIDR)
+						pending = nil
+						pendingIDR = false
 					}
-					cur = append(cur, nal)
+					pending = append(pending, nal)
 					if nalType(nal) == 5 {
-						curIDR = true
+						pendingIDR = true
 					}
 				}
+			}
+			if len(frames) == 0 {
+				continue
+			}
+			// 本批的到达间隔摊到本批排出的帧上，保证时间轴跟着真实时间走。
+			per := dt / time.Duration(len(frames))
+			ticks := uint32(per.Seconds() * 90000)
+			if ticks < 555 {
+				ticks = 555 // 上限约 160fps，再快的编码器也不至于
+			}
+			if ticks > 4500 {
+				ticks = 4500 // 50ms：管道偶尔攒一批时别把时间轴拉长
+			}
+			for i, f := range frames {
+				emit(f, idrs[i], ticks, false)
 			}
 
 		case <-ticker.C:
@@ -390,7 +428,14 @@ func (v *ScreenVideo) runOnce(ctx context.Context) error {
 			if ready && len(nals) > 0 && idle > videoIdleGap {
 				cp := make([][]byte, len(nals))
 				copy(cp, nals)
-				emit(cp, false)
+				hb := uint32(idle.Seconds() * 90000)
+				if hb < 3000 {
+					hb = 3000
+				}
+				if hb > 9000 {
+					hb = 9000
+				}
+				emit(cp, false, hb, true)
 			}
 		}
 	}
