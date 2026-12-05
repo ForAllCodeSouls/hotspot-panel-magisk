@@ -973,12 +973,32 @@ func parseCellular(getpropText string) Cellular {
 	cell := Cellular{}
 	lines := strings.Split(strings.TrimSpace(getpropText), "\n")
 	if len(lines) >= 1 && !isNullProp(lines[0]) {
-		cell.NetworkType = strings.TrimSpace(lines[0])
+		cell.NetworkType = cleanMultiSim(lines[0])
 	}
 	if len(lines) >= 2 && !isNullProp(lines[1]) {
-		cell.Operator = strings.TrimSpace(lines[1])
+		cell.Operator = cleanMultiSim(lines[1])
 	}
 	return cell
+}
+
+// cleanMultiSim 收拾双卡机型的 getprop 值。
+//
+// `getprop gsm.network.type` 在双卡上是 "LTE,Unknown"（第二路没插卡就是
+// Unknown/空），运营商是 "CHN-UNICOM,"。原样显示就是"LTE,Unknown"和末尾
+// 挂个逗号，面板上看着像 bug。这里按逗号拆开、丢掉空值和 Unknown，再去重。
+func cleanMultiSim(raw string) string {
+	parts := strings.Split(raw, ",")
+	seen := make(map[string]bool, len(parts))
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if isNullProp(p) || seen[p] {
+			continue
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	return strings.Join(out, ",")
 }
 
 func isNullProp(value string) bool {
