@@ -168,6 +168,16 @@ check "还原原始 APN 接口可用" "$(curl -s -b "$COOKIE" -X POST -H 'Conten
 
 curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json'     -d '{"enabled":true,"warn":25,"critical":12,"emergency":4,"renotify_min":10}' "$BASE/api/phone/alerts" >/dev/null
 check "告警阈值落到 config" "$(cfg 'c["phone_alerts"]["warn"]')" "25"
+# 部分字段更新：只传 warn，其它阈值不能被零值抹掉
+curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"warn":26}' "$BASE/api/phone/alerts" >/dev/null
+check "只传 warn 时 emergency 保持不变" "$(cfg 'c["phone_alerts"]["emergency"]')" "4"
+check "只传 warn 时 enabled 保持不变" "$(cfg 'c["phone_alerts"]["enabled"]')" "True"
+check "只传 warn 时 warn 已更新" "$(cfg 'c["phone_alerts"]["warn"]')" "26"
+curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"enabled":true,"warn":25,"critical":12,"emergency":4,"renotify_min":10}' "$BASE/api/phone/alerts" >/dev/null
+# 充电保护同理：只传 stop_at 不能把冷却时间打成 0（否则会反复充停）
+curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"stop_at":82}' "$BASE/api/phone/charge" >/dev/null
+check "只传 stop_at 时冷却时间保持不变" "$(cfg 'c["charge_guard"]["min_interval_min"]')" "10"
+check "只传 stop_at 时恢复阈值保持不变" "$(cfg 'c["charge_guard"]["resume_at"]')" "75"
 check "改完阈值 /api/phone 立刻是新值" "$(curl -s -b "$COOKIE" "$BASE/api/phone" | jget 'd["phone"]["alerts"]["warn"]')" "25"
 check "阈值倒挂被拒" "$(curl -s -b "$COOKIE" -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"enabled":true,"warn":10,"critical":20,"emergency":4,"renotify_min":10}' "$BASE/api/phone/alerts")" "400"
 

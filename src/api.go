@@ -768,7 +768,10 @@ func (a *API) handlePhoneAlerts(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
 		return
 	}
-	var body PhoneAlerts
+	// 以现有配置为底再叠加请求体：只改一个字段（比如只传 warn）时，
+	// 其余阈值不该被零值抹掉。以前 `POST {}` 会把告警直接关掉、告警阈值
+	// 全变 0，用户看到的是"我什么都没改，它自己变成 0 了"。
+	body := a.svc.cfg.PhoneAlertsCopy()
 	if err := decodeBody(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
 		return
@@ -805,12 +808,15 @@ func (a *API) handlePhoneCharge(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "手机信息还没就绪"})
 		return
 	}
-	var body struct {
+	// 同样是"以现有配置为底"：只改停充阈值时不该把恢复阈值和冷却时间清零，
+	// 否则会退化成 0 分钟冷却、一到阈值就反复充停。
+	cur := a.svc.cfg.ChargeGuardCopy()
+	body := struct {
 		Enabled        bool `json:"enabled"`
 		StopAt         int  `json:"stop_at"`
 		ResumeAt       int  `json:"resume_at"`
 		MinIntervalMin int  `json:"min_interval_min"`
-	}
+	}{cur.Enabled, cur.StopAt, cur.ResumeAt, cur.MinIntervalMin}
 	if err := decodeBody(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
 		return
@@ -847,13 +853,14 @@ func (a *API) handlePhoneTempGuard(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "手机信息还没就绪"})
 		return
 	}
-	var body struct {
+	cur := a.svc.cfg.TempGuardCopy()
+	body := struct {
 		Enabled        bool `json:"enabled"`
 		StopAt         int  `json:"stop_at"`
 		ResumeAt       int  `json:"resume_at"`
 		MinIntervalMin int  `json:"min_interval_min"`
-	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
+	}{cur.Enabled, cur.StopAt, cur.ResumeAt, cur.MinIntervalMin}
+	if err := decodeBody(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体不是合法 JSON"})
 		return
 	}
@@ -888,8 +895,8 @@ func (a *API) handlePhoneSmart(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "手机信息还没就绪"})
 		return
 	}
-	var body SmartCharge
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
+	body := a.svc.cfg.SmartChargeCopy()
+	if err := decodeBody(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体不是合法 JSON"})
 		return
 	}
