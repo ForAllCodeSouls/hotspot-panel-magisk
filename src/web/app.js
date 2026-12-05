@@ -92,6 +92,8 @@
     }
 
     function toast(kind, message, detail) {
+        // 老代码里失败提示写的是 'bad'，样式表只有 .toast.err，红框一直没生效
+        if (kind === 'bad') kind = 'err';
         const wrap = $('toasts');
         const el = document.createElement('div');
         el.className = `toast ${kind || ''}`.trim();
