@@ -640,7 +640,11 @@ func (h *SceneHub) Tick(now time.Time) {
 	h.mu.Unlock()
 	// 用设备 uptime 而不是本进程启动时长：面板手动启动一次，进程"存活"时间
 	// 比开机时间短得多，按进程算会把"开机 25 秒后开热点"永远判成还没到。
-	if !booted && sysUptimeSec() >= float64(sc.Boot.DelaySec) {
+	//
+	// 但也要看"这个进程是不是开机时就起来的"：模块开机自启时 进程时长 ≈ 开机时长；
+	// 用户中午手动重启一次面板，uptime 早已大于 delay，若不区分就会把热点直接打开——
+	// 那不是"开机自动开"，是把用户刚关掉的热点又顶回去。
+	if !booted && startedNearBoot(now.Sub(h.startedAt)) && sysUptimeSec() >= float64(sc.Boot.DelaySec) {
 		h.mu.Lock()
 		h.booted = true
 		h.mu.Unlock()
@@ -946,6 +950,20 @@ func resetManualHold() {
 	sceneManualMu.Lock()
 	sceneManualUntil = time.Time{}
 	sceneManualMu.Unlock()
+}
+
+// startedNearBoot 判断本进程是否在开机后不久启动（默认 3 分钟内）。
+// 只有这种情形才认"开机规则"，避免手动重启面板时误开热点。
+func startedNearBoot(processAge time.Duration) bool {
+	return nearBoot(sysUptimeSec(), processAge.Seconds())
+}
+
+// nearBoot 是纯函数版本，方便单测：开机时刻 = uptime - 进程年龄。
+func nearBoot(uptimeSec, ageSec float64) bool {
+	if uptimeSec <= 0 {
+		return true // 读不到 uptime 就别拦着，宁可按开机处理
+	}
+	return uptimeSec-ageSec < 180
 }
 
 // sysUptimeSec 读 /proc/uptime，拿设备开机以来的秒数。

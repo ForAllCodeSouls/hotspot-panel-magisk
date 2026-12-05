@@ -400,3 +400,22 @@ func TestBootInSeconds(t *testing.T) {
 		t.Fatalf("极大延迟应返回正数，得到 %d", got)
 	}
 }
+
+// 手动重启面板不该触发"开机规则"：只有进程与开机时间挨得很近才算开机自启。
+func TestStartedNearBoot(t *testing.T) {
+	cases := []struct {
+		uptime, age float64
+		want        bool
+		note        string
+	}{
+		{28, 25, true, "开机 28 秒、进程活了 25 秒：模块开机自启"},
+		{3600, 2, false, "开机一小时才起来：手动重启，别顶开热点"},
+		{0, 5, true, "读不到 uptime 时不拦着"},
+		{200, 40, true, "开机 200 秒、进程 40 秒：仍算开机那波"},
+	}
+	for _, c := range cases {
+		if got := nearBoot(c.uptime, c.age); got != c.want {
+			t.Fatalf("%s：期望 %v，得到 %v", c.note, c.want, got)
+		}
+	}
+}
