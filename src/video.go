@@ -39,6 +39,12 @@ const (
 var errNoVideoYet = errors.New("编码器还没吐出关键帧")
 
 // videoSub 是一路观看者，ch 里流的是已经封好的字节。
+// videoChunk 把数据和它的到达时刻一起带过来，时间轴据此计算。
+type videoChunk struct {
+	data []byte
+	at   time.Time
+}
+
 type videoSub struct {
 	ch   chan []byte
 	once sync.Once
@@ -274,7 +280,7 @@ func (v *ScreenVideo) runOnce(ctx context.Context) error {
 	v.lastAt = time.Time{}
 	v.mu.Unlock()
 
-	chunks := make(chan []byte, 256)
+	chunks := make(chan videoChunk, 256)
 	go func() {
 		defer close(chunks)
 		buf := make([]byte, 64<<10)
@@ -284,7 +290,7 @@ func (v *ScreenVideo) runOnce(ctx context.Context) error {
 				cp := make([]byte, n)
 				copy(cp, buf[:n])
 				select {
-				case chunks <- cp:
+				case chunks <- videoChunk{data: cp, at: time.Now()}:
 				case <-ctx.Done():
 					return // 别卡在发送上泄漏 goroutine
 				}
@@ -362,7 +368,7 @@ func (v *ScreenVideo) runOnce(ctx context.Context) error {
 			wait()
 			return nil
 
-		case chunk, ok := <-chunks:
+		case c, ok := <-chunks:
 			if !ok {
 				flush()
 				wait()
@@ -371,12 +377,12 @@ func (v *ScreenVideo) runOnce(ctx context.Context) error {
 				}
 				return nil
 			}
-			now := time.Now()
-			var dt time.Duration
-			if !lastChunkAt.IsZero() {
-				dt = now.Sub(lastChunkAt)
-			}
-			lastChunkAt = now
+			// 用「数据到达时刻」而不是「出队时刻」：读 goroutine 会提前把
+			// 好几批塞进 channel，出队间隔反映的是本进程的处理速度，
+			// 拿它算帧时长会把时间轴压短（真机实测压了 40%）。
+			dt := c.at.Sub(lastChunkAt)
+			lastChunkAt = c.at
+			chunk := c.data
 
 			// 先把这批数据切成完整帧，尾部不完整的留在 pending 里等下一批。
 			var frames [][][]byte
@@ -402,6 +408,10 @@ func (v *ScreenVideo) runOnce(ctx context.Context) error {
 			}
 			if len(frames) == 0 {
 				continue
+			}
+			if dt <= 0 {
+				// 第一批发出去时还没有参照点，按 80fps 估一个，后面就准了
+				dt = time.Duration(len(frames)) * 12 * time.Millisecond
 			}
 			// 本批的到达间隔摊到本批排出的帧上，保证时间轴跟着真实时间走。
 			per := dt / time.Duration(len(frames))
