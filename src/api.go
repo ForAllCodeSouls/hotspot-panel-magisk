@@ -351,6 +351,8 @@ func (a *API) handleHotspotStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.svc.invalidateSnapshot()
+	// 通知客户端多一层保护：热点真起来了才念，播报失败不影响返回值
+	a.svc.scene.AnnounceManual(true)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": output})
 }
 
@@ -365,6 +367,7 @@ func (a *API) handleHotspotStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.svc.invalidateSnapshot()
+	a.svc.scene.AnnounceManual(false)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": output})
 }
 

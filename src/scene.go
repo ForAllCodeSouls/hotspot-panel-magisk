@@ -540,6 +540,23 @@ func (h *SceneHub) announce(text string) {
 	_, _, _, _ = h.svc.chime.Speak(SpeechRequest{Text: text, Speak: &speak})
 }
 
+// AnnounceManual 手动开关热点时也念一句。场景自己调 setHotspot 时不会走这里，
+// 所以不会和场景播报重复。异步跑，别让广播/播报拖慢 HTTP 响应。
+func (h *SceneHub) AnnounceManual(on bool) {
+	sc := h.cfg.SceneCopy()
+	if on && !sc.SpeakOn {
+		return
+	}
+	if !on && !sc.SpeakOff {
+		return
+	}
+	text := "热点已关闭"
+	if on {
+		text = "热点已开启"
+	}
+	go h.announce(text)
+}
+
 func (h *SceneHub) hotspotLabel() string {
 	ssid := h.cfg.Hotspot.SSID
 	if ssid == "" {
