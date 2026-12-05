@@ -393,6 +393,12 @@ func (h *ScreenHub) enableLocked() (string, error) {
 	if node == "" {
 		return "", fmt.Errorf("本机没有可写的背光节点，黑屏用不了")
 	}
+	// 熄屏检查必须放在任何 settings put 之前。熄屏时 screencap 本来就是全黑帧，
+	// 开黑屏没有意义；而为了"进黑屏"去点亮屏幕，正是用户抱怨"老亮我屏"的来源。
+	// 让用户先自己点「唤醒」，再去开黑屏。
+	if state, _ := displayPower(); state != "ON" {
+		return "", fmt.Errorf("屏幕现在是熄着的，画面本来就是黑的；要开黑屏请先点「唤醒」")
+	}
 	raw := readIntFile(node)
 	if raw <= 0 {
 		raw = max / 2
@@ -413,19 +419,15 @@ func (h *ScreenHub) enableLocked() (string, error) {
 	// （真机上就残留过一个 1800000，用户抱怨"老亮我屏"）。
 	putSettingInt("system", "screen_off_timeout", 600000)
 
-	// 屏幕已经熄着就什么都不动。熄屏时 screencap 本来就是全黑帧，开黑屏
-	// 没有意义；而为了"进黑屏"去点亮屏幕，正是用户抱怨"老亮我屏"的来源。
-	// 让用户先自己点「唤醒」，再去开黑屏。
-	state, _ := displayPower()
-	if state != "ON" {
-		return "", fmt.Errorf("屏幕现在是熄着的，画面本来就是黑的；要开黑屏请先点「唤醒」")
-	}
 	setStayOn(true)
 
 	putSettingInt("system", "screen_brightness_mode", 0)
 	putSettingInt("system", "screen_brightness", 0)
 	if err := writeIntFile(node, 0); err != nil {
+		// 回滚必须一个不漏：常亮、息屏超时、亮度模式、亮度。少还任何一个，
+		// 都会变成"进了黑屏又没进"却把系统设置改了没还回去。
 		setStayOn(stay != 0)
+		putSettingInt("system", "screen_off_timeout", timeout)
 		putSettingInt("system", "screen_brightness_mode", mode)
 		putSettingInt("system", "screen_brightness", setting)
 		return "", fmt.Errorf("写背光节点失败：%v", err)
