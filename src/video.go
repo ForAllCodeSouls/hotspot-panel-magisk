@@ -222,15 +222,27 @@ func (v *ScreenVideo) loop(ctx context.Context) {
 		if err == nil || ctx.Err() != nil {
 			continue
 		}
+		asleep := errors.Is(err, errScreenAsleep)
 		v.mu.Lock()
 		v.lastErr = err.Error()
-		v.restarts++
+		if !asleep {
+			v.restarts++
+		}
+		subs := len(v.subs)
 		v.mu.Unlock()
 		// 屏幕熄着不是故障，是常态：别一秒一次地重启编码器刷日志、
-		// 也别让面板显示"重启了 800 次"。睡够 5 秒再看一眼屏幕亮没亮。
+		// 也别让面板显示"重启了 800 次"。
+		//
+		// 真机上熄屏一整夜时，5 秒一次 fork screenrecord 纯属白烧电——每次
+		// 起来才发现"还是黑的"。改成 20 秒看一眼；连观众都没有（没人开
+		// 实时画面）就 30 秒，等有人点「实时画面」自然会重连。
+		// 熄屏也不计入 restarts，那个计数是给"真故障"看的。
 		wait := time.Second
-		if errors.Is(err, errScreenAsleep) {
-			wait = 5 * time.Second
+		if asleep {
+			wait = 20 * time.Second
+			if subs == 0 {
+				wait = 30 * time.Second
+			}
 		}
 		select {
 		case <-ctx.Done():
