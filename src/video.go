@@ -1,0 +1,460 @@
+package main
+
+// 投屏视频服务。
+//
+// 老实现是 `screencap -p` 循环截图，一帧 760ms（PNG 压缩全在 CPU），
+// 客户端看到的是 1fps 的幻灯片。这里换成 scrcpy 同款思路：
+// 让系统的 MediaCodec 硬编 H.264（screenrecord 直接吐裸码流），
+// 服务端只做「切 NAL + 套 mp4 盒子」，一帧几毫秒，真 30fps。
+//
+// 几个必须处理的现实问题：
+//   - screenrecord 单次最长 180 秒，到点自己退出 → 循环重启。重启后
+//     码流时间戳会归零，所以 muxer 实例要复用，让时间轴接着往下走，
+//     浏览器那边就不用处理 discontinuity。
+//   - 画面静止时编码器几乎不出帧（实测 5 秒只有 208 字节）→ 靠心跳
+//     重发最后一帧，否则 MSE 会卡住不动。
+//   - 多个客户端共享一路编码，不能一人一个 screenrecord。
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os/exec"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	videoMaxLongSide = 1200 // 长边上限，一加 8T 是 1080x2400 → 540x1200
+	videoBitrate     = 4000000
+	videoTimeLimit   = 160 // screenrecord 上限 180，留余量
+	videoIdleGap     = 700 * time.Millisecond
+	videoCacheMax    = 120 // 缓存自上个 IDR 起的段，给新客户端秒开
+)
+
+// errNoVideoYet 表示编码器还没吐出第一帧，前端可以稍后重试。
+var errNoVideoYet = errors.New("编码器还没吐出关键帧")
+
+// videoSub 是一路观看者，ch 里流的是已经封好的字节。
+type videoSub struct {
+	ch   chan []byte
+	once sync.Once
+}
+
+func (s *videoSub) close() {
+	s.once.Do(func() { close(s.ch) })
+}
+
+// ScreenVideo 管理一路 screenrecord 进程和它的订阅者。
+type ScreenVideo struct {
+	mu     sync.Mutex
+	subs   map[*videoSub]struct{}
+	init   []byte
+	codec  string
+	width  int
+	height int
+	sps    []byte
+	pps    []byte
+	cache  [][]byte // 自上个 IDR 起的段
+	muxer  *mp4Muxer
+
+	lastNals [][]byte // 最近一帧的裸 NAL，心跳重封用
+	lastAt   time.Time
+
+	running  bool
+	cancel   context.CancelFunc
+	frames   int64
+	startAt  time.Time
+	lastErr  string
+	restarts int
+}
+
+func newScreenVideo() *ScreenVideo {
+	return &ScreenVideo{
+		subs:  map[*videoSub]struct{}{},
+		muxer: newMP4Muxer(),
+	}
+}
+
+// Info 给前端探测用。
+func (v *ScreenVideo) Info() map[string]any {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	out := map[string]any{
+		"running":  v.running,
+		"ready":    v.init != nil,
+		"codec":    v.codec,
+		"width":    v.width,
+		"height":   v.height,
+		"fps":      v.fpsLocked(),
+		"frames":   v.frames,
+		"subs":     len(v.subs),
+		"error":    v.lastErr,
+		"restarts": v.restarts,
+	}
+	if !v.startAt.IsZero() {
+		out["uptime_s"] = int(time.Since(v.startAt).Seconds())
+	}
+	if !v.lastAt.IsZero() {
+		out["last_frame_age_s"] = time.Since(v.lastAt).Seconds()
+	}
+	return out
+}
+
+func (v *ScreenVideo) fpsLocked() int {
+	if v.startAt.IsZero() || v.frames < 2 {
+		return 0
+	}
+	el := time.Since(v.startAt).Seconds()
+	if el < 1 {
+		return 0
+	}
+	return int(float64(v.frames) / el)
+}
+
+// Ensure 确保编码进程在跑。
+func (v *ScreenVideo) Ensure() {
+	v.mu.Lock()
+	if v.running {
+		v.mu.Unlock()
+		return
+	}
+	v.running = true
+	ctx, cancel := context.WithCancel(context.Background())
+	v.cancel = cancel
+	v.mu.Unlock()
+	go v.loop(ctx)
+}
+
+// Stop 主动停掉编码，释放 MediaCodec。
+func (v *ScreenVideo) Stop() {
+	v.mu.Lock()
+	cancel := v.cancel
+	v.cancel = nil
+	v.running = false
+	subs := v.subs
+	v.subs = map[*videoSub]struct{}{}
+	v.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	for s := range subs {
+		s.close()
+	}
+}
+
+func (v *ScreenVideo) loop(ctx context.Context) {
+	for ctx.Err() == nil {
+		if err := v.runOnce(ctx); err != nil && ctx.Err() == nil {
+			v.mu.Lock()
+			v.lastErr = err.Error()
+			v.restarts++
+			v.mu.Unlock()
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Second):
+			}
+		}
+	}
+}
+
+// screenArgs 按屏幕尺寸算录制参数。
+func screenArgs() []string {
+	args := []string{
+		"--output-format=h264",
+		fmt.Sprintf("--bit-rate=%d", videoBitrate),
+		fmt.Sprintf("--time-limit=%d", videoTimeLimit),
+	}
+	if w, h := probeScreenSize(); w > 0 {
+		tw, th := fitSize(w, h, videoMaxLongSide)
+		args = append(args, fmt.Sprintf("--size=%dx%d", tw, th))
+	}
+	return append(args, "-")
+}
+
+// fitSize 等比缩到长边不超过 max，取偶数（编码器要求）。
+func fitSize(w, h, max int) (int, int) {
+	long := w
+	if h > long {
+		long = h
+	}
+	if long <= 0 {
+		return 0, 0
+	}
+	if long <= max {
+		return w &^ 1, h &^ 1
+	}
+	tw := (w * max / long) &^ 1
+	th := (h * max / long) &^ 1
+	if tw < 2 {
+		tw = 2
+	}
+	if th < 2 {
+		th = 2
+	}
+	return tw, th
+}
+
+// probeScreenSize 读 `wm size`，形如 "Physical size: 1080x2400"。
+func probeScreenSize() (int, int) {
+	r := runCmd("wm size", 3*time.Second)
+	if r.Code != 0 || r.Out == "" {
+		return 0, 0
+	}
+	out := r.Out
+	for _, line := range strings.Split(out, "\n") {
+		i := strings.Index(line, "size:")
+		if i < 0 {
+			continue
+		}
+		part := strings.TrimSpace(line[i+5:])
+		if j := strings.IndexByte(part, ' '); j > 0 {
+			part = part[:j]
+		}
+		wh := strings.SplitN(part, "x", 2)
+		if len(wh) != 2 {
+			continue
+		}
+		w, _ := strconv.Atoi(strings.TrimSpace(wh[0]))
+		h, _ := strconv.Atoi(strings.TrimSpace(wh[1]))
+		if w > 0 && h > 0 {
+			return w, h
+		}
+	}
+	return 0, 0
+}
+
+// runOnce 起一次 screenrecord 并读到它自己退出（160 秒上限）。
+func (v *ScreenVideo) runOnce(ctx context.Context) error {
+	cmd := exec.CommandContext(ctx, "/system/bin/screenrecord", screenArgs()...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	var errBuf strings.Builder
+	cmd.Stderr = &errBuf
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("启动 screenrecord 失败：%w", err)
+	}
+
+	v.mu.Lock()
+	v.startAt = time.Now()
+	v.frames = 0
+	v.lastErr = ""
+	v.lastAt = time.Time{}
+	v.mu.Unlock()
+
+	chunks := make(chan []byte, 256)
+	go func() {
+		defer close(chunks)
+		buf := make([]byte, 64<<10)
+		for {
+			n, err := stdout.Read(buf)
+			if n > 0 {
+				cp := make([]byte, n)
+				copy(cp, buf[:n])
+				select {
+				case chunks <- cp:
+				case <-ctx.Done():
+					return // 别卡在发送上泄漏 goroutine
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	// emit 把一帧封成 moof+mdat 并广播给所有订阅者。
+	emit := func(nals [][]byte, idr bool) {
+		if len(nals) == 0 {
+			return
+		}
+		v.mu.Lock()
+		seg := v.muxer.Segment(nals, idr, v.gapLocked())
+		if seg == nil {
+			v.mu.Unlock()
+			return
+		}
+		v.frames++
+		v.lastAt = time.Now()
+		v.lastNals = nals
+		if idr {
+			v.cache = v.cache[:0]
+		}
+		if len(v.cache) < videoCacheMax {
+			v.cache = append(v.cache, seg)
+		}
+		subs := make([]*videoSub, 0, len(v.subs))
+		for s := range v.subs {
+			subs = append(subs, s)
+		}
+		v.mu.Unlock()
+
+		for _, s := range subs {
+			select {
+			case s.ch <- seg:
+			default: // 客户端跟不上就丢这一帧，别把整条链路拖死
+			}
+		}
+	}
+
+	var cur [][]byte
+	curIDR := false
+	flush := func() {
+		if len(cur) > 0 {
+			emit(cur, curIDR)
+		}
+		cur = nil
+		curIDR = false
+	}
+
+	parser := newAnnexBParser()
+	ticker := time.NewTicker(videoIdleGap / 2)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			if cmd.Process != nil {
+				cmd.Process.Kill()
+			}
+			return nil
+
+		case chunk, ok := <-chunks:
+			if !ok {
+				flush()
+				_ = cmd.Wait()
+				if msg := strings.TrimSpace(errBuf.String()); msg != "" {
+					return fmt.Errorf("screenrecord 退出：%s", firstLine(msg))
+				}
+				return nil
+			}
+			for _, nal := range parser.feed(chunk) {
+				switch nalType(nal) {
+				case 7:
+					v.setParam(nal, nil)
+				case 8:
+					v.setParam(nil, nal)
+				case 1, 5:
+					if len(cur) > 0 && firstSliceOfFrame(nal) {
+						flush()
+					}
+					cur = append(cur, nal)
+					if nalType(nal) == 5 {
+						curIDR = true
+					}
+				}
+			}
+
+		case <-ticker.C:
+			// 心跳：画面静止时编码器不出帧，MSE 会停住。
+			// 用同一份 NAL 重新封一帧（内容不变，只推进时间轴），
+			// 顺带让缓冲区的 currentTime 一直往前走。
+			v.mu.Lock()
+			ready := v.init != nil
+			idle := time.Since(v.lastAt)
+			nals := v.lastNals
+			v.mu.Unlock()
+			if ready && len(nals) > 0 && idle > videoIdleGap {
+				cp := make([][]byte, len(nals))
+				copy(cp, nals)
+				emit(cp, false)
+			}
+		}
+	}
+}
+
+// setParam 收下 SPS/PPS，齐了就重建 init segment。
+func (v *ScreenVideo) setParam(sps, pps []byte) {
+	v.mu.Lock()
+	if len(sps) > 0 {
+		v.sps = append([]byte{}, sps...)
+	}
+	if len(pps) > 0 {
+		v.pps = append([]byte{}, pps...)
+	}
+	if len(v.sps) == 0 || len(v.pps) == 0 {
+		v.mu.Unlock()
+		return
+	}
+	w, h := v.width, v.height
+	if w == 0 {
+		pw, ph := probeScreenSize()
+		w, h = fitSize(pw, ph, videoMaxLongSide)
+	}
+	v.muxer.setParam(v.sps, v.pps, w, h)
+	init := v.muxer.Init()
+	v.codec = v.muxer.Codec()
+	v.width, v.height = w, h
+	changed := !bytes.Equal(v.init, init)
+	v.init = init
+	subs := make([]*videoSub, 0, len(v.subs))
+	if changed {
+		for s := range v.subs {
+			subs = append(subs, s)
+		}
+	}
+	v.mu.Unlock()
+
+	// 参数变了（典型是息屏/旋转后分辨率变化）必须重发 init，
+	// 否则客户端还在用旧的 avcC 解码新码流。
+	for _, s := range subs {
+		select {
+		case s.ch <- init:
+		default:
+		}
+	}
+}
+
+// gapLocked 按到上一帧的实际间隔算时长（90kHz），夹在 10~100ms。
+func (v *ScreenVideo) gapLocked() uint32 {
+	if v.lastAt.IsZero() {
+		return 3000
+	}
+	d := uint32(time.Since(v.lastAt).Seconds() * 90000)
+	if d < 900 {
+		d = 900
+	}
+	if d > 9000 {
+		d = 9000
+	}
+	return d
+}
+
+// Subscribe 注册一路观看者，立刻拿到 init + 缓存的关键帧，做到秒开。
+func (v *ScreenVideo) Subscribe() (*videoSub, error) {
+	v.mu.Lock()
+	if v.init == nil {
+		v.mu.Unlock()
+		return nil, errNoVideoYet
+	}
+	s := &videoSub{ch: make(chan []byte, 256)}
+	v.subs[s] = struct{}{}
+	init := v.init
+	cache := append([][]byte{}, v.cache...)
+	v.mu.Unlock()
+
+	s.ch <- init
+	for _, seg := range cache {
+		select {
+		case s.ch <- seg:
+		default:
+		}
+	}
+	return s, nil
+}
+
+func (v *ScreenVideo) Unsubscribe(s *videoSub) {
+	v.mu.Lock()
+	delete(v.subs, s)
+	n := len(v.subs)
+	v.mu.Unlock()
+	s.close()
+	if n == 0 {
+		v.Stop() // 没人看就停编码，省电
+	}
+}

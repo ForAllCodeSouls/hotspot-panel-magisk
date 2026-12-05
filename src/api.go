@@ -25,8 +25,9 @@ const sessionCookie = "hp_session"
 var webFS embed.FS
 
 type API struct {
-	svc *Service
-	cfg *Config
+	svc   *Service
+	cfg   *Config
+	video *ScreenVideo
 
 	mu        sync.Mutex
 	fails     int
@@ -35,7 +36,7 @@ type API struct {
 }
 
 func NewAPI(svc *Service, cfg *Config) *API {
-	return &API{svc: svc, cfg: cfg}
+	return &API{svc: svc, cfg: cfg, video: newScreenVideo()}
 }
 
 func (a *API) Routes() http.Handler {
@@ -92,6 +93,8 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("/api/screen", a.auth(a.handleScreen))
 	mux.HandleFunc("/api/screen/frame", a.auth(a.handleScreenFrame))
 	mux.HandleFunc("/api/screen/stream", a.auth(a.handleScreenStream))
+	mux.HandleFunc("/api/screen/video", a.auth(a.handleScreenVideo))
+	mux.HandleFunc("/api/screen/video/info", a.auth(a.handleScreenVideoInfo))
 	mux.HandleFunc("/api/screen/tap", a.auth(a.handleScreenTap))
 	mux.HandleFunc("/api/screen/swipe", a.auth(a.handleScreenSwipe))
 	mux.HandleFunc("/api/screen/text", a.auth(a.handleScreenText))

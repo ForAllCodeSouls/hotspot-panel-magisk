@@ -2219,6 +2219,199 @@
 
     const screenUI = { info: null, live: false, touched: false };
 
+    // 视频投屏状态。on=true 表示当前是 H.264/MSE 模式（否则跑 MJPEG）。
+    const screenVideo = {
+        on: false, codec: '', fps: 0, err: '', stopByUser: false,
+        abort: null, reader: null, ms: null, sb: null, objURL: '', queue: []
+    };
+
+    // HTTP 分块传输会把一个 moof 拦腰切断，而 appendBuffer 只吃完整 box，
+    // 边界错一次整条流就报错停摆。所以服务端虽然按「一帧一次 Write」发，
+    // 前端还是得按 box 长度自己重新对齐。
+    function makeBoxSplitter() {
+        let buf = new Uint8Array(0);
+        return {
+            push(chunk) {
+                const nb = new Uint8Array(buf.length + chunk.length);
+                nb.set(buf, 0);
+                nb.set(chunk, buf.length);
+                buf = nb;
+                const out = [];
+                let off = 0;
+                while (buf.length - off >= 8) {
+                    const dv = new DataView(buf.buffer, buf.byteOffset + off, 8);
+                    const size = dv.getUint32(0);
+                    const type = String.fromCharCode(buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]);
+                    if (size < 8) { off = buf.length; break; }   // 脏数据，整段丢掉重新对齐
+                    if (buf.length - off < size) break;           // 还没收全
+                    out.push({ type: type, data: buf.subarray(off, off + size) });
+                    off += size;
+                }
+                if (off > 0) buf = buf.subarray(off);
+                return out;
+            },
+            reset() { buf = new Uint8Array(0); }
+        };
+    }
+
+    function screenVideoStop() {
+        screenVideo.stopByUser = true;
+        if (screenVideo.abort) { try { screenVideo.abort.abort(); } catch (e) { } screenVideo.abort = null; }
+        if (screenVideo.reader) { try { screenVideo.reader.cancel(); } catch (e) { } screenVideo.reader = null; }
+        if (screenVideo.ms && screenVideo.ms.readyState === 'open' && screenVideo.sb && !screenVideo.sb.updating) {
+            try { screenVideo.ms.endOfStream(); } catch (e) { }
+        }
+        screenVideo.ms = null;
+        screenVideo.sb = null;
+        screenVideo.queue = [];
+        screenVideo.on = false;
+        const video = $('screen-video');
+        if (video) {
+            try { video.pause(); } catch (e) { }
+            video.removeAttribute('src');
+            try { video.load(); } catch (e) { }
+        }
+        if (screenVideo.objURL) {
+            try { URL.revokeObjectURL(screenVideo.objURL); } catch (e) { }
+            screenVideo.objURL = '';
+        }
+        const stage = $('screen-stage');
+        if (stage) stage.classList.remove('video');
+    }
+
+    // 起一路 H.264 流：fetch → 拆 box → MediaSource → <video>。
+    // 任何一步不行都抛错，由调用方退回 MJPEG。
+    async function screenVideoStart() {
+        screenVideoStop();
+        screenVideo.stopByUser = false;
+        screenVideo.err = '';
+
+        const ctrl = new AbortController();
+        screenVideo.abort = ctrl;
+        const res = await fetch(`/api/screen/video?ts=${Date.now()}`, {
+            credentials: 'same-origin', signal: ctrl.signal
+        });
+        if (!res.ok) {
+            let msg = 'HTTP ' + res.status;
+            try { const j = await res.json(); if (j.error) msg = j.error; } catch (e) { }
+            throw new Error(msg);
+        }
+        if (!res.body) throw new Error('浏览器拿不到流式响应');
+
+        const codec = res.headers.get('X-Screen-Codec') || 'avc1.42E01E';
+        if (!window.MediaSource) throw new Error('浏览器不支持 MediaSource');
+        const mime = 'video/mp4; codecs="' + codec + '"';
+        if (!MediaSource.isTypeSupported(mime)) throw new Error('不支持编码 ' + codec);
+
+        const ms = new MediaSource();
+        screenVideo.ms = ms;
+        const video = $('screen-video');
+        // 先切舞台再设 src：display:none 的 video 在部分 WebView 上不渲染首帧。
+        // 顺便按真实分辨率钉住宽高比，避免加载前舞台高度塌成 0。
+        $('screen-stage').classList.add('video');
+        if (screenUI.info && screenUI.info.width) {
+            video.style.aspectRatio = screenUI.info.width + ' / ' + screenUI.info.height;
+        }
+        video.src = URL.createObjectURL(ms);
+        screenVideo.objURL = video.src;
+        await new Promise((ok, fail) => {
+            const t = setTimeout(() => fail(new Error('MediaSource 打开超时')), 6000);
+            ms.addEventListener('sourceopen', () => { clearTimeout(t); ok(); }, { once: true });
+            ms.addEventListener('error', () => { clearTimeout(t); fail(new Error('MediaSource 出错')); }, { once: true });
+        });
+
+        const sb = ms.addSourceBuffer(mime);
+        screenVideo.sb = sb;
+        screenVideo.codec = codec;
+
+        const queue = screenVideo.queue;
+        let pumping = false;
+        const pump = () => {
+            if (pumping || !queue.length || screenVideo.sb !== sb) return;
+            if (sb.updating || ms.readyState !== 'open') return;
+            pumping = true;
+            try {
+                sb.appendBuffer(queue.shift());
+            } catch (err) {
+                pumping = false;
+                if (err && err.name === 'QuotaExceededError') {
+                    // 缓冲撑爆：丢掉已播过的再继续，别整条断
+                    queue.length = 0;
+                    try { sb.remove(0, Math.max(0, video.currentTime - 0.5)); } catch (e) { }
+                } else {
+                    screenVideo.err = String((err && err.message) || err);
+                }
+            }
+        };
+
+        sb.addEventListener('updateend', () => {
+            pumping = false;
+            // 追帧：缓冲领先太多就往前跳，保证看的是「现在」而不是录像
+            const b = video.buffered;
+            if (b.length) {
+                const end = b.end(b.length - 1);
+                const start = b.start(0);
+                if (video.currentTime < start || video.currentTime > end) {
+                    video.currentTime = Math.max(start, end - 0.25);
+                } else if (end - video.currentTime > 0.8) {
+                    video.currentTime = end - 0.2;
+                }
+            }
+            pump();
+        });
+        sb.addEventListener('error', () => { screenVideo.err = 'SourceBuffer 出错'; });
+
+        const split = makeBoxSplitter();
+        let pendingFtyp = null;
+        screenVideo.reader = res.body.getReader();
+
+        (async () => {
+            try {
+                while (true) {
+                    const { value, done } = await screenVideo.reader.read();
+                    if (done) break;
+                    for (const b of split.push(value)) {
+                        // ftyp 单独 append 会被忽略，必须和 moov 拼成一个 init segment
+                        if (b.type === 'ftyp') { pendingFtyp = b.data; continue; }
+                        if (b.type === 'moov' && pendingFtyp) {
+                            const one = new Uint8Array(pendingFtyp.length + b.data.length);
+                            one.set(pendingFtyp, 0);
+                            one.set(b.data, pendingFtyp.length);
+                            queue.push(one);
+                            pendingFtyp = null;
+                            continue;
+                        }
+                        queue.push(b.data);
+                        if (queue.length > 300) queue.shift();  // 前端跟不上就丢老帧
+                    }
+                    pump();
+                }
+            } catch (err) {
+                if (err && err.name !== 'AbortError') screenVideo.err = String(err.message || err);
+            }
+            if (!screenVideo.stopByUser && !screenVideo.err) screenVideo.err = '流已结束';
+        })();
+
+        try { await video.play(); } catch (e) { /* muted 自动播放一般不会被拦 */ }
+    }
+
+    let screenStatTimer = null;
+    function screenStatStart() {
+        screenStatStop();
+        screenStatTimer = setInterval(async () => {
+            if (!screenUI.live) return;
+            try {
+                const r = await api('/api/screen/video/info');
+                screenVideo.fps = r.video.fps || 0;
+                if (r.video.error) screenVideo.err = r.video.error;
+                if (screenVideo.on) renderScreen();
+            } catch (e) { }
+        }, 2000);
+    }
+    function screenStatStop() {
+        if (screenStatTimer) { clearInterval(screenStatTimer); screenStatTimer = null; }
+    }
+
     function screenMsg(text, kind) {
         const el = $('screen-msg');
         if (el) el.textContent = text;
@@ -2229,7 +2422,11 @@
         const d = screenUI.info;
         if (!d) return;
         const stateText = d.blackout ? '黑屏·画面照常' : (d.display_state === 'ON' ? '亮屏' : '已熄屏');
-        $('screen-note').textContent = `${d.width}x${d.height} · ${stateText} · ${d.fps}fps`;
+        const stageEl = $('screen-stage');
+        const videoOn = screenVideo.on || (stageEl && stageEl.classList.contains('video'));
+        const modeTag = videoOn ? 'H.264' : 'MJPEG';
+        const fpsShow = videoOn ? screenVideo.fps : d.fps;
+        $('screen-note').textContent = `${d.width}x${d.height} · ${stateText} · ${modeTag} ${fpsShow}fps`;
         const kv = [];
         const row = (k, v) => kv.push(`<div class="kv-row"><span>${esc(k)}</span><b>${esc(v)}</b></div>`);
         row('屏幕', `${d.display_state || '—'} / ${d.wakefulness || '—'}`);
@@ -2267,17 +2464,46 @@
         }
     }
 
-    function screenLive(on) {
-        const img = $('screen-frame');
+    async function screenLive(on) {
         screenUI.live = on;
         screenUI.touched = true;
-        $('screen-cover').hidden = on;
-        if (on) {
-            img.src = `/api/screen/stream?ts=${Date.now()}`;
-            $('btn-screen-live').textContent = '停止实时';
-        } else {
-            img.src = `/api/screen/frame?ts=${Date.now()}`;
-            $('btn-screen-live').textContent = '实时画面';
+        $('btn-screen-live').textContent = on ? '停止实时' : '实时画面';
+
+        if (!on) {
+            screenVideoStop();
+            screenStatStop();
+            const cover = $('screen-cover');
+            cover.hidden = false;
+            cover.textContent = '已停止 · 点「实时画面」继续';
+            $('screen-frame').src = `/api/screen/frame?ts=${Date.now()}`;
+            return;
+        }
+
+        const mode = ($('screen-mode') && $('screen-mode').value) || 'auto';
+        $('screen-cover').hidden = true;
+
+        if (mode === 'mjpeg') {
+            screenVideoStop();
+            screenStatStop();
+            $('screen-frame').src = `/api/screen/stream?ts=${Date.now()}`;
+            screenMsg('兼容模式：MJPEG 逐帧推，约 1fps，但什么浏览器都能看');
+            return;
+        }
+
+        screenMsg('正在拉起 H.264 硬编…');
+        try {
+            await screenVideoStart();
+            if (!screenUI.live) { screenVideoStop(); return; }  // 启动途中被停掉
+            $('screen-stage').classList.add('video');
+            screenVideo.on = true;
+            screenStatStart();
+            screenMsg('H.264 硬编直连 · ' + screenVideo.codec);
+            renderScreen();
+        } catch (err) {
+            screenVideoStop();
+            screenStatStop();
+            $('screen-frame').src = `/api/screen/stream?ts=${Date.now()}`;
+            screenMsg('视频模式不可用（' + err.message + '），已退回 MJPEG', 'err');
         }
     }
 
@@ -2289,18 +2515,34 @@
     }
 
     async function screenTapAt(ev) {
-        const img = $('screen-frame');
         const d = screenUI.info;
-        if (!d) return;
-        const rect = img.getBoundingClientRect();
+        if (!d) { screenMsg('还没读到屏幕尺寸，稍等一下再点', 'err'); return; }
+        const el = ev.currentTarget;
+        const rect = el.getBoundingClientRect();
         if (!rect.width || !rect.height) return;
-        // object-fit 没有加，图按自身比例铺满矩形，所以直接按矩形换算就准。
-        const x = Math.round(((ev.clientX - rect.left) / rect.width) * d.width);
-        const y = Math.round(((ev.clientY - rect.top) / rect.height) * d.height);
+
+        // video 是 object-fit:contain，比例不符时会留黑边，必须扣掉黑边再换算；
+        // img 的 rect 就是图本身，这套公式对两者都成立。
+        const vw = el.videoWidth || rect.width;
+        const vh = el.videoHeight || rect.height;
+        const scale = Math.min(rect.width / vw, rect.height / vh);
+        const dw = vw * scale, dh = vh * scale;
+        const ox = rect.left + (rect.width - dw) / 2;
+        const oy = rect.top + (rect.height - dh) / 2;
+        const x = Math.round(((ev.clientX - ox) / dw) * d.width);
+        const y = Math.round(((ev.clientY - oy) / dh) * d.height);
         if (x < 0 || y < 0 || x > d.width || y > d.height) return;
+
+        // 点完先亮一下，不用等下一帧回来才知道点到了
+        const stage = $('screen-stage');
+        if (stage) {
+            stage.classList.add('tapped');
+            setTimeout(() => stage.classList.remove('tapped'), 160);
+        }
+
         const r = await post('/api/screen/tap', { x, y });
         if (!r.ok) screenMsg('点击失败：' + r.error, 'err');
-        screenRefreshFrame(350);
+        if (!screenVideo.on) screenRefreshFrame(350);   // 视频模式流自己会推，不用额外刷
     }
 
     async function screenKey(key) {
@@ -2373,6 +2615,15 @@
             }
         });
         $('screen-frame').addEventListener('click', screenTapAt);
+        $('screen-video').addEventListener('click', screenTapAt);
+        // 切模式时如果正在播，直接按新模式重连
+        $('screen-mode').addEventListener('change', () => {
+            if (screenUI.live) screenLive(true);
+        });
+        // 页面切到后台就把编码停掉，别一直烧电
+        document.addEventListener('visibilitychange', () => {
+            if (document.hidden && screenUI.live) screenLive(false);
+        });
     }
 
     async function boot() {

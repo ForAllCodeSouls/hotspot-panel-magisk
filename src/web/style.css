@@ -1837,3 +1837,69 @@ canvas {
     font-size: 12px;
     line-height: 1.4;
 }
+
+/* ---------------------------------------------------------------- 投屏视频 */
+
+/* H.264 走 <video>，MJPEG 走 <img>，同一块舞台里只显示一个。
+   尺寸交给 aspect-ratio（由 /api/screen/video/info 给的真实分辨率算），
+   这样两种模式切换时舞台不会跳。 */
+#screen-video {
+    display: none;
+    width: 100%;
+    max-width: 100%;
+    max-height: 70vh;
+    height: auto;
+    border-radius: 8px;
+    background: #000;
+    cursor: crosshair;
+    object-fit: contain;
+}
+
+.screen-stage.video #screen-video { display: block; }
+.screen-stage.video #screen-frame { display: none; }
+.screen-stage.video .screen-cover { background: rgba(6, 7, 10, .55); }
+
+/* 顶部状态条：真帧率、编码器是否在跑、重启次数 */
+.screen-badge {
+    position: absolute;
+    top: 10px;
+    left: 10px;
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    padding: 3px 8px;
+    border-radius: 6px;
+    background: rgba(6, 7, 10, .72);
+    border: 1px solid rgba(255, 255, 255, .08);
+    font-size: 11px;
+    color: #9fb0c8;
+    pointer-events: none;
+    z-index: 2;
+}
+
+.screen-badge .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #55637a;
+}
+
+.screen-badge.live .dot { background: #3ddc84; box-shadow: 0 0 6px #3ddc84; }
+.screen-badge.warn .dot { background: #f0b429; }
+.screen-badge.err .dot { background: #ff5c5c; }
+
+/* 点击后闪一下边框，给触觉上的即时回执 */
+.screen-stage.tapped::after {
+    content: "";
+    position: absolute;
+    inset: 8px;
+    border: 2px solid rgba(61, 220, 132, .75);
+    border-radius: 10px;
+    pointer-events: none;
+    animation: hp-tap-flash .16s ease-out;
+}
+
+@keyframes hp-tap-flash {
+    from { opacity: 1; }
+    to { opacity: 0; }
+}

@@ -305,8 +305,9 @@
                 <span class="card-note" id="screen-note">—</span>
             </div>
             <div class="screen-wrap">
-                <div class="screen-stage">
+                <div class="screen-stage" id="screen-stage">
                     <img id="screen-frame" alt="手机画面">
+                    <video id="screen-video" muted playsinline autoplay></video>
                     <div class="screen-cover" id="screen-cover">画面未开始</div>
                 </div>
                 <div class="screen-side">
@@ -332,6 +333,14 @@
                     <div class="row">
                         <div class="field grow"><label>发送文字到手机</label><input id="screen-text" placeholder="先点中输入框再发送"></div>
                         <button class="btn" id="btn-screen-send">发送</button>
+                    </div>
+                    <div class="row">
+                        <div class="field grow"><label>画面模式</label>
+                            <select id="screen-mode">
+                                <option value="auto">自动（优先 H.264 硬编）</option>
+                                <option value="mjpeg">兼容模式（MJPEG）</option>
+                            </select>
+                        </div>
                     </div>
                     <div class="dim" id="screen-msg">点画面即点按手机；黑屏后画面照常输出，人眼看是黑的。</div>
                 </div>

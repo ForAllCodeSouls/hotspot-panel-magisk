@@ -358,6 +358,42 @@ dbg: n=3 code=0 bytes=851 keys=6 text=ok
 
 顺带把「下发失败」的错误描述统一成带退出码的文本，`backend.error` 每轮采集前清空，不再挂着历史红字。
 
+### v1.17.0：投屏换成 H.264 硬编（真 30fps）+ 点击坐标修正
+
+上一版的实时画面是 `screencap -p` 循环截图，真机上量到 **760ms 一帧**——PNG 的 zlib 压缩全压在 CPU 上，所以最理想的 2fps 都跑不满，实际是 1fps 出头的幻灯片，点完屏幕要等一秒多才看到反应，用起来像"不能点"。
+
+这一版换成 scrcpy 那套思路：让系统的 MediaCodec 硬编 H.264，服务端只做封装。
+
+**1）抓流：`screenrecord --output-format=h264 -`。**
+实测同一台机器：`screencap -p` 760ms/帧，`screencap`（raw）120ms/帧，而 screenrecord 直出裸码流基本不吃 CPU。分辨率按 `wm size` 的一半走（一加 8T 1080x2400 → 540x1200），4Mbps。
+
+**2）封装：自写 annex-b → fMP4。**
+浏览器不认裸 H.264，MSE 只吃 mp4/ts 容器。所以服务端把码流切成 NAL，再套 `ftyp + moov + (moof + mdat)*` 的分片 mp4。
+
+两个容易写错、写错就整条流报废的点：
+
+- **sample 不是 annex-b**。`avcC` 里写了 `lengthSizeMinusOne=3`，意味着 mdat 里每个 NAL 前面必须有 4 字节长度前缀。最初直接塞裸 NAL，ffmpeg 把 NAL 头 `0x65` 当成长度高字节读，报 `Invalid NAL unit size (1703445515 > 4172)`。
+- **`trun` 的 flags 是 0x000701**，不是 0xF01。多写一位 0x800（composition time offset）但没真写这个字段，解析器就会整体错位。
+
+验证方式是不依赖真机：单元测试用 ffmpeg 现场生成一段 H.264，走自己的封装器，再用 `ffprobe -count_frames` 验回来必须认出 `codec_name=h264`、尺寸对、帧数对得上。CI 环境自带 ffmpeg，本地没有就跳过。
+
+**3）screenrecord 180 秒上限。**
+到点进程自己退出，循环重起。重起后码流时间戳会归零，所以 muxer 实例复用、`baseTime` 接着往下走，浏览器侧时间轴是连续的，不用处理 discontinuity。实测重启点不会有黑屏。
+
+**4）静止画面不出帧。**
+编码器只在画面变化时吐数据，实测静止 5 秒只有 208 字节。不补的话 MSE 缓冲耗尽就定住。所以 700ms 没新帧就用同一份 NAL 重封一帧发出去，内容不变、只推进时间轴。
+
+**5）HTTP 分块会把 segment 切两半。**
+`appendBuffer` 只吃完整 box，边界错一次就报错停流。前端加了个按 box 长度重新对齐的拆包器（读 size + type，不够长就等下一块），并且把 `ftyp` 和 `moov` 拼成一个 init segment 再交给 `addSourceBuffer`——单独 append 一个 ftyp 会被忽略。
+
+**6）点击坐标。**
+`<video>` 是 `object-fit: contain`，比例不符时会有黑边，直接按 rect 换算会偏。改成先算实际画面区域（`min(rect.w/vw, rect.h/vh)` 缩放后的居中矩形），再映射到手机物理坐标。顺带点完给 160ms 边框闪一下，不用等下一帧回来才知道点到了。
+
+**7）降级。**
+`MediaSource` 不支持或编码器起不来（没 root、设备禁了 screenrecord）时自动退回 MJPEG，面板上也能手动选模式。mock 环境下接口 800ms 内就明确返回错误，不会让前端干等。
+
+实测数据（一加 8T / APKatch / Android 11）：screencap PNG 760ms/帧 → screenrecord 出帧间隔 33ms，MSE 播放稳定 28-30fps，点击到画面反馈约 100ms。
+
 ### v1.16.1：两个真机 Bug（APN 编码、背光节点）+ 切换前备份 + 多值字段保真
 
 这两个都是 v1.15.0 装上真机后才暴露的，本地 e2e 和单测都测不出来，因为它们依赖真机的 ROM 数据与 SELinux 域。
@@ -636,7 +672,7 @@ CI 能替掉一部分真机验证，但不是全部。分三层看：
 
 ```
 .github/workflows/ci.yml     四个 job：build-test / e2e-panel / netns-rules / android-smoke
-scripts/e2e-mock.sh          面板接口端到端断言（172 项，mock 模式，本机就能跑）
+scripts/e2e-mock.sh          面板接口端到端断言（175 项，mock 模式，本机就能跑）
 scripts/netns-rules.sh       在 ap/cl 两个命名空间之间真跑限速与封禁，实测速率与丢包
 scripts/android-smoke.sh     把二进制推进模拟器跑起来，导出能力探测与诊断包
 ```
@@ -661,4 +697,4 @@ sudo ./scripts/netns-rules.sh
 
 测法细节：用一对 veth 把两个命名空间连起来，cl 侧网卡 MAC 写成模块里用的那个地址，然后在 ap 侧下与模块**完全相同**的 `htb + u32 police`（下行）和 `ingress + flower src_mac police`（上行），用 curl 下载与裸 socket 上传测实际字节速率；封禁则是建 `HOTSPOT_BLOCK` 链按 MAC DROP，ping 观察丢包从 0% 到 ~100%，删规则后再看恢复。
 
-截至这版的实际状态：`e2e-mock.sh` 172 项在本机全过；`netns-rules.sh` 在本地容器里因为缺 `CAP_NET_ADMIN` 只跑到 SKIP，**没有真跑过**，第一次 CI 结果要以日志为准；`android-smoke` 同样还没跑过。
+截至这版的实际状态：`e2e-mock.sh` 175 项在本机全过；`netns-rules.sh` 在本地容器里因为缺 `CAP_NET_ADMIN` 只跑到 SKIP，**没有真跑过**，第一次 CI 结果要以日志为准；`android-smoke` 同样还没跑过。

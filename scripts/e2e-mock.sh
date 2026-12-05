@@ -333,6 +333,11 @@ case "$stream_ct" in
   *) bad "画面流类型不对：$stream_ct" ;;
 esac
 check "唤醒接口" "$(code 200 -b "$COOKIE" -X POST "$BASE/api/screen/wake")" "200"
+check "视频探测接口" "$(code 200 -b "$COOKIE" "$BASE/api/screen/video/info")" "200"
+# mock 环境没有 screenrecord，编码器必然起不来，接口应当明确拒绝而不是干等
+VIDOK() { curl -s -b "$COOKIE" "$BASE/api/screen/video/info" | python3 -c "import sys,json;d=json.load(sys.stdin);print(d['video']['ready'] if 'video' in d else 'x')"; }
+check "mock 下视频未就绪" "$(VIDOK)" "False"
+check "视频流明确报错" "$(code 409 -b "$COOKIE" --max-time 6 "$BASE/api/screen/video")" "409"
 
 echo
 echo "[推送通道]"

@@ -979,3 +979,112 @@ func (a *API) handleScreenWake(w http.ResponseWriter, r *http.Request) {
 		"wakefulness":   wake,
 	})
 }
+
+// ---------------------------------------------------------------- 视频投屏（H.264）
+
+// handleScreenVideoInfo：前端探测用。编码器是否就绪、用什么 codec、帧率多少。
+func (a *API) handleScreenVideoInfo(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 GET"})
+		return
+	}
+	if a.video == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "视频模块没就绪"})
+		return
+	}
+	// 点探测就顺手把编码器拉起来，等前端连流时已经有关键帧了
+	a.video.Ensure()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "video": a.video.Info()})
+}
+
+// handleScreenVideo：一路裸 fMP4 字节流。
+//
+// 客户端用 fetch + ReadableStream 读，喂给 MediaSource——这是浏览器里
+// 延迟最低的玩法，比 <img> 刷 MJPEG 少一层解码。响应体就是 init segment
+// 紧接着一帧一个 moof+mdat，整个 body 可以无限长。
+func (a *API) handleScreenVideo(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 GET"})
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "当前连接不支持流式输出"})
+		return
+	}
+	if a.video == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "视频模块没就绪"})
+		return
+	}
+
+	a.mu.Lock()
+	if a.streams >= 8 {
+		a.mu.Unlock()
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "并发连接过多"})
+		return
+	}
+	a.streams++
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		a.streams--
+		a.mu.Unlock()
+	}()
+
+	a.video.Ensure()
+
+	// 等第一组 SPS/PPS 到位，最多 4 秒（冷启动要拉 MediaCodec）。
+	// 但如果编码器已经明确报错（没 root、screenrecord 不存在），就别让
+	// 前端干等 4 秒才看到失败——给 800ms 宽限后直接返回错误。
+	var sub *videoSub
+	var err error
+	start := time.Now()
+	deadline := start.Add(4 * time.Second)
+	for {
+		sub, err = a.video.Subscribe()
+		if err == nil {
+			break
+		}
+		info := a.video.Info()
+		if msg, _ := info["error"].(string); msg != "" && time.Since(start) > 800*time.Millisecond {
+			writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": msg})
+			return
+		}
+		if time.Now().After(deadline) || r.Context().Err() != nil {
+			writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(80 * time.Millisecond):
+		}
+	}
+	defer a.video.Unsubscribe(sub)
+
+	w.Header().Set("Content-Type", "video/mp4")
+	w.Header().Set("Cache-Control", "no-cache, no-store")
+	w.Header().Set("X-Accel-Buffering", "no")
+	if c := a.video.Info()["codec"]; c != nil {
+		if cs, ok := c.(string); ok && cs != "" {
+			w.Header().Set("X-Screen-Codec", cs)
+		}
+	}
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case buf, ok := <-sub.ch:
+			if !ok {
+				return
+			}
+			if _, err := w.Write(buf); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+	}
+}
