@@ -396,6 +396,7 @@ dbg: n=3 code=0 bytes=851 keys=6 text=ok
 
 - **熄屏时启动，永远不出帧**。进程活着、`frames` 恒为 0，重启进程才恢复。所以录制前先 `dumpsys power` 看 `mWakefulness`，不是 `Awake` 就 `input keyevent 224` 唤醒并过锁屏。副作用是点「实时画面」会顺带点亮手机，面板上会提示一句。
 - **只 Kill 不 Wait，攒僵尸**。真机上测到 4 个 `Z` 状态的 `screenrecord` 挂在面板进程下。`ctx` 取消那条路径只 `cmd.Process.Kill()` 没 `cmd.Wait()`，加了 `sync.Once` 包一层，两条退出路径都回收。
+- **60fps 时时间轴被写快**。Android 11 的 `screenrecord` 没有 `--max-fps`，它跟着屏幕刷新率出帧，120Hz 机器实测 54fps（18ms/帧）。每帧时长原来有 10ms 下限，于是 54fps 的码流被写成 100fps，播放起来是快放。下限改成 1ms，同时码率从 4Mbps 提到 6Mbps（分辨率不变，帧率翻倍后 4Mbps 会糊）。
 - **开机自启时背光节点探测失败**。那时屏幕还 Dozing，sysfs 读不出来，`node` 一直是空，面板显示「节点：未找到」，黑屏按钮也用不了。改成亮屏且节点为空时补探一次（10 秒一次，不刷屏）。
 
 实测数据（一加 8T / APatch / Android 11）：`screencap -p` 760ms/帧 → `screenrecord` 出帧间隔 33ms，抓 3 秒得 61 个 `moof`（约 20fps，屏幕静止时靠心跳补帧），box 结构 17294 字节一个不差；黑屏模式下视频照常输出（3 秒 35KB），点击 `540,30` 前后两帧 md5 不同，说明点击真的落到屏幕上。

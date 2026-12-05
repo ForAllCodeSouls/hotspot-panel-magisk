@@ -29,7 +29,7 @@ import (
 
 const (
 	videoMaxLongSide = 1200 // 长边上限，一加 8T 是 1080x2400 → 540x1200
-	videoBitrate     = 4000000
+	videoBitrate     = 6000000
 	videoTimeLimit   = 160 // screenrecord 上限 180，留余量
 	videoIdleGap     = 700 * time.Millisecond
 	videoCacheMax    = 120 // 缓存自上个 IDR 起的段，给新客户端秒开
@@ -452,14 +452,18 @@ func (v *ScreenVideo) setParam(sps, pps []byte) {
 	}
 }
 
-// gapLocked 按到上一帧的实际间隔算时长（90kHz），夹在 10~100ms。
+// gapLocked 按到上一帧的实际间隔算时长（90kHz），夹在 1~100ms。
+//
+// 下限必须是 1ms 而不是 10ms：Android 11 的 screenrecord 没有 --max-fps，
+// 它按屏幕刷新率出帧，120Hz 机器上实测能到 54fps（18ms/帧）。如果按 10ms
+// 封时间戳，60fps 的码流会被写成 100fps，播放时整体快放。
 func (v *ScreenVideo) gapLocked() uint32 {
 	if v.lastAt.IsZero() {
 		return 3000
 	}
 	d := uint32(time.Since(v.lastAt).Seconds() * 90000)
-	if d < 900 {
-		d = 900
+	if d < 90 {
+		d = 90
 	}
 	if d > 9000 {
 		d = 9000
