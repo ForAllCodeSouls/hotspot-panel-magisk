@@ -158,7 +158,9 @@
     let activeTab = '';
 
     function tabCards() {
-        return Array.from(document.querySelectorAll('#app-view [data-tab]'));
+        // 必须排除标签栏自己：.tab 按钮上也带 data-tab，一起收进来就会
+        // 被 setTab 当成卡片隐藏掉——只剩当前那个按钮还在。
+        return Array.from(document.querySelectorAll('#app-view [data-tab]:not(.tab)'));
     }
 
     function setTab(id, opts) {
