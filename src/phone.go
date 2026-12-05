@@ -1269,6 +1269,8 @@ type PhoneHub struct {
 	deep            deepCache // 深度诊断结果缓存
 	alerts          *alerter
 	mockAPN         int
+	refreshing      bool      // 后台正在补采一份新快照
+	refreshSince    time.Time // 这次后台补采是什么时候开始的
 	lastBattery     PhoneBattery
 	lastBatteryAt   time.Time
 	dataRev         uint64 // 生成 h.data 时的配置版本，见 Snapshot
@@ -1297,7 +1299,51 @@ func (h *PhoneHub) Snapshot(cfg *Config) map[string]any {
 	if cached != nil && cachedRev == rev && time.Since(at) < 3*time.Second {
 		return cached
 	}
+	// 有旧数据就先给旧的，后台补一份新的。
+	//
+	// 真机上重新采集一轮要跑好几个 dumpsys（telephony / battery / …），
+	// 负载高的时候能到 2~9 秒。以前这里是同步等，于是面板每隔三秒就有一
+	// 次"卡住不动"，用户以为面板挂了。手机状态本来就没有"必须精确到毫秒"
+	// 的需求，先给上一份、标个 age_s，比让页面转圈强。
+	if cached != nil && cachedRev == rev {
+		h.refreshAsync(cfg)
+		out := make(map[string]any, len(cached)+2)
+		for k, v := range cached {
+			out[k] = v
+		}
+		out["stale"] = true
+		out["age_s"] = int(time.Since(at).Seconds())
+		return out
+	}
 	return h.Refresh(cfg)
+}
+
+// refreshAsync 起一个后台补采，已经在跑就不重复起。
+//
+// 面板轮询密度再高，同一时刻也只有一个采集在跑，不会因为几个人同时开
+// 面板把手机 shell 打满。
+func (h *PhoneHub) refreshAsync(cfg *Config) {
+	h.mu.Lock()
+	if h.refreshing {
+		// 卡住超过 30 秒就当它丢了，允许再起一个（Refresh 自己都有超时，
+		// 正常不会走到这里，纯保险）。
+		if time.Since(h.refreshSince) < 30*time.Second {
+			h.mu.Unlock()
+			return
+		}
+	}
+	h.refreshing = true
+	h.refreshSince = time.Now()
+	h.mu.Unlock()
+
+	go func() {
+		defer func() {
+			h.mu.Lock()
+			h.refreshing = false
+			h.mu.Unlock()
+		}()
+		h.Refresh(cfg)
+	}()
 }
 
 // Refresh 强制重新采集一次。

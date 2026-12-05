@@ -73,10 +73,9 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("/api/export/clients.csv", a.auth(a.handleClientsCSV))
 	mux.HandleFunc("/api/clients/", a.auth(a.handleClientAction))
 	// 不带斜杠访问时 Go 的 mux 会 301 到 /api/clients/，前端 fetch 跟着跳一次
-	// 很别扭；这里明确回 JSON，说明正确用法。
-	mux.HandleFunc("/api/clients", a.auth(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "路径应为 /api/clients/<mac>/<action>"})
-	}))
+	// 很别扭。这里让 /api/clients 直接就是"客户端列表"（和路由器后台一样，
+	// GET 列表、POST 到 /api/clients/<mac>/<action> 做动作），一份数据一处入口。
+	mux.HandleFunc("/api/clients", a.auth(a.handleClientsList))
 	mux.HandleFunc("/api/module", a.auth(a.handleModule))
 	mux.HandleFunc("/api/module/restart", a.auth(a.handleModuleRestart))
 	mux.HandleFunc("/api/log", a.auth(a.handleLog))
@@ -420,6 +419,27 @@ func (a *API) handleDiag(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
 	w.Header().Set("Cache-Control", "no-store")
 	_, _ = w.Write([]byte(report))
+}
+
+// handleClientsList 返回当前连在热点上的设备列表。
+//
+// 面板一直是从 /api/state 里拿 clients 的，但对外讲这就是个"路由器后台"，
+// /api/clients 理所当然该有列表；之前这里回 404 只写了"路径应为 ..."，
+// 拿接口试的人第一下就撞墙。
+func (a *API) handleClientsList(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 GET；对单台设备操作请 POST /api/clients/<mac>/<action>"})
+		return
+	}
+	clients := a.svc.currentClients()
+	if clients == nil {
+		clients = []Client{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"count":   len(clients),
+		"clients": clients,
+	})
 }
 
 func (a *API) handleClientsCSV(w http.ResponseWriter, r *http.Request) {
