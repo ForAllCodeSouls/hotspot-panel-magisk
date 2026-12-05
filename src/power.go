@@ -492,6 +492,11 @@ func analyzeDrain(r *DrainReport, pkgs map[int]string) {
 
 	top := r.Items[0]
 	r.Notes = append(r.Notes, fmt.Sprintf("按系统估算，统计周期内共耗 %.0f mAh；电池实测放出 %.0f~%.0f mAh。", r.Computed, r.ActualLow, r.ActualHigh))
+	// 实放数比电池容量大一大截，说明这份统计跨了好几次充电（batterystats 的放电计数是累加的）。
+	// 这时候"7740~8820 mAh"这种数字会把人看懵，得说清只能信占比。
+	if r.Capacity > 0 && r.ActualHigh > r.Capacity*1.5 {
+		r.Notes = append(r.Notes, fmt.Sprintf("这台电池标称 %.0f mAh，实测放出却记到 %.0f mAh——统计跨了多次充电，绝对数别当真，只看各项占比和排名。", r.Capacity, r.ActualHigh))
+	}
 	if r.Unaccounted > 0 {
 		r.Notes = append(r.Notes, fmt.Sprintf("有 %.0f mAh（%.0f%%）系统无法归因，这部分通常是基带、屏幕背光与计量误差。", r.Unaccounted, r.Unaccounted/(r.ActualHigh+1)*100))
 	}
