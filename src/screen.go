@@ -30,6 +30,7 @@ import (
 	"image"
 	"image/jpeg"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -654,7 +655,7 @@ func (h *ScreenHub) blackoutLoop(stop chan struct{}) {
 		if n%2 == 0 {
 			state, _ := displayPower()
 			if state != "ON" {
-				runText("input keyevent 224", 2*time.Second)
+				wakeScreen("黑屏保持")
 				setStayOn(true)
 			}
 		}
@@ -1179,7 +1180,39 @@ func (a *API) handleScreenBlackout(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// wakeScreen 是唯一允许点亮屏幕的入口。
+//
+// 以前 `input keyevent 224` 散在三处（黑屏循环、手动唤醒、投屏），谁点亮
+// 了屏幕在日志里查不出来，用户只看到"手机莫名其妙亮了"。现在每处都带
+// 来源标签，日志里一行就能定位。
+func wakeScreen(tag string) {
+	log.Printf("点亮屏幕[%s]", tag)
+	runText("input keyevent 224", 2*time.Second)
+}
+
 // handleScreenWake：把屏幕点亮，供「屏幕熄了画面是黑的」时手动唤醒。
+// clientTag 把请求来源压成 "ip ua短名"，用来追"到底是谁点的唤醒"。
+func clientTag(r *http.Request) string {
+	ua := r.UserAgent()
+	switch {
+	case strings.Contains(ua, "HotspotPanel"):
+		ua = "app"
+	case strings.Contains(ua, "Chrome"):
+		ua = "chrome"
+	case strings.Contains(ua, "curl"):
+		ua = "curl"
+	default:
+		if len(ua) > 24 {
+			ua = ua[:24]
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	return host + " " + ua
+}
+
 func (a *API) handleScreenWake(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
@@ -1189,7 +1222,7 @@ func (a *API) handleScreenWake(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": "mock 唤醒"})
 		return
 	}
-	runText("input keyevent 224", 3*time.Second)
+	wakeScreen("手动点唤醒 " + clientTag(r))
 	state, wake := displayPower()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":            true,
@@ -1259,7 +1292,7 @@ func (a *API) handleScreenVideo(w http.ResponseWriter, r *http.Request) {
 	// 唤醒只发 KEYCODE_WAKEUP，不碰锁屏：画面停在锁屏页，解锁仍需本人。
 	if !a.svc.mock && !screenIsAwake() {
 		if r.URL.Query().Get("wake") == "1" {
-			runText("input keyevent 224", 2*time.Second)
+			wakeScreen("投屏带wake " + clientTag(r))
 			waitScreenAwake(3 * time.Second)
 		}
 		if !screenIsAwake() {
