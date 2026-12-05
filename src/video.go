@@ -29,8 +29,8 @@ import (
 )
 
 const (
-	videoMaxLongSide = 1200 // 长边上限，一加 8T 是 1080x2400 → 540x1200
-	videoBitrate     = 6000000
+	videoMaxLongSide = 960 // 长边上限，一加 8T 是 1080x2400 → 432x960
+	videoBitrate     = 4500000
 	videoTimeLimit   = 160 // screenrecord 上限 180，留余量
 	videoIdleGap     = 700 * time.Millisecond
 	videoCacheMax    = 120 // 缓存自上个 IDR 起的段，给新客户端秒开

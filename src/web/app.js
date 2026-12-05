@@ -2395,7 +2395,16 @@
                             continue;
                         }
                         queue.push(b.data);
-                        if (queue.length > 300) queue.shift();  // 前端跟不上就丢老帧
+                        // 不能丢中间帧：H.264 的 P 帧依赖前帧，砍掉一个之后
+                        // MSE 会整段拒绝，画面就定住不动（这正是之前"卡住"的
+                        // 由来）。积压太多说明本机解码跟不上，直接重连拿新的
+                        // IDR，画面闪一下但能立刻恢复流畅。
+                        if (queue.length > 600) {
+                            queue.length = 0;
+                            if (screenVideo.abort) screenVideo.abort.abort();
+                            screenVideo.relink = 0;
+                            return;
+                        }
                     }
                     pump();
                 }
