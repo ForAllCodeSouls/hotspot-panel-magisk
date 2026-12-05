@@ -533,3 +533,26 @@ func TestJoinGuardReasons(t *testing.T) {
 		t.Fatalf("只有温度原因时应只给温度：%s", got)
 	}
 }
+
+// siminfo 的 mnc 常被去掉前导零（联通 06 存成 "6"），
+// 而 carriers 的 numeric 是 5 位。两侧都必须归一化后才能比较。
+func TestNormPLMN(t *testing.T) {
+	cases := map[string]string{
+		"4606":   "46006", // 460 + 1 位 mnc
+		"4601":   "46001",
+		"46006":  "46006", // 本来就是 5 位
+		"46011":  "46011",
+		"460006": "460006", // 3 位 mnc 的国家
+		"":       "",
+		"abc":    "abc",
+	}
+	for in, want := range cases {
+		if got := normPLMN(in); got != want {
+			t.Fatalf("normPLMN(%q) = %q，应为 %q", in, got, want)
+		}
+	}
+	// 真机现场：siminfo 给 460/6，carriers 给 46006，必须能对上
+	if normPLMN("460"+"6") != normPLMN("46006") {
+		t.Fatal("siminfo 与 carriers 的编码必须能对上")
+	}
+}

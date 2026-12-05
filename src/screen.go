@@ -246,46 +246,83 @@ func (h *ScreenHub) Pixels() (int, int) {
 // ---------------------------------------------------------------- 背光
 
 // pickNode 找可写的背光节点。优先 panel0-backlight，其次 lcd-backlight，
-// 再其次把 /sys/class/backlight 下所有节点遍历一遍。
-// 调用方（enableLocked）已经持有 h.mu，这里绝不能再加锁。
+// 再其次用第一个能读到 max_brightness 的节点。
+//
+// 这里不能靠进程内 os.Stat/ReadFile 探测：hotspotd 跑在 u:r:magisk:s0 域，
+// SELinux enforcing 时直接读 /sys/class/backlight/*/brightness 会 EACCES
+// （readIntFile 拿不到值就返回 0，看起来和「节点不存在」一模一样）。
+// 真机上一加 8T 明明有 /sys/class/backlight/panel0-backlight 且 max=2047，
+// 面板里却显示 node=""、max_brightness=0，黑屏功能整个不可用，就是这么来的。
+// 统一走 su 的 shell 探测，和面板其它命令同一个权限面。
 func (h *ScreenHub) pickNode() (string, int) {
-	candidates := []string{
-		"/sys/class/backlight/panel0-backlight/brightness",
-		"/sys/class/leds/lcd-backlight/brightness",
+	script := `for d in /sys/class/backlight/*/brightness /sys/class/leds/*backlight*/brightness; do ` +
+		`[ -e "$d" ] || continue; ` +
+		`m=$(cat "$(dirname "$d")/max_brightness" 2>/dev/null); ` +
+		`echo "$d|$m"; done`
+	out := runText(script, 4*time.Second)
+
+	type cand struct {
+		path string
+		max  int
 	}
-	if glob, err := filepath.Glob("/sys/class/backlight/*/brightness"); err == nil {
-		candidates = append(candidates, glob...)
-	}
-	for _, p := range candidates {
-		if !fileExists(p) {
+	var list []cand
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		i := strings.LastIndex(line, "|")
+		if i <= 0 {
 			continue
 		}
-		max := readIntFile(filepath.Join(filepath.Dir(p), "max_brightness"))
+		p := strings.TrimSpace(line[:i])
+		if !strings.HasPrefix(p, "/sys/") {
+			continue
+		}
+		max := atoiSafe(strings.TrimSpace(line[i+1:]))
 		if max <= 0 {
+			// 少数 leds 节点没有 max_brightness，按 255 处理
 			max = 255
 		}
-		return p, max
+		list = append(list, cand{p, max})
 	}
-	return "", 0
+	if len(list) == 0 {
+		return "", 0
+	}
+	for _, want := range []string{"panel0", "lcd-backlight"} {
+		for _, c := range list {
+			if strings.Contains(c.path, want) {
+				return c.path, c.max
+			}
+		}
+	}
+	return list[0].path, list[0].max
 }
 
 func readIntFile(path string) int {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return 0
+	if b, err := os.ReadFile(path); err == nil {
+		if v, e := strconv.Atoi(strings.TrimSpace(string(b))); e == nil {
+			return v
+		}
 	}
-	v, _ := strconv.Atoi(strings.TrimSpace(string(b)))
+	// 进程内读被 SELinux 拦下时退回 shell
+	out := strings.TrimSpace(runText("cat "+path+" 2>/dev/null", 2*time.Second))
+	v, _ := strconv.Atoi(out)
 	return v
 }
 
 func writeIntFile(path string, v int) error {
-	f, err := os.OpenFile(path, os.O_WRONLY, 0)
-	if err != nil {
-		return err
+	s := strconv.Itoa(v)
+	if f, err := os.OpenFile(path, os.O_WRONLY, 0); err == nil {
+		_, werr := f.WriteString(s)
+		f.Close()
+		if werr == nil {
+			return nil
+		}
 	}
-	defer f.Close()
-	_, err = f.WriteString(strconv.Itoa(v))
-	return err
+	// 进程内写不进去时退回 shell（root 走 su 一定能写）
+	out := strings.TrimSpace(runText(fmt.Sprintf("echo %s > %s", s, path), 2*time.Second))
+	if out != "" {
+		return fmt.Errorf("写 %s 失败：%s", path, out)
+	}
+	return nil
 }
 
 func getSettingInt(ns, key string) int {

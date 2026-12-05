@@ -388,7 +388,7 @@ func simEntries() []simEntry {
 		if id <= 0 {
 			continue
 		}
-		e := simEntry{ID: id, Name: f["display_name"], Numeric: f["mcc"] + f["mnc"]}
+		e := simEntry{ID: id, Name: f["display_name"], Numeric: normPLMN(f["mcc"] + f["mnc"])}
 		if e.Name == "" {
 			e.Name = fmt.Sprintf("卡%d", id)
 		}
@@ -493,9 +493,29 @@ func listAPNs() ([]APN, string) {
 // 缺了再用 mcc+mnc 拼——模板行常常只有 mcc/mnc。
 func apnNumeric(a APN) string {
 	if n := strings.TrimSpace(a.Numeric); n != "" {
-		return n
+		return normPLMN(n)
 	}
-	return strings.TrimSpace(a.Mcc + a.Mnc)
+	return normPLMN(a.Mcc + a.Mnc)
+}
+
+// normPLMN 把运营商编码补成标准 PLMN（MCC 3 位 + MNC 2 位）。
+//
+// 这是个真机上踩出来的坑：siminfo 的 mnc 字段经常被去掉前导零
+// （联通 460/06 存成 "6"、460/01 存成 "1"），拼出来是 4 位的 "4606"；
+// 而 telephony/carriers 表里的 numeric 是 5 位的 "46006"。两边永远对不上，
+// 结果就是「当前正在用的 APN 不出现在列表里、所有条目 current 都是 false」。
+// 所以两侧一律过这个函数再比较。
+func normPLMN(s string) string {
+	s = strings.TrimSpace(s)
+	switch len(s) {
+	case 4:
+		// MCC(3) + 1 位 MNC，补一个前导零
+		return s[:3] + "0" + s[3:]
+	case 5, 6:
+		return s
+	default:
+		return s
+	}
 }
 
 // dedupeAPNs 把模板里重复的同一档 APN 压掉。

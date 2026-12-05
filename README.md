@@ -358,6 +358,26 @@ dbg: n=3 code=0 bytes=851 keys=6 text=ok
 
 顺带把「下发失败」的错误描述统一成带退出码的文本，`backend.error` 每轮采集前清空，不再挂着历史红字。
 
+### v1.15.1：两个真机 Bug（APN 编码、背光节点）
+
+这两个都是 v1.15.0 装上真机后才暴露的，本地 e2e 和单测都测不出来，因为它们依赖真机的 ROM 数据与 SELinux 域。
+
+**1）正在用的 APN 不出现在列表里，而且所有条目 `current` 都是 false。**
+
+现场：一加 8T，三张卡。`/api/phone/apn` 只剩 6 条（v1.13.0 已把 4000+ 条的整表直出压掉了），但当前生效的 `_id=4058 5gnet-pro` 不在里面。
+
+根因在编码拼接：`siminfo` 给的 `mnc` 是去掉前导零的（联通 460/06 存成 `6`、460/01 存成 `1`），拼出来是 4 位的 `4606`；而 `telephony/carriers` 表里的 `numeric` 是 5 位的 `46006`。两边永远对不上，那行 APN 就被当「别的运营商的模板」过滤掉了。
+
+修法是加 `normPLMN`：MCC 3 位 + MNC 补到 2 位，读 siminfo 和读 carriers 两侧都过一遍再比较。现在 4058 正确返回并标成 `current`。
+
+**2）黑屏功能整个不可用：`node=""`、`max_brightness=0`。**
+
+现场：`/sys/class/backlight/panel0-backlight` 明明存在，`su -c cat` 能读到 `brightness=0` / `max_brightness=2047`，但面板接口报没有节点。
+
+根因是权限面不一致：`pickNode` 用进程内 `os.Stat` / `os.ReadFile` 探测 sysfs，而 `hotspotd` 跑在 `u:r:magisk:s0` 域，SELinux enforcing 下直接读会被拒（`readIntFile` 拿不到值就返回 0，和「文件不存在」长得一模一样）。面板其它命令都走 `su`，只有背光这一块漏了。
+
+修法：`pickNode` 改成一条 shell 探测（`for d in ...; do cat max_brightness; done`），`readIntFile` / `writeIntFile` 保留进程内快路径、失败后自动退回 shell。现在能正确选到 `panel0-backlight`，max=2047。
+
 ### v1.15.0：智慧充电
 
 手机厂商那套「智能充电/优化充电」的根逻辑：**电池最怕的不是充电次数，而是长时间挂在 100% 满电高压状态**。所以夜里先充到目标电量就停着，快到设定的出门时间再放行充满。

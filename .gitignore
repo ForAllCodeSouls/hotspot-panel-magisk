@@ -8,3 +8,7 @@ dist/
 # App 构建：assets 里的服务二进制由 build-apk.sh 从 bin/ 复制
 app/assets/hotspotd-*
 app/build/
+
+# 构建产物不进仓库
+src/hotspotd
+out/
