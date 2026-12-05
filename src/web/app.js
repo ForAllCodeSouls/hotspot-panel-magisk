@@ -2222,7 +2222,7 @@
     // 视频投屏状态。on=true 表示当前是 H.264/MSE 模式（否则跑 MJPEG）。
     const screenVideo = {
         on: false, codec: '', fps: 0, err: '', stopByUser: false,
-        abort: null, reader: null, ms: null, sb: null, objURL: '', queue: []
+        abort: null, reader: null, ms: null, sb: null, objURL: '', queue: [], relink: 0
     };
 
     // HTTP 分块传输会把一个 moof 拦腰切断，而 appendBuffer 只吃完整 box，
@@ -2390,6 +2390,20 @@
                 if (err && err.name !== 'AbortError') screenVideo.err = String(err.message || err);
             }
             if (!screenVideo.stopByUser && !screenVideo.err) screenVideo.err = '流已结束';
+            // 服务端踢连接多半是分辨率变了（旋转屏幕），自动重连一次拿新参数。
+            // 连续失败就停下来，别把浏览器拖进无限重连。
+            if (!screenVideo.stopByUser && screenUI.live && screenVideo.relink < 3) {
+                screenVideo.relink++;
+                setTimeout(() => {
+                    if (screenUI.live && !screenVideo.stopByUser) {
+                        screenVideoStart().then(() => {
+                            screenVideo.on = true;
+                            screenVideo.relink = 0;
+                            $('screen-stage').classList.add('video');
+                        }).catch(() => { });
+                    }
+                }, 800);
+            }
         })();
 
         try { await video.play(); } catch (e) { /* muted 自动播放一般不会被拦 */ }

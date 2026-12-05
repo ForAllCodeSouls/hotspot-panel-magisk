@@ -394,18 +394,32 @@ func (v *ScreenVideo) setParam(sps, pps []byte) {
 	init := v.muxer.Init()
 	v.codec = v.muxer.Codec()
 	v.width, v.height = w, h
+	hadInit := v.init != nil
 	changed := !bytes.Equal(v.init, init)
 	v.init = init
-	subs := make([]*videoSub, 0, len(v.subs))
+
+	// 分辨率/编码参数真的变了（典型是旋转屏幕），旧客户端的 avcC 已经对不上
+	// 新码流了。MSE 不允许往同一个 SourceBuffer 里再塞一个 init segment，
+	// 所以这里直接把老连接踢掉，让它们重连拿新 init——比让画面花掉清楚得多。
+	var kick []*videoSub
+	var subs []*videoSub
 	if changed {
-		for s := range v.subs {
-			subs = append(subs, s)
+		if hadInit {
+			for s := range v.subs {
+				kick = append(kick, s)
+			}
+			v.subs = map[*videoSub]struct{}{}
+		} else {
+			for s := range v.subs {
+				subs = append(subs, s)
+			}
 		}
 	}
 	v.mu.Unlock()
 
-	// 参数变了（典型是息屏/旋转后分辨率变化）必须重发 init，
-	// 否则客户端还在用旧的 avcC 解码新码流。
+	for _, s := range kick {
+		s.close()
+	}
 	for _, s := range subs {
 		select {
 		case s.ch <- init:
