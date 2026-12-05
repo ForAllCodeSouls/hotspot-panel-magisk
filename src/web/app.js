@@ -2547,8 +2547,8 @@
             return;
         }
 
-        // 服务端会先把熄屏的手机叫醒（screenrecord 在 Dozing 状态下不出帧），
-        // 这里记一下，好告诉用户"手机刚自己亮了"。
+        // 屏幕熄着时服务端不再替我们叫醒手机（那会让手机莫名其妙亮屏），
+        // 直接返回"先点唤醒"。这里只负责把话说清楚。
         const wasOff = screenUI.info && screenUI.info.display_state !== 'ON';
 
         screenMsg('正在拉起 H.264 硬编…');
@@ -2559,14 +2559,18 @@
             screenVideo.on = true;
             screenStatStart();
             screenMsg(wasOff
-                ? 'H.264 硬编直连 · 手机原本息屏，已自动唤醒'
+                ? 'H.264 硬编直连 · 手机原本息屏，已按你的操作亮屏'
                 : 'H.264 硬编直连 · ' + screenVideo.codec);
             renderScreen();
         } catch (err) {
             screenVideoStop();
             screenStatStop();
             $('screen-frame').src = `/api/screen/stream?ts=${Date.now()}`;
-            screenMsg('视频模式不可用（' + err.message + '），已退回 MJPEG', 'err');
+            if (String(err.message || '').indexOf('屏幕熄着') >= 0) {
+                screenMsg('手机屏幕熄着，实时画面要先用「唤醒」点亮；现在显示的是常显(AOD)静帧，点一下画面也能唤醒并操作', 'warn');
+            } else {
+                screenMsg('视频模式不可用（' + err.message + '），已退回 MJPEG', 'err');
+            }
         }
     }
 

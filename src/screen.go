@@ -1250,6 +1250,17 @@ func (a *API) handleScreenVideo(w http.ResponseWriter, r *http.Request) {
 		a.mu.Unlock()
 	}()
 
+	// 屏幕熄着就没必要起编码器：screenrecord 在 Dozing 下不出帧，
+	// 起来也只能让前端干等 4 秒。直接告诉前端"先点唤醒"。
+	if !a.svc.mock && !screenIsAwake() {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"ok":            false,
+			"error":         errScreenAsleep.Error(),
+			"display_state": "OFF",
+		})
+		return
+	}
+
 	// 画质档：?q=low|std|high。换档会重启编码器，前端重连后吃新尺寸。
 	if q := r.URL.Query().Get("q"); q != "" {
 		a.video.SetProfile(q)

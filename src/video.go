@@ -218,15 +218,23 @@ func (v *ScreenVideo) Stop() {
 
 func (v *ScreenVideo) loop(ctx context.Context) {
 	for ctx.Err() == nil {
-		if err := v.runOnce(ctx); err != nil && ctx.Err() == nil {
-			v.mu.Lock()
-			v.lastErr = err.Error()
-			v.restarts++
-			v.mu.Unlock()
-			select {
-			case <-ctx.Done():
-			case <-time.After(time.Second):
-			}
+		err := v.runOnce(ctx)
+		if err == nil || ctx.Err() != nil {
+			continue
+		}
+		v.mu.Lock()
+		v.lastErr = err.Error()
+		v.restarts++
+		v.mu.Unlock()
+		// 屏幕熄着不是故障，是常态：别一秒一次地重启编码器刷日志、
+		// 也别让面板显示"重启了 800 次"。睡够 5 秒再看一眼屏幕亮没亮。
+		wait := time.Second
+		if errors.Is(err, errScreenAsleep) {
+			wait = 5 * time.Second
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(wait):
 		}
 	}
 }
@@ -297,24 +305,28 @@ func probeScreenSize() (int, int) {
 	return 0, 0
 }
 
-// ensureAwake 投屏前把屏幕叫醒并过锁屏。
-// 不叫醒的话 screenrecord 会静默地不出帧，用户看到的是永远空白的画面。
-func ensureAwake() {
+// screenIsAwake 屏幕当前是不是真亮着。
+func screenIsAwake() bool {
 	r := runCmd("dumpsys power | grep -m1 mWakefulness=", 2*time.Second)
-	if strings.Contains(r.Out, "mWakefulness=Awake") {
-		return
-	}
-	runCmd("input keyevent 224", 2*time.Second) // KEYCODE_WAKEUP
-	time.Sleep(400 * time.Millisecond)
-	runCmd("wm dismiss-keyguard", 2*time.Second)
-	time.Sleep(200 * time.Millisecond)
+	return strings.Contains(r.Out, "mWakefulness=Awake")
 }
+
+// errScreenAsleep 屏幕熄着，screenrecord 不会出帧。
+//
+// 这里原来会主动 `input keyevent 224` 叫醒屏幕、再 `wm dismiss-keyguard` 过锁屏。
+// 结果是：只要有人（面板页、App、别的脚本）连着投屏流，进程一重启手机就被点亮，
+// 锁屏还被抹掉——用户完全不知道是谁干的，只觉得"这玩意儿老搞我手机亮屏"。
+// 点亮和解锁都必须是用户自己点「唤醒」才做的事，投屏只负责看。
+var errScreenAsleep = errors.New("屏幕熄着（Dozing/OFF），先点「唤醒」再看实时画面")
 
 // runOnce 起一次 screenrecord 并读到它自己退出（160 秒上限）。
 func (v *ScreenVideo) runOnce(ctx context.Context) error {
-	// 必须先亮屏再录。真机实测：屏幕处于 Dozing 时起的 screenrecord 进程
-	// 会一直活着但永不出帧（frames 恒为 0），只有重启进程才恢复。
-	ensureAwake()
+	// 真机实测：屏幕 Dozing 时起的 screenrecord 会一直活着但永不出帧
+	// （frames 恒为 0）。叫醒屏幕是"改动用户设备状态"的动作，不在这里做，
+	// 直接报错让面板引导用户自己点「唤醒」。
+	if !screenIsAwake() {
+		return errScreenAsleep
+	}
 
 	v.mu.Lock()
 	prof := v.prof
