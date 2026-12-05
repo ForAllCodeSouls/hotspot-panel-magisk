@@ -385,6 +385,15 @@ func (s *Service) mergeClients(raw RawClients, iface string) ([]Client, map[stri
 		if !validMAC(n.MAC) {
 			continue
 		}
+		// 邻居表是所有接口混在一起的：认不出热点口（热点关着）的时候，
+		// 家里 WiFi 上的一堆设备也会在表里，不能当成本热点的客户端。
+		if iface != "" {
+			if n.Iface != iface {
+				continue
+			}
+		} else if !hotspotIfaceName(n.Iface) {
+			continue
+		}
 		if c, ok := byMAC[n.MAC]; ok {
 			if c.IP == "" {
 				c.IP = n.IP

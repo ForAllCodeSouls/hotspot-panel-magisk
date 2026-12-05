@@ -260,6 +260,14 @@ func (c *Collector) CollectHotspot(iface, ifaceIP string, clientCount int) Hotsp
 		hot.Active = boolPtr(true)
 	}
 
+	// 三种来源都没结论时按"没开"处理，别把 null 丢给面板显示"未知"。
+	// 判断依据是：热点真开着，一定有个白名单里的热点口（wlan1/ap0/softap0…）
+	// 带地址；探测不到就说明没有热点口。真开了但状态读不到的情况，
+	// 上面的 dumpsys state 分支会先命中。
+	if hot.Active == nil {
+		hot.Active = boolPtr(false)
+	}
+
 	if hot.Active != nil && *hot.Active {
 		hot.Clients = clientCount
 	}

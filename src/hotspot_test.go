@@ -252,3 +252,28 @@ func TestPickHotspotIfaceRealDevice(t *testing.T) {
 		t.Fatalf("期望 wlan1/192.168.43.1，得到 %q/%q", name, ip)
 	}
 }
+
+// TestMergeClientsIgnoresHomeLAN 热点关着时，邻居表里家里 WiFi 的设备不能
+// 冒出来当"热点客户端"。真机上当时列表里凭空多了 3 台家里设备。
+func TestMergeClientsIgnoresHomeLAN(t *testing.T) {
+	cfg := LoadConfig(filepath.Join(t.TempDir(), "config.json"))
+	svc := NewService(cfg, true)
+
+	raw := RawClients{Neigh: []NeighEntry{
+		{IP: "192.168.0.1", MAC: "48:5f:08:28:07:dc", Iface: "wlan0"},
+		{IP: "192.168.0.103", MAC: "f0:6e:0b:d3:8c:30", Iface: "wlan0"},
+		{IP: "192.168.43.12", MAC: "aa:bb:cc:dd:ee:01", Iface: "wlan1"},
+	}}
+
+	// 认不出热点口：只有名字像热点口的 wlan1 那条留下
+	list, _ := svc.mergeClients(raw, "")
+	if len(list) != 1 || !strings.EqualFold(list[0].MAC, "aa:bb:cc:dd:ee:01") {
+		t.Fatalf("热点关着时不该出现家里设备，得到 %d 台：%+v", len(list), list)
+	}
+
+	// 认得出 wlan1：只保留该口上的邻居
+	list, _ = svc.mergeClients(raw, "wlan1")
+	if len(list) != 1 || !strings.EqualFold(list[0].MAC, "aa:bb:cc:dd:ee:01") {
+		t.Fatalf("应只保留 wlan1 上的邻居，得到 %d 台", len(list))
+	}
+}
