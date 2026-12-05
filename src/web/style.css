@@ -192,6 +192,63 @@ body {
     background: rgba(255, 176, 32, 0.08);
 }
 
+/* ---------------------------------------------------------------- tabs
+   面板以前是一整条长页，热点/手机/场景/屏幕全堆在一起，手机上要滑很久。
+   现在按"要看什么"分栏；卡片本身没动，只是按 data-tab 显示/隐藏。 */
+.tabs {
+    display: flex;
+    gap: 6px;
+    padding: 6px;
+    margin: 0 0 14px;
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    backdrop-filter: blur(10px);
+}
+
+.tabs::-webkit-scrollbar { display: none; }
+
+.tab {
+    flex: 0 0 auto;
+    appearance: none;
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    font: inherit;
+    font-size: 13px;
+    line-height: 1;
+    padding: 10px 14px;
+    border-radius: 10px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: color .15s, background .15s;
+}
+
+.tab:hover { color: var(--text); background: rgba(255, 255, 255, 0.045); }
+
+.tab.on {
+    color: #04110c;
+    background: var(--green);
+    font-weight: 600;
+    box-shadow: 0 6px 18px rgba(47, 224, 160, 0.18);
+}
+
+.tab .dot {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    margin-left: 6px;
+    border-radius: 50%;
+    background: var(--amber);
+    vertical-align: middle;
+}
+
 .topbar-right {
     display: flex;
     align-items: center;
@@ -1096,6 +1153,8 @@ canvas {
 
 @media (max-width: 680px) {
     body { padding: 0 14px 44px; }
+    .tabs { border-radius: 12px; margin-bottom: 10px; }
+    .tab { padding: 9px 12px; font-size: 12.5px; }
     .card { padding: 16px; border-radius: 16px; }
     .hero-side { gap: 18px; width: 100%; justify-content: space-between; }
     .hero { grid-template-columns: 1fr; gap: 18px; }

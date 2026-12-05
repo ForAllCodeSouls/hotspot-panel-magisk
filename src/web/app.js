@@ -147,6 +147,91 @@
         }
     }
 
+    // ------------------------------------------------------------ tabs
+    //
+    // 以前所有卡片堆在一页，手机上要滑七八屏。现在按"想看什么"分栏，
+    // 卡片本身不动，只按 data-tab 显隐——不重排 DOM，事件绑定全部原样保留。
+    const TAB_NAMES = {
+        overview: '总览', hotspot: '热点', router: '网络策略',
+        phone: '手机', scene: '场景', screen: '屏幕 · 推送', system: '系统',
+    };
+    let activeTab = '';
+
+    function tabCards() {
+        return Array.from(document.querySelectorAll('#app-view [data-tab]'));
+    }
+
+    function setTab(id, opts) {
+        const cards = tabCards();
+        if (!cards.length) return;
+        if (!TAB_NAMES[id]) id = 'overview';
+        const first = activeTab === '';
+        activeTab = id;
+
+        cards.forEach((el) => {
+            el.style.display = el.dataset.tab === id ? '' : 'none';
+        });
+        document.querySelectorAll('#tabs .tab').forEach((b) => {
+            const on = b.dataset.tab === id;
+            b.classList.toggle('on', on);
+            if (on) b.setAttribute('aria-selected', 'true');
+            else b.removeAttribute('aria-selected');
+        });
+
+        // 切到屏幕栏不代表"要看实时画面"，不自动起流；切走就顺手停掉，
+        // 别让编码器在后台空转烧电。
+        if (id !== 'screen' && typeof screenUI !== 'undefined' && screenUI.live) {
+            screenLive(false);
+        }
+        if (id === 'screen') {
+            loadScreen();
+            // 没在看实时流的时候，进来就换一张最新的常显帧（一次 screencap，
+            // 不会被当成"你在看实时画面"去点亮屏幕）。
+            if (!screenUI.live) {
+                const frame = $('screen-frame');
+                if (frame) frame.src = `/api/screen/frame?ts=${Date.now()}`;
+            }
+        }
+
+        try { localStorage.setItem('hp_tab', id); } catch (err) { /* 隐私模式 */ }
+        if (!opts || !opts.fromHash) {
+            try { history.replaceState(null, '', '#' + id); } catch (err) { /* file:// */ }
+        }
+        window.scrollTo({ top: 0, behavior: first ? 'auto' : 'smooth' });
+    }
+
+    function markTabDot(id, on) {
+        const b = document.querySelector('#tabs .tab[data-tab="' + id + '"]');
+        if (!b) return;
+        let dot = b.querySelector('.dot');
+        if (on && !dot) {
+            dot = document.createElement('i');
+            dot.className = 'dot';
+            b.appendChild(dot);
+        } else if (!on && dot) {
+            dot.remove();
+        }
+    }
+
+    function initTabs() {
+        const bar = $('tabs');
+        if (!bar) return;
+        bar.addEventListener('click', (e) => {
+            const btn = e.target.closest('.tab');
+            if (!btn) return;
+            setTab(btn.dataset.tab);
+        });
+        window.addEventListener('hashchange', () => {
+            const id = location.hash.replace('#', '');
+            if (id && id !== activeTab) setTab(id, { fromHash: true });
+        });
+
+        const byHash = location.hash.replace('#', '');
+        let saved = '';
+        try { saved = localStorage.getItem('hp_tab') || ''; } catch (err) { /* 忽略 */ }
+        setTab(TAB_NAMES[byHash] ? byHash : (TAB_NAMES[saved] ? saved : 'overview'));
+    }
+
     function showLogin() {
         $('app-view').classList.add('hidden');
         $('login-view').classList.remove('hidden');
@@ -291,6 +376,11 @@
         renderChime(s.chime);
         renderScene(s.scene);
         renderPower(s.power);
+
+        // 别的栏里有事要你管，就在标签上点个小黄点，不用逐栏翻。
+        const alertLevel = s.phone && s.phone.alerts && s.phone.alerts.enabled
+            ? (s.phone.alert_level || 'ok') : 'ok';
+        markTabDot('phone', alertLevel !== 'ok');
 
         $('chip-device').textContent = deviceLabel(d.brand, d.model);
         if (capsObj.level === 'root') {
@@ -2733,6 +2823,7 @@
 
     async function boot() {
         bind();
+        initTabs();
         try {
             const res = await fetch('/api/state', { credentials: 'same-origin' });
             if (res.status === 401) {

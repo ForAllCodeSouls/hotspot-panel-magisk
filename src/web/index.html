@@ -36,7 +36,17 @@
         </div>
     </header>
 
-    <section class="card hero">
+    <nav class="tabs" id="tabs" role="tablist">
+        <button class="tab on" data-tab="overview" role="tab">总览</button>
+        <button class="tab" data-tab="hotspot" role="tab">热点</button>
+        <button class="tab" data-tab="router" role="tab">网络策略</button>
+        <button class="tab" data-tab="phone" role="tab">手机</button>
+        <button class="tab" data-tab="scene" role="tab">场景</button>
+        <button class="tab" data-tab="screen" role="tab">屏幕 · 推送</button>
+        <button class="tab" data-tab="system" role="tab">系统</button>
+    </nav>
+
+    <section data-tab="overview" class="card hero">
         <div>
             <div class="hero-kicker">当前热点</div>
             <h1>
@@ -59,7 +69,7 @@
 
     <div class="grid">
 
-        <article class="card span-7">
+        <article data-tab="hotspot" class="card span-7">
             <div class="card-head">
                 <div class="card-title">热点配置</div>
                 <span class="card-note" id="cfg-note">修改会重建热点，连接会短暂中断</span>
@@ -124,7 +134,7 @@
             </div>
         </article>
 
-        <article class="card span-5">
+        <article data-tab="hotspot" class="card span-5">
             <div class="card-head">
                 <div class="card-title">上行网络</div>
                 <span class="card-note" id="upstream-note">—</span>
@@ -143,7 +153,7 @@
             <div class="kv" id="upstream-kv"></div>
         </article>
 
-        <article class="card span-12">
+        <article data-tab="overview" class="card span-12">
             <div class="chart-head">
                 <div class="card-title" style="margin:0">实时流量</div>
                 <div class="chart-values">
@@ -155,7 +165,7 @@
             <canvas id="chart"></canvas>
         </article>
 
-        <article class="card span-5">
+        <article data-tab="overview" class="card span-5">
             <div class="card-head">
                 <div class="card-title">手机状态</div>
                 <span class="card-note" id="device-note">—</span>
@@ -193,7 +203,7 @@
             </div>
         </article>
 
-        <article class="card span-12" id="phone-card">
+        <article data-tab="phone" class="card span-12" id="phone-card">
             <div class="card-head">
                 <div class="card-title">手机信息与智能控制</div>
                 <span class="card-note" id="phone-note">—</span>
@@ -285,7 +295,7 @@
         </article>
 
 
-        <article class="card span-12" id="scene-card">
+        <article data-tab="scene" class="card span-12" id="scene-card">
             <div class="card-head">
                 <div class="card-title">自动场景 · 定时 / 定位 / WiFi</div>
                 <span class="card-note" id="scene-note">—</span>
@@ -401,7 +411,7 @@
             <div class="dim scene-action-log" id="scene-log">—</div>
         </article>
 
-        <article class="card span-12" id="power-card">
+        <article data-tab="scene" class="card span-12" id="power-card">
             <div class="card-head">
                 <div class="card-title">省电与耗电诊断</div>
                 <span class="card-note" id="power-note">—</span>
@@ -449,7 +459,7 @@
             </div>
         </article>
 
-        <article class="card span-12" id="notify-card">
+        <article data-tab="screen" class="card span-12" id="notify-card">
             <div class="card-head">
                 <div class="card-title">推送通道</div>
                 <span class="card-note" id="notify-note">电量告警、插拔电源、充电保护都走这里；可以同时开多条</span>
@@ -464,7 +474,7 @@
             <div class="alert-log" id="notify-result">—</div>
         </article>
 
-        <article class="card span-12" id="screen-card">
+        <article data-tab="screen" class="card span-12" id="screen-card">
             <div class="card-head">
                 <div class="card-title">手机画面</div>
                 <span class="card-note" id="screen-note">—</span>
@@ -525,7 +535,7 @@
             </div>
         </article>
 
-        <article class="card span-12" id="deep-card">
+        <article data-tab="phone" class="card span-12" id="deep-card">
             <div class="card-head">
                 <div class="card-title">深度诊断</div>
                 <div class="deep-head">
@@ -539,7 +549,7 @@
             </div>
         </article>
 
-        <article class="card span-12" id="chime-card">
+        <article data-tab="scene" class="card span-12" id="chime-card">
             <div class="card-head">
                 <div class="card-title">整点报时</div>
                 <span class="card-note" id="chime-note">—</span>
@@ -580,7 +590,7 @@
             </div>
         </article>
 
-        <article class="card span-7">
+        <article data-tab="router" class="card span-7">
             <div class="card-head">
                 <div class="card-title">已连接设备</div>
                 <span class="card-note" id="clients-note">—</span>
@@ -588,7 +598,7 @@
             <div id="client-list"><div class="empty">暂无设备连接</div></div>
         </article>
 
-        <article class="card span-12" id="router-card">
+        <article data-tab="router" class="card span-12" id="router-card">
             <div class="card-head">
                 <div class="card-title">路由器策略</div>
                 <span class="card-note" id="router-note">—</span>
@@ -685,7 +695,7 @@
             </div>
         </article>
 
-        <article class="card span-6">
+        <article data-tab="system" class="card span-6">
             <div class="card-head">
                 <div class="card-title">模块与面板</div>
                 <span class="card-note" id="module-note">—</span>
@@ -728,7 +738,7 @@
             </div>
         </article>
 
-        <article class="card span-6">
+        <article data-tab="system" class="card span-6">
             <div class="card-head">
                 <div class="card-title">权限与能力</div>
                 <span class="card-note" id="caps-note">—</span>
