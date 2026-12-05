@@ -358,6 +358,18 @@ dbg: n=3 code=0 bytes=851 keys=6 text=ok
 
 顺带把「下发失败」的错误描述统一成带退出码的文本，`backend.error` 每轮采集前清空，不再挂着历史红字。
 
+### v1.14.0：充电温控
+
+电池温度过高时停充，降下来再恢复，带自己的冷却窗口。和「充电保护（按电量）」共用同一个停充开关，所以不能两个控制器各写各的——必须在 `applyChargeGuard` 里先把两边的意愿算出来，再合成一次实际动作：
+
+- **停**：任一方要求停就停（电量到上限 **或** 温度超上限）
+- **恢复**：必须两边都松口
+- 两边的冷却计时**各自独立**。共用一个计时会出现「因为刚按电量恢复过，所以温度 45℃ 也不许停」这种事故
+
+默认 40℃ 停充 / 36℃ 恢复 / 最短间隔 5 分钟，可调范围：停充 30~70℃、恢复 20~（停充-1）℃、间隔 1~180 分钟。通知文案会把触发方说清楚，两边同时触发时合成一句（温度排前面，因为温度是硬约束）。
+
+接口：`POST /api/phone/tempguard`（`enabled` / `stop_at` / `resume_at` / `min_interval_min`）；状态在 `GET /api/phone` 的 `charge.temp_guard` 里，另有 `level_hold` / `temp_hold` 两个字段说明当前是谁在拦着。
+
 ### v1.13.0：多渠道推送 + 充电插拔通知 + APN 列表修复
 
 通知原来只有一条出口（手机通知栏）。这版把它拆成「通道列表」，一条事件可以同时投到多条通道，任意一条通了就不算丢：
@@ -579,7 +591,7 @@ CI 能替掉一部分真机验证，但不是全部。分三层看：
 
 ```
 .github/workflows/ci.yml     四个 job：build-test / e2e-panel / netns-rules / android-smoke
-scripts/e2e-mock.sh          面板接口端到端断言（156 项，mock 模式，本机就能跑）
+scripts/e2e-mock.sh          面板接口端到端断言（162 项，mock 模式，本机就能跑）
 scripts/netns-rules.sh       在 ap/cl 两个命名空间之间真跑限速与封禁，实测速率与丢包
 scripts/android-smoke.sh     把二进制推进模拟器跑起来，导出能力探测与诊断包
 ```
@@ -604,4 +616,4 @@ sudo ./scripts/netns-rules.sh
 
 测法细节：用一对 veth 把两个命名空间连起来，cl 侧网卡 MAC 写成模块里用的那个地址，然后在 ap 侧下与模块**完全相同**的 `htb + u32 police`（下行）和 `ingress + flower src_mac police`（上行），用 curl 下载与裸 socket 上传测实际字节速率；封禁则是建 `HOTSPOT_BLOCK` 链按 MAC DROP，ping 观察丢包从 0% 到 ~100%，删规则后再看恢复。
 
-截至这版的实际状态：`e2e-mock.sh` 156 项在本机全过；`netns-rules.sh` 在本地容器里因为缺 `CAP_NET_ADMIN` 只跑到 SKIP，**没有真跑过**，第一次 CI 结果要以日志为准；`android-smoke` 同样还没跑过。
+截至这版的实际状态：`e2e-mock.sh` 162 项在本机全过；`netns-rules.sh` 在本地容器里因为缺 `CAP_NET_ADMIN` 只跑到 SKIP，**没有真跑过**，第一次 CI 结果要以日志为准；`android-smoke` 同样还没跑过。

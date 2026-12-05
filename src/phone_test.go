@@ -473,3 +473,63 @@ func TestAPNDedupeAndFilter(t *testing.T) {
 		t.Fatalf("同键重复时应保留 current=1 的那条")
 	}
 }
+
+func TestDecideTemp(t *testing.T) {
+	g := TempGuard{Enabled: true, StopAt: 40, ResumeAt: 36, MinIntervalMin: 5}
+	now := time.Now()
+
+	// 没到阈值不该停
+	if hold, _ := decideTemp(g, 35.5, false, now, time.Time{}, time.Time{}); hold {
+		t.Fatal("35.5℃ 不该停充")
+	}
+
+	// 到阈值就停，并给出带温度的文案
+	hold, msg := decideTemp(g, 40.3, false, now, time.Time{}, time.Time{})
+	if !hold {
+		t.Fatal("40.3℃ 应该停充")
+	}
+	if !strings.Contains(msg, "40.3℃") || !strings.Contains(msg, "已停止充电") {
+		t.Fatalf("停充文案不对：%s", msg)
+	}
+
+	// 刚停完 1 分钟，温度已经降到 34℃ 也得继续停着（冷却）
+	hold2, _ := decideTemp(g, 34, true, now.Add(time.Minute), now, time.Time{})
+	if !hold2 {
+		t.Fatal("冷却期内不该恢复，否则会贴着阈值反复充断")
+	}
+
+	// 过了冷却才放行
+	hold3, msg3 := decideTemp(g, 34, true, now.Add(6*time.Minute), now, time.Time{})
+	if hold3 {
+		t.Fatal("冷却期过后、温度已降下来，应该恢复")
+	}
+	if !strings.Contains(msg3, "恢复充电") {
+		t.Fatalf("恢复文案不对：%s", msg3)
+	}
+
+	// 关掉的温控永远不许拦
+	if hold, _ := decideTemp(TempGuard{Enabled: false}, 60, false, now, time.Time{}, time.Time{}); hold {
+		t.Fatal("温控关闭时不该停充")
+	}
+
+	// 只在阈值之间（39℃）时保持原状态，不产生新动作
+	if hold, _ := decideTemp(g, 39, true, now, time.Time{}, time.Time{}); !hold {
+		t.Fatal("处于停充且温度未降到下限时应保持停充")
+	}
+	if hold, _ := decideTemp(g, 39, false, now, time.Time{}, time.Time{}); hold {
+		t.Fatal("未停充且温度未到上限时应保持充电")
+	}
+}
+
+// 两个控制器共用同一个开关：任一方要求停，实际就得停。
+func TestJoinGuardReasons(t *testing.T) {
+	if got := joinGuardReasons("温度 41.0℃，已停止充电", "电量 80%，已停止充电"); !strings.HasPrefix(got, "温度") {
+		t.Fatalf("温度应排在前面：%s", got)
+	}
+	if got := joinGuardReasons("", "电量 80%，已停止充电"); !strings.Contains(got, "电量") {
+		t.Fatalf("只有电量原因时应只给电量：%s", got)
+	}
+	if got := joinGuardReasons("温度 41.0℃", ""); !strings.Contains(got, "温度") {
+		t.Fatalf("只有温度原因时应只给温度：%s", got)
+	}
+}

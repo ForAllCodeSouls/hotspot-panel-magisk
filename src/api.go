@@ -70,6 +70,7 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("/api/phone/apn/diag", a.auth(a.handleAPNDiag))
 	mux.HandleFunc("/api/phone/alerts", a.auth(a.handlePhoneAlerts))
 	mux.HandleFunc("/api/phone/charge", a.auth(a.handlePhoneCharge))
+	mux.HandleFunc("/api/phone/tempguard", a.auth(a.handlePhoneTempGuard))
 	mux.HandleFunc("/api/phone/notify", a.auth(a.handlePhoneNotify))
 	mux.HandleFunc("/api/notify/channels", a.auth(a.handleNotifyChannels))
 	mux.HandleFunc("/api/notify/test", a.auth(a.handleNotifyTest))
@@ -756,6 +757,48 @@ func (a *API) handlePhoneCharge(w http.ResponseWriter, r *http.Request) {
 			interval = 10
 		}
 		msg = fmt.Sprintf("充电保护已开启：%d%% 停充，降到 %d%% 恢复，两次动作之间至少隔 %d 分钟",
+			body.StopAt, body.ResumeAt, interval)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": msg})
+}
+
+// handlePhoneTempGuard：充电温控。与充电保护共用同一个停充开关，
+// 所以这里也只改阈值，实际动作交给仲裁逻辑。
+func (a *API) handlePhoneTempGuard(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
+		return
+	}
+	if a.svc.phone == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "手机信息还没就绪"})
+		return
+	}
+	var body struct {
+		Enabled        bool `json:"enabled"`
+		StopAt         int  `json:"stop_at"`
+		ResumeAt       int  `json:"resume_at"`
+		MinIntervalMin int  `json:"min_interval_min"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体不是合法 JSON"})
+		return
+	}
+	if body.Enabled && a.svc.phone.chargeNodePath() == "" {
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "本机没有可写的停充节点，温控用不了"})
+		return
+	}
+	if err := a.svc.phone.SetTempGuard(a.svc.cfg, body.Enabled, body.StopAt, body.ResumeAt, body.MinIntervalMin); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	a.svc.invalidateSnapshot()
+	msg := "充电温控已关闭"
+	if body.Enabled {
+		interval := body.MinIntervalMin
+		if interval == 0 {
+			interval = 5
+		}
+		msg = fmt.Sprintf("充电温控已开启：%d℃ 停充，降到 %d℃ 恢复，两次动作之间至少隔 %d 分钟",
 			body.StopAt, body.ResumeAt, interval)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": msg})

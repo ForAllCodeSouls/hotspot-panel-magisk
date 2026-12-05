@@ -47,6 +47,18 @@ type ChargeGuard struct {
 	MinIntervalMin int  `json:"min_interval_min"`
 }
 
+// TempGuard 是充电温控：电池温度过高就停充，降下来再恢复。
+//
+// 和 ChargeGuard 共用同一个停充开关，所以两个控制器谁都不能各管各的写节点，
+// 必须在 phone.go 里先把两边的意愿算出来，再合成一次实际动作。
+// MinIntervalMin 同理是防抖：温度贴着阈值来回抖时不要反复充断。
+type TempGuard struct {
+	Enabled        bool `json:"enabled"`
+	StopAt         int  `json:"stop_at"`          // ℃
+	ResumeAt       int  `json:"resume_at"`        // ℃
+	MinIntervalMin int  `json:"min_interval_min"` // 分钟
+}
+
 type Config struct {
 	PanelPassword string               `json:"panel_password"`
 	PanelSecret   string               `json:"panel_secret"`
@@ -62,6 +74,7 @@ type Config struct {
 	PhoneAlerts   PhoneAlerts          `json:"phone_alerts"`
 	Notify        []NotifyChannel      `json:"notify_channels"`
 	ChargeGuard   ChargeGuard          `json:"charge_guard"`
+	TempGuard     TempGuard            `json:"temp_guard"`
 	Router        RouterPolicy         `json:"router"`
 	Chime         ChimeConfig          `json:"chime"`
 	Version       string               `json:"version"`
@@ -104,6 +117,7 @@ func newDefaultConfig(path string) *Config {
 		PhoneAlerts: PhoneAlerts{Enabled: true, Warn: 30, Critical: 15, Emergency: 5, RenotifyMin: 15},
 		Notify:      []NotifyChannel{{Type: "system", Enabled: true}},
 		ChargeGuard: ChargeGuard{Enabled: false, StopAt: 80, ResumeAt: 75, MinIntervalMin: 10},
+		TempGuard:   TempGuard{Enabled: false, StopAt: 40, ResumeAt: 36, MinIntervalMin: 5},
 		Router:      RouterPolicy{ACLMode: "off", NotifyJoin: true, Allowed: []string{}},
 
 		Chime:   ChimeConfig{Enabled: true, OnHour: true, OnHalf: false, QuietFrom: 23, QuietTo: 7, SpeakTime: true, Tick: true},
@@ -180,6 +194,16 @@ func LoadConfig(path string) *Config {
 	}
 	if c.ChargeGuard.MinIntervalMin < 0 || c.ChargeGuard.MinIntervalMin > 180 {
 		c.ChargeGuard.MinIntervalMin = 10
+	}
+	if c.TempGuard.StopAt < 30 || c.TempGuard.StopAt > 70 {
+		c.TempGuard.StopAt = 40
+	}
+	if c.TempGuard.ResumeAt < 20 || c.TempGuard.ResumeAt >= c.TempGuard.StopAt {
+		c.TempGuard.ResumeAt = c.TempGuard.StopAt - 4
+	}
+	// 0 表示老配置没这个字段，补默认 5 分钟；和 ChargeGuard 一样，面板不给关冷却的入口
+	if c.TempGuard.MinIntervalMin <= 0 || c.TempGuard.MinIntervalMin > 180 {
+		c.TempGuard.MinIntervalMin = 5
 	}
 	c.Notify = normalizeNotifyChannels(c.Notify)
 	c.Router.ACLMode = normalizeACLMode(c.Router.ACLMode)
@@ -398,6 +422,19 @@ func (c *Config) ChargeGuardCopy() ChargeGuard {
 func (c *Config) SetChargeGuard(g ChargeGuard) {
 	c.mu.Lock()
 	c.ChargeGuard = g
+	c.mu.Unlock()
+	_ = c.Save()
+}
+
+func (c *Config) TempGuardCopy() TempGuard {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.TempGuard
+}
+
+func (c *Config) SetTempGuard(g TempGuard) {
+	c.mu.Lock()
+	c.TempGuard = g
 	c.mu.Unlock()
 	_ = c.Save()
 }

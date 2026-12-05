@@ -1075,23 +1075,27 @@ func (a *alerter) setLevel(lv alertLevel) {
 
 // PhoneHub 负责采集手机状态、执行充电保护、触发告警。
 type PhoneHub struct {
-	mock        bool
-	mu          sync.Mutex
-	at          time.Time
-	data        map[string]any
-	node        chargeNode
-	nodeOK      bool
-	nodeOnce    sync.Once
-	stopped     bool
-	lastStop    time.Time // 上次真正停充的时刻
-	lastResume  time.Time // 上次真正恢复充电的时刻
-	lastVerify  time.Time // 上次核对节点实际值
-	rewrites    int       // 系统把停充改回去、被我们重写的次数
-	lastTick    time.Time // 上次轮询心跳，用于判断轮询有没有卡住
-	lastPlugged string    // 上次看到的供电状态，用于识别"插上/拔掉电源"那一刻
-	deep        deepCache // 深度诊断结果缓存
-	alerts      *alerter
-	mockAPN     int
+	mock           bool
+	mu             sync.Mutex
+	at             time.Time
+	data           map[string]any
+	node           chargeNode
+	nodeOK         bool
+	nodeOnce       sync.Once
+	stopped        bool      // 硬件当前是否处于停充
+	holdLevel      bool      // 电量保护要求停充
+	holdTemp       bool      // 温控要求停充
+	lastStop       time.Time // 上次电量侧真正停充的时刻
+	lastResume     time.Time // 上次电量侧真正恢复的时刻
+	lastTempStop   time.Time // 上次温控停充的时刻，和电量侧分开计时
+	lastTempResume time.Time // 上次温控恢复的时刻
+	lastVerify     time.Time // 上次核对节点实际值
+	rewrites       int       // 系统把停充改回去、被我们重写的次数
+	lastTick       time.Time // 上次轮询心跳，用于判断轮询有没有卡住
+	lastPlugged    string    // 上次看到的供电状态，用于识别"插上/拔掉电源"那一刻
+	deep           deepCache // 深度诊断结果缓存
+	alerts         *alerter
+	mockAPN        int
 }
 
 func NewPhoneHub(mock bool) *PhoneHub {
@@ -1217,11 +1221,14 @@ func (h *PhoneHub) chargeState(cfg *Config, b PhoneBattery) map[string]any {
 
 	h.mu.Lock()
 	stopped := h.stopped
+	holdLevel := h.holdLevel
+	holdTemp := h.holdTemp
 	lastStop := h.lastStop
 	lastResume := h.lastResume
 	rewrites := h.rewrites
 	lastTick := h.lastTick
 	h.mu.Unlock()
+	temp := cfg.TempGuardCopy()
 
 	// 冷却剩余按"现在"算，不复用上一轮轮询留下的字符串。
 	// 轮询是几秒一轮，缓存字符串在面板上会停在旧值，用户看到"还差 2 秒"
@@ -1247,6 +1254,15 @@ func (h *PhoneHub) chargeState(cfg *Config, b PhoneBattery) map[string]any {
 	if cooldown != "" {
 		out["cooldown"] = cooldown
 	}
+	out["level_hold"] = holdLevel
+	out["temp_hold"] = holdTemp
+	out["temp_guard"] = map[string]any{
+		"enabled":          temp.Enabled,
+		"stop_at":          temp.StopAt,
+		"resume_at":        temp.ResumeAt,
+		"min_interval_min": temp.MinIntervalMin,
+		"current_c":        b.TempC,
+	}
 	if !lastTick.IsZero() {
 		// 轮询心跳：这个数字一直变大说明后台循环卡住了
 		out["tick_ago_s"] = int(time.Since(lastTick).Seconds())
@@ -1254,7 +1270,14 @@ func (h *PhoneHub) chargeState(cfg *Config, b PhoneBattery) map[string]any {
 	if node == "" {
 		out["hint"] = "本机没有可写的停充节点，充电保护不可用"
 	} else if stopped {
-		out["hint"] = fmt.Sprintf("已停充，等电量降到 %d%% 且过了冷却（%d 分钟）才恢复", guard.ResumeAt, guard.MinIntervalMin)
+		switch {
+		case holdTemp && holdLevel:
+			out["hint"] = fmt.Sprintf("已停充：温度要降到 %d℃ 以下、电量要降到 %d%% 以下，两边都满足才恢复", temp.ResumeAt, guard.ResumeAt)
+		case holdTemp:
+			out["hint"] = fmt.Sprintf("已停充（温度过高），等降到 %d℃ 且过了冷却（%d 分钟）才恢复", temp.ResumeAt, temp.MinIntervalMin)
+		case holdLevel:
+			out["hint"] = fmt.Sprintf("已停充（电量到上限），等电量降到 %d%% 且过了冷却（%d 分钟）才恢复", guard.ResumeAt, guard.MinIntervalMin)
+		}
 	}
 	return out
 }
@@ -1385,92 +1408,144 @@ func readChargeNodeValue(node chargeNode) (string, bool) {
 
 func (h *PhoneHub) applyChargeGuard(cfg *Config, b PhoneBattery) {
 	guard := cfg.ChargeGuardCopy()
-	if !guard.Enabled {
-		if h.isStopped() {
-			h.mu.Lock()
-			stopped := h.stopped
-			h.mu.Unlock()
-			if stopped && h.nodeOK && !h.mock {
-				_ = writeChargeNode(h.node, false)
-			}
-			h.mu.Lock()
-			h.stopped = false
-			h.mu.Unlock()
-		}
-		return
-	}
-	if !h.nodeOK {
-		return
-	}
+	temp := cfg.TempGuardCopy()
 
 	now := time.Now()
 	h.mu.Lock()
+	holdLevel, holdTemp := h.holdLevel, h.holdTemp
 	stopped := h.stopped
-	lastStop := h.lastStop
-	lastResume := h.lastResume
+	lastStop, lastResume := h.lastStop, h.lastResume
+	lastTempStop, lastTempResume := h.lastTempStop, h.lastTempResume
 	lastVerify := h.lastVerify
 	h.mu.Unlock()
 
-	action, _ := decideCharge(guard, b.Level, stopped, now, lastStop, lastResume)
+	levelMsg, tempMsg := "", ""
 
-	switch action {
-	case actStop:
-		if !h.mock {
-			if err := writeChargeNode(h.node, true); err != nil {
-				h.alerts.record(now, "充电保护", "停止充电失败："+err.Error())
-				return
-			}
+	// ---- 电量侧：沿用 decideCharge，冷却按它自己的 lastStop/lastResume 走
+	if !guard.Enabled {
+		holdLevel = false
+	} else {
+		action, _ := decideCharge(guard, b.Level, holdLevel, now, lastStop, lastResume)
+		switch action {
+		case actStop:
+			holdLevel = true
+			lastStop = now
+			levelMsg = fmt.Sprintf("电量 %d%%，已停止充电（上限 %d%%）", b.Level, guard.StopAt)
+		case actResume:
+			holdLevel = false
+			lastResume = now
+			levelMsg = fmt.Sprintf("电量 %d%%，恢复充电（下限 %d%%）", b.Level, guard.ResumeAt)
 		}
-		h.mu.Lock()
-		h.stopped = true
-		h.lastStop = now
-		h.lastVerify = now
-		h.mu.Unlock()
-		msg := fmt.Sprintf("电量 %d%%，已停止充电（上限 %d%%）", b.Level, guard.StopAt)
-		h.alerts.record(now, "充电保护", msg)
-		h.notifyGuard("充电保护：已停充", msg, cfg.NotifyCopy())
+	}
 
-	case actResume:
-		if !h.mock {
-			if err := writeChargeNode(h.node, false); err != nil {
-				h.alerts.record(now, "充电保护", "恢复充电失败："+err.Error())
-				return
-			}
-		}
-		h.mu.Lock()
-		h.stopped = false
-		h.lastResume = now
-		h.lastVerify = now
-		h.mu.Unlock()
-		msg := fmt.Sprintf("电量 %d%%，恢复充电（下限 %d%%）", b.Level, guard.ResumeAt)
-		h.alerts.record(now, "充电保护", msg)
-		h.notifyGuard("充电保护：已恢复充电", msg, cfg.NotifyCopy())
-
-	case actNone:
-		// 停充状态下定期核对节点实际值：OPPO/华为的充电服务看到
-		// "在充电但电流为 0"，有的 ROM 会自己把开关改回 1。不核对的话
-		// 面板一直显示"已停充"，实际早就偷偷充到 100% 了。
-		//
-		// 核对要走一次 shell 读文件，不能每轮都做——真机上就是因为每轮都读，
-		// 某一轮卡在 sh 的管道上，整个轮询线程停摆十几分钟。一分钟核一次足够：
-		// 就算被改回，一分钟内也充不了几个百分点。
-		if stopped && !h.mock && now.Sub(lastVerify) >= 60*time.Second {
-			if val, ok := readChargeNodeValue(h.node); ok && val != h.node.Stop {
-				if err := writeChargeNode(h.node, true); err == nil {
-					h.mu.Lock()
-					h.rewrites++
-					h.lastVerify = now
-					n := h.rewrites
-					h.mu.Unlock()
-					h.alerts.record(now, "充电保护",
-						fmt.Sprintf("系统把停充开关改回了 %s，已重新停止（第 %d 次）", val, n))
-				}
+	// ---- 温度侧：独立计时，绝不和电量侧共用冷却。
+	// 共用的话会出现"因为刚按电量恢复过，所以温度 45℃ 也不许停"这种事。
+	if !temp.Enabled {
+		holdTemp = false
+	} else {
+		hold, reason := decideTemp(temp, b.TempC, holdTemp, now, lastTempStop, lastTempResume)
+		if hold != holdTemp {
+			tempMsg = reason
+			if hold {
+				lastTempStop = now
 			} else {
-				h.mu.Lock()
-				h.lastVerify = now
-				h.mu.Unlock()
+				lastTempResume = now
+			}
+			holdTemp = hold
+		}
+	}
+
+	// 两个控制器共用同一个开关：任一方要求停就停，恢复也必须两边都松口。
+	want := holdLevel || holdTemp
+
+	h.mu.Lock()
+	h.holdLevel, h.holdTemp = holdLevel, holdTemp
+	h.lastStop, h.lastResume = lastStop, lastResume
+	h.lastTempStop, h.lastTempResume = lastTempStop, lastTempResume
+	h.mu.Unlock()
+
+	if want != stopped {
+		if !h.mock && h.nodeOK {
+			if err := writeChargeNode(h.node, want); err != nil {
+				h.alerts.record(now, "充电保护", "写停充开关失败："+err.Error())
+				return
 			}
 		}
+		h.mu.Lock()
+		h.stopped = want
+		h.lastVerify = now
+		h.mu.Unlock()
+
+		msg := joinGuardReasons(tempMsg, levelMsg)
+		if msg == "" {
+			msg = fmt.Sprintf("当前电量 %d%%，温度 %.1f℃", b.Level, b.TempC)
+		}
+		title := "充电保护：已停充"
+		if !want {
+			title = "充电保护：已恢复充电"
+		}
+		h.alerts.record(now, "充电保护", msg)
+		h.notifyGuard(title, msg, cfg.NotifyCopy())
+		return
+	}
+
+	// ---- 状态没变：停充期间定期核对节点实际值。
+	// OPPO/华为的充电服务看到"在充电但电流为 0"，有的 ROM 会自己把开关改回 1，
+	// 不核对的话面板一直显示"已停充"，实际早就偷偷充到 100%。
+	// 一分钟核一次足够：就算被改回，一分钟内也充不了几个百分点。
+	if stopped && !h.mock && h.nodeOK && now.Sub(lastVerify) >= 60*time.Second {
+		if val, ok := readChargeNodeValue(h.node); ok && val != h.node.Stop {
+			if err := writeChargeNode(h.node, true); err == nil {
+				h.mu.Lock()
+				h.rewrites++
+				h.lastVerify = now
+				n := h.rewrites
+				h.mu.Unlock()
+				h.alerts.record(now, "充电保护",
+					fmt.Sprintf("系统把停充开关改回了 %s，已重新停止（第 %d 次）", val, n))
+			}
+		} else {
+			h.mu.Lock()
+			h.lastVerify = now
+			h.mu.Unlock()
+		}
+	}
+}
+
+// decideTemp 是温控的判断逻辑，抽出来方便单测。
+// 返回 (是否要求停充, 触发原因)。未越线时保持原状态且不产生文案。
+//
+// 冷却的作用和电量保护一样：温度贴着阈值上下抖时，不能几秒一次地充断。
+func decideTemp(g TempGuard, tempC float64, holding bool, now, lastStop, lastResume time.Time) (bool, string) {
+	if !g.Enabled {
+		return false, ""
+	}
+	interval := time.Duration(g.MinIntervalMin) * time.Minute
+	if !holding && tempC >= float64(g.StopAt) {
+		if interval > 0 && !lastResume.IsZero() && now.Sub(lastResume) < interval {
+			return false, ""
+		}
+		return true, fmt.Sprintf("温度 %.1f℃，已停止充电（上限 %d℃）", tempC, g.StopAt)
+	}
+	if holding && tempC <= float64(g.ResumeAt) {
+		if interval > 0 && !lastStop.IsZero() && now.Sub(lastStop) < interval {
+			return true, ""
+		}
+		return false, fmt.Sprintf("温度已降到 %.1f℃，恢复充电（下限 %d℃）", tempC, g.ResumeAt)
+	}
+	return holding, ""
+}
+
+// joinGuardReasons 把温控与电量两边的原因合成一句。温度排前面，
+// 因为温度是"必须马上停"的硬约束，电量到上限相对温和。
+func joinGuardReasons(tempMsg, levelMsg string) string {
+	switch {
+	case tempMsg != "" && levelMsg != "":
+		return tempMsg + "；" + levelMsg
+	case tempMsg != "":
+		return tempMsg
+	default:
+		return levelMsg
 	}
 }
 
@@ -1557,6 +1632,30 @@ func (h *PhoneHub) DiagnoseAPN() APNDiag {
 }
 
 // SetChargeGuard 保存并立即应用一次。
+// SetTempGuard 保存温控参数并立刻按当前温度评估一次。
+func (h *PhoneHub) SetTempGuard(cfg *Config, enabled bool, stopAt, resumeAt, minIntervalMin int) error {
+	if stopAt < 30 || stopAt > 70 {
+		return fmt.Errorf("停充温度应在 30~70℃ 之间")
+	}
+	if resumeAt < 20 || resumeAt >= stopAt {
+		return fmt.Errorf("恢复温度应在 20~%d℃ 之间", stopAt-1)
+	}
+	if minIntervalMin < 0 || minIntervalMin > 180 {
+		return fmt.Errorf("最短间隔应在 0~180 分钟之间")
+	}
+	if minIntervalMin == 0 {
+		minIntervalMin = 5 // 0 视为"用默认"，别让老客户端把冷却关掉
+	}
+	cfg.SetTempGuard(TempGuard{
+		Enabled:        enabled,
+		StopAt:         stopAt,
+		ResumeAt:       resumeAt,
+		MinIntervalMin: minIntervalMin,
+	})
+	h.applyChargeGuard(cfg, h.readBattery())
+	return nil
+}
+
 func (h *PhoneHub) SetChargeGuard(cfg *Config, enabled bool, stopAt, resumeAt, minIntervalMin int) error {
 	if stopAt < 20 || stopAt > 100 {
 		return fmt.Errorf("停止充电的电量上限应在 20~100 之间")

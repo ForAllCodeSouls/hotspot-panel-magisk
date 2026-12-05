@@ -944,6 +944,11 @@
             $('charge-stop').value = charge.stop_at || 80;
             $('charge-resume').value = charge.resume_at || 75;
             $('charge-interval').value = charge.min_interval_min != null ? charge.min_interval_min : 10;
+            const tg = charge.temp_guard || {};
+            $('temp-enabled').checked = tg.enabled === true;
+            $('temp-stop').value = tg.stop_at || 40;
+            $('temp-resume').value = tg.resume_at || 36;
+            $('temp-interval').value = tg.min_interval_min != null ? tg.min_interval_min : 5;
             phoneFormReady = true;
         }
 
@@ -990,6 +995,39 @@
             }
         } else {
             $('charge-note').textContent = charge.hint || '本机没有可写的停充节点';
+        }
+
+        // 充电温控
+        const tg = charge.temp_guard || {};
+        $('temp-cur').textContent = b.temp_c != null ? `${Number(b.temp_c).toFixed(1)}℃` : '—';
+        const bits = [];
+        if (tg.enabled) {
+            bits.push(`${tg.stop_at}℃ 停充 / ${tg.resume_at}℃ 恢复`);
+            bits.push(charge.temp_hold ? '当前因温度已停充' : '未因温度停充');
+            bits.push(`冷却 ${tg.min_interval_min} 分钟`);
+        } else {
+            bits.push('未开启');
+        }
+        $('temp-note').textContent = bits.join(' · ');
+    }
+
+    async function saveTempGuard() {
+        const body = {
+            enabled: $('temp-enabled').checked,
+            stop_at: Number($('temp-stop').value) || 40,
+            resume_at: Number($('temp-resume').value) || 36,
+            min_interval_min: Number($('temp-interval').value) || 5,
+        };
+        const button = $('btn-temp-save');
+        button.disabled = true;
+        try {
+            const data = await api('/api/phone/tempguard', { method: 'POST', body: JSON.stringify(body) });
+            toast('ok', data.output || '已保存');
+            phoneFormReady = false;
+        } catch (err) {
+            toast('err', err.message);
+        } finally {
+            button.disabled = false;
         }
     }
 
@@ -1497,6 +1535,7 @@
         bindNotify();
         $('btn-deep-refresh').addEventListener('click', () => loadDeep(true));
         $('btn-charge-save').addEventListener('click', saveCharge);
+        $('btn-temp-save').addEventListener('click', saveTempGuard);
         $('btn-chime-save').addEventListener('click', saveChime);
         $('btn-chime-test').addEventListener('click', testChime);
         $('btn-speak').addEventListener('click', () => speakCustom(true));

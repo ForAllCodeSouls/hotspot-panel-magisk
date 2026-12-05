@@ -217,6 +217,18 @@
                 </div>
 
                 <div class="phone-block">
+                    <div class="phone-block-title">充电温控 <span class="dim" id="temp-cur">—</span></div>
+                    <label class="check-row"><input type="checkbox" id="temp-enabled"><span>电池过热时停止充电</span></label>
+                    <div class="row">
+                        <div class="field"><label>停充（℃）</label><input id="temp-stop" type="number" min="30" max="70"></div>
+                        <div class="field"><label>恢复（℃）</label><input id="temp-resume" type="number" min="20" max="69"></div>
+                        <div class="field"><label>最短间隔（分钟）</label><input id="temp-interval" type="number" min="1" max="180"></div>
+                        <button class="btn" id="btn-temp-save">保存</button>
+                    </div>
+                    <div class="dim" id="temp-note">—</div>
+                </div>
+
+                <div class="phone-block">
                     <div class="phone-block-title">移动信号</div>
                     <div class="signal-row">
                         <div class="signal-bars" id="signal-bars"></div>
