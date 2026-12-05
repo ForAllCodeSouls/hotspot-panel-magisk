@@ -358,7 +358,7 @@ dbg: n=3 code=0 bytes=851 keys=6 text=ok
 
 顺带把「下发失败」的错误描述统一成带退出码的文本，`backend.error` 每轮采集前清空，不再挂着历史红字。
 
-### v1.16.0：两个真机 Bug（APN 编码、背光节点）+ 切换前备份
+### v1.16.1：两个真机 Bug（APN 编码、背光节点）+ 切换前备份 + 多值字段保真
 
 这两个都是 v1.15.0 装上真机后才暴露的，本地 e2e 和单测都测不出来，因为它们依赖真机的 ROM 数据与 SELinux 域。
 
@@ -383,6 +383,12 @@ dbg: n=3 code=0 bytes=851 keys=6 text=ok
 这是 `switchAPN` 的设计代价：真机上唯一生效的路径就是把目标 APN 的字段抄进 `current=1` 那一行（改 id 或调 `setPreferredApn` 都会被系统静默丢弃）。问题在于用户自建的 APN（比如这条 `5gnet-pro`）在 carriers 表里往往只有这一行，切走之后就再也找不回来。
 
 现在第一次切换前会把该行整行快照存进 `config.json` 的 `apn_original`（apn/name/type/user/password/proxy/port/server/protocol/sub_id），面板上多一个「还原原始 APN」，接口是 `POST /api/phone/apn/restore`。`GET /api/phone/apn` 也带上 `original` 字段，前端据此显示「已备份：xxx · 时间」。
+
+**4）`type` 被截断成 `default`（真机上还原后才看出来）。**
+
+`content query` 的行是 `_id=4058, name=5gnet-pro, type=default,supl` 这种逗号分隔文本，按字段正则切只能拿到 `type=default`，后面的 `supl` 被吃掉了。切过去/还原回来之后，APN 的 `supl` 就丢了（AGPS 辅助定位会受影响）。
+
+修法：加 `readAPNFieldRaw(id, field)`，用单字段投影（`--projection type`）查一次——这时整行只有一个 `k=v`，逗号全属于值。`queryAPNRow` 里对 `type` 用它补一遍。
 
 ### v1.15.0：智慧充电
 

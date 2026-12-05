@@ -617,6 +617,29 @@ type APNRow struct {
 	SubID           int
 }
 
+// readAPNFieldRaw 用单字段投影读一个字段，把 = 之后的全部内容当成值。
+//
+// carriers 的行是 `_id=4058, name=5gnet-pro, type=default,supl` 这种逗号分隔文本，
+// 按字段正则切会得到 type=default，把后面的 supl 丢掉。type / protocol 这类
+// 多值字段必须单独查一次（单字段投影时整行只有一个 k=v，逗号全属于值）。
+func readAPNFieldRaw(id int, field string) string {
+	cmd := fmt.Sprintf("content query --uri content://telephony/carriers --projection %s --where _id=%d", field, id)
+	res := runCmd(cmd, 8*time.Second)
+	if !res.OK() {
+		return ""
+	}
+	for _, line := range strings.Split(res.Out, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "Row:") {
+			continue
+		}
+		if i := strings.Index(line, field+"="); i >= 0 {
+			return strings.TrimSpace(line[i+len(field)+1:])
+		}
+	}
+	return ""
+}
+
 // queryAPNRow 读 carriers 表里指定 id 的一行。
 func queryAPNRow(id int) (*APNRow, error) {
 	res := runCmd(fmt.Sprintf("content query --uri content://telephony/carriers --where _id=%d", id), 8*time.Second)
@@ -628,7 +651,7 @@ func queryAPNRow(id int) (*APNRow, error) {
 		if f == nil || atoiSafe(f["_id"]) != id {
 			continue
 		}
-		return &APNRow{
+		row := &APNRow{
 			ID:              id,
 			APN:             f["apn"],
 			Name:            f["name"],
@@ -641,7 +664,12 @@ func queryAPNRow(id int) (*APNRow, error) {
 			Protocol:        f["protocol"],
 			RoamingProtocol: f["roaming_protocol"],
 			SubID:           atoiSafe(f["sub_id"]),
-		}, nil
+		}
+		// 多值字段单独再读一次，别把 "default,supl" 截成 "default"
+		if v := readAPNFieldRaw(id, "type"); v != "" {
+			row.Type = v
+		}
+		return row, nil
 	}
 	return nil, fmt.Errorf("APN %d 在 carriers 表里查不到", id)
 }
