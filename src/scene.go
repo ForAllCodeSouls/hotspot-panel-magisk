@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"math"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -505,10 +506,18 @@ func (h *SceneHub) HotspotActive() bool {
 // setHotspot 真的去开/关，并把结果写进动作记录。
 func (h *SceneHub) setHotspot(on bool, rule, why string) bool {
 	if on {
-		_, err := h.svc.StartHotspot(h.cfg.HotspotCopy())
+		hc := h.svc.CurrentHotspotConfig()
+		if strings.TrimSpace(hc.SSID) == "" {
+			h.pushLog(rule, why+"；开启失败：面板里还没有热点名称，系统也读不到，请先在「热点配置」里填一个", false)
+			return false
+		}
+		_, err := h.svc.StartHotspot(hc)
 		if err != nil {
 			h.pushLog(rule, why+"；开启失败："+firstLine(err.Error()), false)
 			return false
+		}
+		if h.cfg != nil {
+			h.cfg.AdoptHotspot(hc)
 		}
 		h.pushLog(rule, why, true)
 		return true
@@ -629,7 +638,9 @@ func (h *SceneHub) Tick(now time.Time) {
 	h.mu.Lock()
 	booted := h.booted
 	h.mu.Unlock()
-	if !booted && now.Sub(h.startedAt) >= time.Duration(sc.Boot.DelaySec)*time.Second {
+	// 用设备 uptime 而不是本进程启动时长：面板手动启动一次，进程"存活"时间
+	// 比开机时间短得多，按进程算会把"开机 25 秒后开热点"永远判成还没到。
+	if !booted && sysUptimeSec() >= float64(sc.Boot.DelaySec) {
 		h.mu.Lock()
 		h.booted = true
 		h.mu.Unlock()
@@ -766,10 +777,11 @@ func (h *SceneHub) Snapshot() map[string]any {
 			"held":    d.Held,
 			"votes":   d.Votes,
 		},
-		"rules":     nextRules,
-		"actions":   logs,
-		"last_key":  lastKey,
-		"boot_in_s": int(time.Duration(sc.Boot.DelaySec)*time.Second-now.Sub(h.startedAt)) / 1,
+		"rules":    nextRules,
+		"actions":  logs,
+		"last_key": lastKey,
+		// time.Duration 是 int64 纳秒，直接 int() 出来是纳秒数（曾把 13.7 秒显示成 137 亿秒）
+		"boot_in_s": bootInSeconds(sc.Boot.DelaySec),
 	}
 }
 
@@ -934,4 +946,31 @@ func resetManualHold() {
 	sceneManualMu.Lock()
 	sceneManualUntil = time.Time{}
 	sceneManualMu.Unlock()
+}
+
+// sysUptimeSec 读 /proc/uptime，拿设备开机以来的秒数。
+// 读不到就退回进程运行时长——总比拿 0 当"刚开机"好。
+func sysUptimeSec() float64 {
+	b, err := os.ReadFile("/proc/uptime")
+	if err != nil {
+		return 0
+	}
+	f := strings.Fields(string(b))
+	if len(f) == 0 {
+		return 0
+	}
+	v, err := strconv.ParseFloat(f[0], 64)
+	if err != nil {
+		return 0
+	}
+	return v
+}
+
+// bootInSeconds：距"开机 delay 秒后可执行"还有多少秒，已经过了就是 0。
+func bootInSeconds(delay int) int {
+	left := float64(delay) - sysUptimeSec()
+	if left <= 0 {
+		return 0
+	}
+	return int(left)
 }

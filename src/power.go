@@ -45,7 +45,7 @@ type cpuBaseline struct {
 }
 
 var (
-	rePolicyDir = regexp.MustCompile(`/cpufreq/policy(\d+)$`)
+	rePolicyDir = regexp.MustCompile(`^policy(\d+)$`)
 )
 
 // cpuPercent 是每个档位保留的上限百分比。
@@ -102,7 +102,7 @@ func listCPUPolicies() []cpuPolicy {
 	}
 	var out []cpuPolicy
 	for _, e := range entries {
-		if !rePolicyDir.MatchString("/" + e.Name()) {
+		if !rePolicyDir.MatchString(e.Name()) {
 			continue
 		}
 		dir := filepath.Join("/sys/devices/system/cpu/cpufreq", e.Name())
@@ -450,15 +450,26 @@ func analyzeDrain(r *DrainReport, pkgs map[int]string) {
 	if r == nil || !r.OK {
 		return
 	}
-	// 归属：uid → 包名
+	// 归属：uid → 包名。
+	// 这里只动 "Uid xx" 开头的行：Screen / Idle / Cell standby 的 Uid 字段都是 0，
+	// 之前不加判断就统一改名，结果屏幕上那两行全变成了"Uid 0（root / 热点转发）"，
+	// 111 mAh 的屏幕耗电被算到热点头上，笔记里的"屏幕偏高"也再不会触发。
 	for i := range r.Items {
-		if r.Items[i].Uid > 0 {
-			if name, ok := pkgs[r.Items[i].Uid]; ok {
-				r.Items[i].Package = name
-			}
+		it := &r.Items[i]
+		if !strings.HasPrefix(it.Label, "Uid ") {
+			continue
 		}
-		if r.Items[i].Uid == 0 {
-			r.Items[i].Label = "Uid 0（root / 热点转发）"
+		if it.Uid == 0 {
+			it.Label = "Uid 0（root / 热点转发）"
+			continue
+		}
+		// 只有应用 uid（>=10000）才谈得上"哪个包"，系统 uid 下挂着几十个应用，
+		// pm list packages -U 随便命中一个就是误导。
+		if name, ok := pkgs[it.Uid]; ok && it.Uid >= 10000 {
+			it.Package = name
+		}
+		if name, ok := systemUIDName[it.Uid]; ok {
+			it.Label = fmt.Sprintf("%s（%s）", name, it.Label)
 		}
 	}
 	total := r.Computed
@@ -688,4 +699,24 @@ func (p *PowerHub) Info() map[string]any {
 		out["baseline_at"] = base.At
 	}
 	return out
+}
+
+// systemUIDName 是一些"没有独立包名"的系统 uid。
+// 这些 uid 下往往挂着十几个系统应用（uid 1000 底下能查出几十条），
+// 按 pm list packages -U 反查会随便命中一个，比如把系统耗电标成
+// com.fingerprints.fingerprintsensortest，纯属误导，这里直接给固定名字。
+var systemUIDName = map[int]string{
+	1000: "Android 系统",
+	1001: "无线电（radio）",
+	1002: "蓝牙",
+	1010: "WiFi",
+	1013: "媒体服务器",
+	1021: "gps",
+	1027: "NFC",
+	1041: "音频服务",
+	1047: "网络栈",
+	1067: "wificond",
+	1073: "DnsResolver",
+	2000: "adb shell（面板自己）",
+	9999: "未分配 uid",
 }

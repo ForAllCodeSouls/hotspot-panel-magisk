@@ -519,6 +519,56 @@ func (s *Service) StartHotspot(hc HotspotConfig) (string, error) {
 	return out, err
 }
 
+// CurrentHotspotConfig 决定"这次开热点用什么参数"。
+//
+// 面板里设过就用面板的；没设过就沿用系统当前的 SoftAp 配置。
+// 真机上最常见的就是"用户从没在面板里填过 SSID，热点是手机自己开的"，
+// 场景一触发 start-softap "" 直接报"热点名称不能为空"——错误信息是对的，
+// 但对用户毫无帮助，所以这里必须先自己找一份能用的配置。
+func (s *Service) CurrentHotspotConfig() HotspotConfig {
+	hc := s.cfg.HotspotCopy()
+	if strings.TrimSpace(hc.SSID) != "" {
+		return hc
+	}
+	if s.mock {
+		return hc
+	}
+	sys := readSoftapXML()
+	if sys == nil || strings.TrimSpace(sys.SSID) == "" {
+		sys = parseSoftapDetail(runText("dumpsys wifi", 12*time.Second))
+	}
+	if sys == nil || strings.TrimSpace(sys.SSID) == "" {
+		return hc
+	}
+	hc.SSID = sys.SSID
+	switch sys.Security {
+	case "wpa3":
+		hc.Security = "wpa3"
+	case "open", "":
+		hc.Security = "open"
+	default:
+		hc.Security = "wpa2"
+	}
+	if hc.Security != "open" {
+		if sys.Pass == "" {
+			// 拿不到明文密码就别装 WPA，宁可开个开放热点也别起不来
+			hc.Security = "open"
+			hc.Password = ""
+		} else {
+			hc.Password = sys.Pass
+		}
+	}
+	switch sys.BandCode {
+	case 2:
+		hc.Band = "5"
+	case 3:
+		hc.Band = "6"
+	default:
+		hc.Band = "2"
+	}
+	return hc
+}
+
 func (s *Service) StopHotspot() (string, error) {
 	s.cancelAutoStop()
 	if s.mock {

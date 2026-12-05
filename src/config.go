@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 )
 
@@ -521,6 +522,17 @@ func (c *Config) SceneCopy() SceneConfig {
 	}
 	out.WiFi.SSIDs = append([]string(nil), c.Scene.WiFi.SSIDs...)
 	return out
+}
+
+// AdoptHotspot 把"从系统读到的热点配置"记进面板，
+// 这样场景开完热点后，面板上的热点卡片不会再显示空白。
+func (c *Config) AdoptHotspot(hc HotspotConfig) {
+	c.mu.Lock()
+	if strings.TrimSpace(c.Hotspot.SSID) == "" {
+		c.Hotspot = hc
+	}
+	c.mu.Unlock()
+	_ = c.Save()
 }
 
 func (c *Config) SetScene(sc SceneConfig) {

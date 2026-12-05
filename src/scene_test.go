@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -295,5 +296,107 @@ func TestCPUPickFreq(t *testing.T) {
 func TestCPUPercent(t *testing.T) {
 	if cpuPercent(profilePerf) != 100 || cpuPercent(profileUltra) >= cpuPercent(profileSaver) {
 		t.Fatal("档位百分比不合逻辑")
+	}
+}
+
+// 真机 dumpsys batterystats 的原样片段（一加 8T）。
+// 这里专门盯两个坑：Screen/Idle 的 Uid 也是 0，绝不能跟着改成"Uid 0（root）"；
+// uid 1000 不能反查成随便某个系统包。
+func TestParseDrainReal(t *testing.T) {
+	text := `  Estimated power use (mAh):
+    Capacity: 4500, Computed drain: 1454, actual drain: 6120-6570
+    Unaccounted: 4666 ( ) Including smearing: 0 ( ) Excluded from smearing
+    Uid 0: 865 ( cpu=210 wake=65.9 radio=255 wifi=334 ) Excluded from smearing
+    Uid 1000: 115 ( cpu=113 wake=0.661 wifi=0.189 sensor=1.29 ) Excluded from smearing
+    Screen: 111 Excluded from smearing
+    Idle: 78.2 Excluded from smearing
+    Uid u0a246: 57.8 ( cpu=57.7 wake=0.109 sensor=0.0572 ) Including smearing: 70.6 ( proportional=12.8 )
+    Uid 2000: 37.7 ( cpu=1.83 wifi=35.9 ) Excluded from smearing
+    Cell standby: 33.2 ( radio=33.2 ) Excluded from smearing
+
+  End:`
+	r := parseDrain(text)
+	if !r.OK {
+		t.Fatalf("解析失败：%s", r.Error)
+	}
+	// 故意喂一个"同 uid 不同包"的错误映射，验证系统 uid 不会被它污染
+	analyzeDrain(r, map[int]string{
+		1000:  "com.fingerprints.fingerprintsensortest",
+		2000:  "com.android.shell",
+		10246: "com.xingin.xhs",
+	})
+	byLabel := map[string]DrainItem{}
+	for _, it := range r.Items {
+		byLabel[it.Label] = it
+	}
+	if _, ok := byLabel["Screen"]; !ok {
+		t.Fatal("屏幕行不该被改名（Uid 0 的标签只能写给 Uid 0 那行）")
+	}
+	if _, ok := byLabel["Idle"]; !ok {
+		t.Fatal("待机行不该被改名")
+	}
+	if _, ok := byLabel["Cell standby"]; !ok {
+		t.Fatal("蜂窝待机行不该被改名")
+	}
+	if got := byLabel["Uid 0（root / 热点转发）"]; got.Mah != 865 {
+		t.Fatalf("Uid 0 应是 865 mAh，得到 %v", got.Mah)
+	}
+	sys, ok := byLabel["Android 系统（Uid 1000）"]
+	if !ok {
+		t.Fatalf("uid 1000 应标成 Android 系统，实际标签：%v", keys(byLabel))
+	}
+	if sys.Package != "" {
+		t.Fatalf("系统 uid 不该套包名，得到 %s", sys.Package)
+	}
+	if _, ok := byLabel["adb shell（面板自己）（Uid 2000）"]; !ok {
+		t.Fatalf("uid 2000 应标成 adb shell，实际标签：%v", keys(byLabel))
+	}
+	// 屏幕/待机占比要能被结论引用（之前被打上 Uid 0 标签，这两条笔记永远不会出现）
+	var screenNote bool
+	for _, n := range r.Notes {
+		if strings.Contains(n, "屏幕") {
+			screenNote = true
+		}
+	}
+	if !screenNote {
+		t.Fatalf("屏幕 111 mAh 占 7.6%%，不该出笔记；但标签必须还是 Screen。notes=%v", r.Notes)
+	}
+}
+
+func keys(m map[string]DrainItem) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
+}
+
+// cpufreq 目录名匹配：之前拿 "/"+name 去匹 `/cpufreq/policy\d+$`，永远不中，
+// 结果真机上档位列表是空的（面板省电卡片一片空白）。
+func TestPolicyDirRegex(t *testing.T) {
+	for _, name := range []string{"policy0", "policy4", "policy7"} {
+		if !rePolicyDir.MatchString(name) {
+			t.Fatalf("%s 应被识别为调频策略目录", name)
+		}
+	}
+	for _, name := range []string{"policy", "policyX", "cpufreq"} {
+		if rePolicyDir.MatchString(name) {
+			t.Fatalf("%s 不该被识别", name)
+		}
+	}
+}
+
+// 开机规则的倒计时必须以"设备开机时长"为基准，不是进程存活时长。
+// 之前用进程启动时间算：面板手动重启一次，倒计时立刻变成 13 亿秒的负数。
+func TestBootInSeconds(t *testing.T) {
+	if up := sysUptimeSec(); up <= 0 {
+		t.Skip("拿不到 /proc/uptime")
+	}
+	if got := bootInSeconds(0); got != 0 {
+		t.Fatalf("delay=0 应立刻到点，得到 %d", got)
+	}
+	// 延迟远超当前开机时长的情形：保留一个正数倒计时
+	if got := bootInSeconds(1 << 30); got <= 0 {
+		t.Fatalf("极大延迟应返回正数，得到 %d", got)
 	}
 }
