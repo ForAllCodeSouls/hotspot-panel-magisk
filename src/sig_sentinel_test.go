@@ -33,3 +33,25 @@ func TestSanitizeDbm(t *testing.T) {
 		}
 	}
 }
+
+// APN 诊断里那句 operator.numeric 没服务时是 ","，得从 APN 行反推。
+func TestPLMNFromRow(t *testing.T) {
+	row := "Row: 0 _id=4058, name=5gnet-pro, numeric=46006, mcc=460, mnc=06, apn=5gnet-pro"
+	if got := plmnFromRow(row); got != "46006" {
+		t.Fatalf("numeric 优先，得到 %q", got)
+	}
+	// 只有 mcc/mnc 的模板行：mnc 单数字，要补前导零
+	row2 := "Row: 1 _id=7, name=CMWAP, mcc=460, mnc=1, apn=cmwap"
+	if got := plmnFromRow(row2); got != "46001" {
+		t.Fatalf("mcc+mnc 补齐，得到 %q", got)
+	}
+	if got := plmnFromRow("No result found."); got != "" {
+		t.Fatalf("空行不该猜出编码，得到 %q", got)
+	}
+	if plmnOK(",") || plmnOK("") || plmnOK("4600") || plmnOK("4600612") {
+		t.Fatal("plmnOK 放过了非法值")
+	}
+	if !plmnOK("46006") || !plmnOK("460061") {
+		t.Fatal("plmnOK 拒了合法值")
+	}
+}

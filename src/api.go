@@ -1285,7 +1285,11 @@ func (a *API) handleRouterNotify(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
 		return
 	}
-	replyResult(w, "", a.svc.SetNotifyJoin(body.Enabled))
+	msg := "新设备接入通知：已关闭"
+	if body.Enabled {
+		msg = "新设备接入通知：已开启（有人连上热点就推一条）"
+	}
+	replyResult(w, msg, a.svc.SetNotifyJoin(body.Enabled))
 }
 
 func (a *API) handleRouterTraffic(w http.ResponseWriter, r *http.Request) {

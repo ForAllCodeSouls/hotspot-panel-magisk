@@ -1102,6 +1102,9 @@ func DiagnoseAPN() APNDiag {
 	if d.Numeric == "" {
 		d.Numeric = strings.TrimSpace(runText("getprop gsm.sim.operator.numeric", 4*time.Second))
 	}
+	// 没服务时这个 getprop 会给 "," 或空串（双卡拼接留下的逗号），
+	// 直接显示出来就像面板抽风。退回 preferapn 行里的 numeric / mcc+mnc。
+	numFromProp := plmnOK(d.Numeric)
 
 	d.SubID = currentSubID()
 
@@ -1109,6 +1112,19 @@ func DiagnoseAPN() APNDiag {
 		d.PreferRaw = firstN(res.Out, 6)
 	} else {
 		d.PreferRaw = "查询失败：" + firstLine(res.Text())
+	}
+
+	if !numFromProp {
+		raw := d.Numeric
+		if n := plmnFromRow(d.PreferRaw); plmnOK(n) {
+			d.Numeric = n
+			if raw != "" && raw != n {
+				d.Hints = append(d.Hints, fmt.Sprintf("getprop 的 operator.numeric 是 %q（没服务时的占位），改用当前 APN 行的 %s", raw, n))
+			}
+		} else {
+			d.Numeric = ""
+			d.Hints = append(d.Hints, fmt.Sprintf("operator.numeric 是 %q，APN 行也拼不出运营商编码：当前卡没注册上，先确认有信号", raw))
+		}
 	}
 
 	if v := strings.TrimSpace(runText("settings get global preferred_apn", 4*time.Second)); v != "" {
@@ -2257,3 +2273,37 @@ func (h *PhoneHub) chargeNodePath() string {
 	}
 	return h.node.Node
 }
+
+// plmnOK 判断 MCC+MNC 是否像一个真的运营商编码（5~6 位数字）。
+func plmnOK(v string) bool {
+	v = strings.TrimSpace(v)
+	if len(v) < 5 || len(v) > 6 {
+		return false
+	}
+	for _, c := range v {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// plmnFromRow 从 content query 打出来的一行 APN 里反推运营商编码。
+// 先认 numeric，没有就用 mcc+mnc 拼（模板行常常只有 mcc/mnc）。
+func plmnFromRow(row string) string {
+	if m := reAPNNumeric.FindStringSubmatch(row); m != nil {
+		return normPLMN(m[1])
+	}
+	mcc := reAPNMcc.FindStringSubmatch(row)
+	mnc := reAPNMnc.FindStringSubmatch(row)
+	if mcc != nil && mnc != nil {
+		return normPLMN(mcc[1] + mnc[1])
+	}
+	return ""
+}
+
+var (
+	reAPNNumeric = regexp.MustCompile(`numeric=([0-9]{4,6})`)
+	reAPNMcc     = regexp.MustCompile(`mcc=([0-9]{3})`)
+	reAPNMnc     = regexp.MustCompile(`mnc=([0-9]{1,3})`)
+)

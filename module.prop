@@ -1,6 +1,6 @@
 id=hotspot_panel
 name=热点管理面板
-version=v1.19.33
-versionCode=1133
+version=v1.19.34
+versionCode=1134
 author=hotspotd
 description=手机热点管理面板：像路由器后台一样接管热点，限速/封禁/定时关闭/诊断，外加电量告警、信号监测、APN 切换、充电保护（带冷却间隔）与整点报时、手机画面投屏/远程点按（可黑屏保画面），无需 App。
