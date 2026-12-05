@@ -2,6 +2,7 @@ package main
 
 import (
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -40,6 +41,35 @@ type Collector struct {
 	tCell       textCache
 	tSignal     textCache
 	tStations   textCache
+
+	hotIf ifaceState
+}
+
+// ifaceState 缓存运行时补探到的热点接口。
+// 导入时热点没开（很常见）就探不到口，之后用户开了热点，进程也得知晓，
+// 不能要求重启面板才能认出 wlan1。
+type ifaceState struct {
+	mu   sync.Mutex
+	name string
+	ip   string
+	at   time.Time
+	seen bool
+}
+
+// HotspotIface 返回当前热点接口与它的 IP。
+// 启动时探测成功就一直用；探测失败（热点没开）则每 20 秒重探一次。
+func (c *Collector) HotspotIface(now time.Time) (string, string) {
+	if validIface(c.caps.Iface) {
+		return c.caps.Iface, c.caps.IfaceIP
+	}
+	c.hotIf.mu.Lock()
+	defer c.hotIf.mu.Unlock()
+	if c.hotIf.seen && now.Sub(c.hotIf.at) < 20*time.Second {
+		return c.hotIf.name, c.hotIf.ip
+	}
+	name, ip := detectHotspotIface()
+	c.hotIf.name, c.hotIf.ip, c.hotIf.at, c.hotIf.seen = name, ip, now, true
+	return name, ip
 }
 
 func NewCollector() *Collector {

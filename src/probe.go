@@ -164,6 +164,37 @@ func detectHotspotIface() (string, string) {
 	if addrText == "" {
 		addrText = runText("ifconfig", 6*time.Second)
 	}
+	return pickHotspotIface(addrText, neighText)
+}
+
+// hotspotIfaceName 判断接口名像不像热点口。
+//
+// 安卓上热点口的名字就这几种：softap0 / ap0 / swlan0 / wlan1、wlan2…
+// wlan0 是 STA（连家里 WiFi 那个）口，绝不能当热点口。
+//
+// 为什么要卡这么死：之前这里只按"内网地址 + 以 .1 结尾"打分，一加 8T 上有个
+// 172.20.0.1/30 的虚拟接口叫 Meta，分数压过 wlan0，被认成热点口。后果是
+// 热点明明关着，面板一直显示"已开启"，客户端列表和流量全挂到这个不存在的
+// 热点上，场景引擎也以为热点是开的，怎么关都关不掉。
+func hotspotIfaceName(name string) bool {
+	name = strings.ToLower(name)
+	switch {
+	case strings.HasPrefix(name, "softap"), strings.HasPrefix(name, "swlan"),
+		strings.HasPrefix(name, "hotspot"), strings.HasPrefix(name, "tether"):
+		return true
+	case strings.HasPrefix(name, "ap"):
+		// ap0 / ap1 / ap_br0 算；"apatch0" 这类前缀碰巧相同的排除掉
+		return len(name) == 2 || name[2] == '_' || (name[2] >= '0' && name[2] <= '9')
+	case strings.HasPrefix(name, "wlan"):
+		rest := name[4:]
+		return rest != "" && rest[0] >= '0' && rest[0] <= '9' && rest != "0"
+	}
+	return false
+}
+
+// pickHotspotIface 从 `ip -o -4 addr show` 与 `ip neigh` 的原文里挑热点口。
+// 拆成纯函数是为了能拿真机原文直接跑单测。
+func pickHotspotIface(addrText, neighText string) (string, string) {
 
 	busy := map[string]bool{}
 	for _, match := range reNeighDev.FindAllStringSubmatch(neighText, -1) {
@@ -189,11 +220,15 @@ func detectHotspotIface() (string, string) {
 		if name == "lo" || name == "dummy0" || strings.HasPrefix(e.ip, "127.") {
 			return -100
 		}
+		// 名字不像热点口的一律出局（Meta / rmnet_dataX / wlan0 都在这里被挡掉）
+		if !hotspotIfaceName(name) {
+			return -100
+		}
 		value := 0
 		if strings.HasPrefix(name, "softap") || strings.HasPrefix(name, "ap") {
 			value += 50
 		}
-		if strings.HasPrefix(name, "wlan") && name != "wlan0" {
+		if strings.HasPrefix(name, "wlan") {
 			value += 30
 		}
 		if strings.HasSuffix(e.ip, ".1") {
@@ -209,9 +244,6 @@ func detectHotspotIface() (string, string) {
 			strings.HasPrefix(name, "eth") || strings.HasPrefix(name, "tun") ||
 			strings.HasPrefix(name, "ppp") {
 			value -= 40
-		}
-		if name == "wlan0" {
-			value -= 5
 		}
 		return value
 	}

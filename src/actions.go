@@ -165,7 +165,8 @@ func (s *Service) ifaceName() string {
 	if s.col == nil {
 		return ""
 	}
-	return s.col.caps.Iface
+	name, _ := s.col.HotspotIface(time.Now())
+	return name
 }
 
 // 老链 HOTSPOT_BLOCK 已退场：封禁统一由 HSP_ACL 承担（见 applyRouterPolicy）。

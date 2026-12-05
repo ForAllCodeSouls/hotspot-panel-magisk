@@ -202,3 +202,53 @@ func TestPoliceBurst(t *testing.T) {
 		}
 	}
 }
+
+// TestHotspotIfaceName 卡住"哪个接口才算热点口"。
+// 一加 8T 真机上有个叫 Meta、地址 172.20.0.1/30 的虚拟口，早期打分逻辑
+// 把它当成热点口，导致热点关着面板也显示已开启。
+func TestHotspotIfaceName(t *testing.T) {
+	cases := map[string]bool{
+		"softap0":     true,
+		"swlan0":      true,
+		"ap0":         true,
+		"ap1":         true,
+		"ap_br0":      true,
+		"wlan1":       true,
+		"wlan2":       true,
+		"wlan10":      true,
+		"Meta":        false,
+		"meta":        false,
+		"wlan0":       false,
+		"rmnet_data1": false,
+		"apatch0":     false,
+		"dummy0":      false,
+		"":            false,
+	}
+	for name, want := range cases {
+		if got := hotspotIfaceName(name); got != want {
+			t.Errorf("hotspotIfaceName(%q) = %v，期望 %v", name, got, want)
+		}
+	}
+}
+
+// TestPickHotspotIfaceRealDevice 用一加 8T 上量到的真实输出跑一遍：
+// 热点关着时只有 lo / rmnet_data1 / wlan0 / Meta，必须一个都不选。
+func TestPickHotspotIfaceRealDevice(t *testing.T) {
+	addr := `1: lo    inet 127.0.0.1/8 scope host lo\       valid_lft forever preferred_lft forever
+12: rmnet_data1    inet 10.41.217.88/28 scope global rmnet_data1\       valid_lft forever preferred_lft forever
+21: wlan0    inet 192.168.0.100/24 brd 192.168.0.255 scope global wlan0\       valid_lft forever preferred_lft forever
+25: Meta    inet 172.20.0.1/30 brd 172.20.0.3 scope global Meta\       valid_lft forever preferred_lft forever`
+	neigh := `192.168.0.1 dev wlan0 lladdr 48:5f:08:28:07:de REACHABLE
+192.168.0.103 dev wlan0 lladdr 3c:7c:3f:11:22:33 STALE`
+
+	if name, ip := pickHotspotIface(addr, neigh); name != "" {
+		t.Fatalf("热点关着时不该认出热点口，得到 %q %q", name, ip)
+	}
+
+	// 开热点后多一个 wlan1，192.168.43.1 就是它
+	addr2 := addr + "\n31: wlan1    inet 192.168.43.1/24 brd 192.168.43.255 scope global wlan1\\       valid_lft forever preferred_lft forever"
+	name, ip := pickHotspotIface(addr2, neigh)
+	if name != "wlan1" || ip != "192.168.43.1" {
+		t.Fatalf("期望 wlan1/192.168.43.1，得到 %q/%q", name, ip)
+	}
+}

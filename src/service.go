@@ -154,11 +154,14 @@ func (s *Service) build() map[string]any {
 	dev := s.col.CollectDevice()
 	up := s.col.CollectUpstream()
 
-	iface, ifaceIP := s.col.caps.Iface, s.col.caps.IfaceIP
+	iface, ifaceIP := s.col.HotspotIface(now)
 	raw := s.col.CollectRawClients(iface)
-	clients, ipByMAC := s.mergeClients(raw)
+	clients, ipByMAC := s.mergeClients(raw, iface)
 
-	if !validIface(iface) && len(raw.Neigh) > 0 {
+	// 认不出热点口时，只有邻居表里那个口本身长得像热点口才拿来用。
+	// 否则热点关着的时候会把家里的 WiFi（wlan0）当成热点，把一屋子上网设备
+	// 当成本热点的客户端。
+	if !validIface(iface) && len(raw.Neigh) > 0 && hotspotIfaceName(raw.Neigh[0].Iface) {
 		iface = raw.Neigh[0].Iface
 		ifaceIP = ""
 	}
@@ -360,13 +363,10 @@ func (s *Service) updateClientRates(stations []Station, now time.Time) {
 	s.clientPrevAt = now
 }
 
-func (s *Service) mergeClients(raw RawClients) ([]Client, map[string]string) {
+func (s *Service) mergeClients(raw RawClients, iface string) ([]Client, map[string]string) {
 	byMAC := map[string]*Client{}
 	ipByMAC := map[string]string{}
-	defaultIface := ""
-	if s.col != nil {
-		defaultIface = s.col.caps.Iface
-	}
+	defaultIface := iface
 
 	for _, t := range raw.Tether {
 		if !validMAC(t.MAC) {
