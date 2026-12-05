@@ -91,6 +91,17 @@
         return '';
     }
 
+    // plugged 取值：ac / usb / wireless / unknown / none
+    function plugLabel(v) {
+        switch (v) {
+            case 'ac': return '供电：充电器';
+            case 'usb': return '供电：USB';
+            case 'wireless': return '供电：无线充';
+            case 'unknown': return '供电：充电中（接口未报）';
+            default: return '未充电';
+        }
+    }
+
     function toast(kind, message, detail) {
         // 老代码里失败提示写的是 'bad'，样式表只有 .toast.err，红框一直没生效
         if (kind === 'bad') kind = 'err';
@@ -1046,7 +1057,7 @@
         $('phone-level').className = 'dim' + (level === 'emergency' ? ' danger' : level === 'critical' ? ' warn' : '');
 
         $('phone-note').textContent = b.ok
-            ? `${b.status_text || '—'} · ${b.temp_c ? b.temp_c.toFixed(1) + '℃' : '—'} · ${b.plugged === 'none' ? '未充电' : '供电：' + b.plugged}`
+            ? `${b.status_text || '—'} · ${b.temp_c ? b.temp_c.toFixed(1) + '℃' : '—'} · ${plugLabel(b.plugged)}`
             : (b.error || '电量读取失败');
 
         // 告警表单只在第一次或未改动时回填，避免用户正在输入被 SSE 覆盖

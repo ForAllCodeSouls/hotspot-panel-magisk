@@ -108,7 +108,15 @@ func parsePhoneBattery(text string) PhoneBattery {
 			}
 		}
 	}
-	if !pluggedAny {
+	switch {
+	case pluggedAny:
+		// AC / USB / 无线有一项为真，已经填好了
+	case b.Status == 2 || b.Status == 5:
+		// 真机上遇到过：状态明摆着在充电（status=2），三个 powered 却全是 false
+		// （有些 ROM 只更新 status 不更新 powered）。这时候要是还判成"未充电"，
+		// 插拔通知就永远发不出来，充电保护也会以为没接电源。
+		b.Plugged = "unknown"
+	default:
 		b.Plugged = "none"
 	}
 	if b.Health == "" {

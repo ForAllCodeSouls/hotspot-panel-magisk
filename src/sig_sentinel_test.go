@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestSignalSentinel(t *testing.T) {
 	// 一加 8T 在没服务时 dumpsys 的真实一行：全是 Integer.MAX_VALUE
@@ -53,5 +56,21 @@ func TestPLMNFromRow(t *testing.T) {
 	}
 	if !plmnOK("46006") || !plmnOK("460061") {
 		t.Fatal("plmnOK 拒了合法值")
+	}
+}
+
+// 有些 ROM 只更新 status，三个 powered 全是 false：仍要认成"在充电"。
+func TestBatteryPluggedFromStatus(t *testing.T) {
+	text := "Current Battery Service state:\n  AC powered: false\n  USB powered: false\n  Wireless powered: false\n  status: 2\n  health: 2\n  present: true\n  level: 82\n  scale: 100\n  voltage: 4425\n  temperature: 332\n  technology: Li-ion"
+	if b := parsePhoneBattery(text); b.Plugged != "unknown" {
+		t.Fatalf("status=2 应认成充电中，得到 %q", b.Plugged)
+	}
+	text2 := strings.Replace(text, "status: 2", "status: 3", 1)
+	if b := parsePhoneBattery(text2); b.Plugged != "none" {
+		t.Fatalf("放电状态应为 none，得到 %q", b.Plugged)
+	}
+	text3 := strings.Replace(text, "AC powered: false", "AC powered: true", 1)
+	if b := parsePhoneBattery(text3); b.Plugged != "ac" {
+		t.Fatalf("AC powered=true 应为 ac，得到 %q", b.Plugged)
 	}
 }
