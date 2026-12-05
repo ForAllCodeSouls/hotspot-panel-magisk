@@ -1260,13 +1260,17 @@ func (a *API) handleScreenVideo(w http.ResponseWriter, r *http.Request) {
 	if !a.svc.mock && !screenIsAwake() {
 		if r.URL.Query().Get("wake") == "1" {
 			runText("input keyevent 224", 2*time.Second)
-			time.Sleep(350 * time.Millisecond)
+			waitScreenAwake(3 * time.Second)
 		}
 		if !screenIsAwake() {
+			st, _ := displayPower()
+			if st == "" {
+				st = "OFF"
+			}
 			writeJSON(w, http.StatusConflict, map[string]any{
 				"ok":            false,
 				"error":         errScreenAsleep.Error(),
-				"display_state": "OFF",
+				"display_state": st,
 			})
 			return
 		}

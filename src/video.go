@@ -311,6 +311,24 @@ func screenIsAwake() bool {
 	return strings.Contains(r.Out, "mWakefulness=Awake")
 }
 
+// waitScreenAwake 等屏幕真的翻成 Awake，最多等 d。
+//
+// 发完 KEYCODE_WAKEUP 立刻查 mWakefulness 大概率还是 Dozing：Display 从
+// Dozing 到 Awake 要走几百毫秒到两秒。真机上就出现过"点了实时画面、屏幕
+// 明明亮了，接口却回 409 屏幕熄着"，所以这里必须轮询等，不能睡 350ms 就查。
+func waitScreenAwake(d time.Duration) bool {
+	deadline := time.Now().Add(d)
+	for {
+		if screenIsAwake() {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+}
+
 // errScreenAsleep 屏幕熄着，screenrecord 不会出帧。
 //
 // 这里原来会主动 `input keyevent 224` 叫醒屏幕、再 `wm dismiss-keyguard` 过锁屏。
