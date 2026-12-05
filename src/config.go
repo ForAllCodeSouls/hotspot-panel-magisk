@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // HotspotConfig 是热点本身的参数（SSID/加密/密码/频段）。
@@ -86,7 +87,14 @@ type Config struct {
 
 	path string
 	mu   sync.Mutex
+	// rev 每次 Save() 自增。/api/phone 这类接口会把采集结果缓存几秒，
+	// 但"刚改完配置立刻回读还是旧值"是绝对不能接受的——面板上点了开关，
+	// 三秒后又自己弹回去，看着像没保存。快照拿 rev 做版本号，一变就重采。
+	rev atomic.Uint64
 }
+
+// Rev 返回配置版本号，配合 Snapshot 判断缓存是否过期。
+func (c *Config) Rev() uint64 { return c.rev.Load() }
 
 func randomString(n int, alphabet string) string {
 	out := make([]byte, n)
@@ -316,7 +324,11 @@ func (c *Config) Save() error {
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, c.path)
+	if err := os.Rename(tmp, c.path); err != nil {
+		return err
+	}
+	c.rev.Add(1)
+	return nil
 }
 
 func (c *Config) IsBlocked(mac string) bool {

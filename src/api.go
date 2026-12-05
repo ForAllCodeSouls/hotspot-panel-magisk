@@ -72,6 +72,11 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("/api/diag", a.auth(a.handleDiag))
 	mux.HandleFunc("/api/export/clients.csv", a.auth(a.handleClientsCSV))
 	mux.HandleFunc("/api/clients/", a.auth(a.handleClientAction))
+	// 不带斜杠访问时 Go 的 mux 会 301 到 /api/clients/，前端 fetch 跟着跳一次
+	// 很别扭；这里明确回 JSON，说明正确用法。
+	mux.HandleFunc("/api/clients", a.auth(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "路径应为 /api/clients/<mac>/<action>"})
+	}))
 	mux.HandleFunc("/api/module", a.auth(a.handleModule))
 	mux.HandleFunc("/api/module/restart", a.auth(a.handleModuleRestart))
 	mux.HandleFunc("/api/log", a.auth(a.handleLog))
@@ -669,7 +674,10 @@ func (a *API) handlePhone(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "phone": map[string]any{}})
 		return
 	}
-	data := a.svc.phone.Refresh(a.svc.cfg)
+	// 走 3 秒快照而不是 Refresh：这个接口每次刷新都会被调，
+	// 而 collectSignal 里的 dumpsys telephony.registry 要一两秒。
+	// 电量/信号本来就是"几秒级"的量，没必要每次重新采。
+	data := a.svc.phone.Snapshot(a.svc.cfg)
 	apns, apnErr := a.svc.phone.ListAPN()
 	out := map[string]any{
 		"ok":    true,

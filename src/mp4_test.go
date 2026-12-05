@@ -125,7 +125,7 @@ func TestMP4FragmentsPlayable(t *testing.T) {
 		t.Fatalf("样本帧数太少：%d", frames)
 	}
 
-	dst := "/tmp/hs_out.mp4"
+	dst := filepath.Join(t.TempDir(), "hs_out.mp4")
 	if err := os.WriteFile(dst, out, 0o644); err != nil {
 		t.Fatal(err)
 	}

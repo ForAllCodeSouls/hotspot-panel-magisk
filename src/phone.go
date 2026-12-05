@@ -266,18 +266,48 @@ func collectSignal() Signal {
 			}
 		}
 	}
-	s.Operator = firstProp(runText("getprop gsm.operator.alpha", 4*time.Second))
+	// 原来这里一口气跑 5 次 getprop，每次都要 fork 一个 sh，
+	// 加起来 300~500ms——面板首页每次刷新都要付这个钱。
+	// 改成一次把 gsm.* 全读回来，再在内存里挑。
+	props := gsmProps()
+	s.Operator = firstProp(props["gsm.operator.alpha"])
 	if s.Operator == "" {
-		s.Operator = firstProp(runText("getprop gsm.sim.operator.alpha", 4*time.Second))
+		s.Operator = firstProp(props["gsm.sim.operator.alpha"])
 	}
-	s.NetworkType = firstProp(runText("getprop gsm.network.type", 4*time.Second))
-	s.DataState = firstProp(runText("getprop gsm.data.state", 4*time.Second))
-	s.SimState = firstProp(runText("getprop gsm.sim.state", 4*time.Second))
+	s.NetworkType = firstProp(props["gsm.network.type"])
+	s.DataState = firstProp(props["gsm.data.state"])
+	s.SimState = firstProp(props["gsm.sim.state"])
 	if s.Operator == "" && s.SimState == "" && s.NetworkType == "" && !s.OK {
 		s.Err = "当前环境读不到移动网络信息（可能是模拟器或 WiFi 平板）"
 	}
 	s.Raw = ""
 	return s
+}
+
+// gsmProps 一次把 gsm.* 属性全读回来。
+// getprop 的输出形如 [gsm.network.type]: [LTE]，这里只认这个格式，
+// 顺手把方括号里的值取出来。读失败返回空表，调用方按"读不到"处理。
+func gsmProps() map[string]string {
+	out := runText("getprop", 5*time.Second)
+	props := make(map[string]string, 32)
+	if out == "" {
+		return props
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if !strings.HasPrefix(line, "[gsm.") {
+			continue
+		}
+		idx := strings.Index(line, "]: [")
+		if idx < 0 {
+			continue
+		}
+		key := line[1:idx]
+		value := strings.TrimSuffix(line[idx+4:], "]")
+		if _, ok := props[key]; !ok {
+			props[key] = value
+		}
+	}
+	return props
 }
 
 // firstProp 取多卡属性的第一个有效值。
@@ -1241,6 +1271,7 @@ type PhoneHub struct {
 	mockAPN         int
 	lastBattery     PhoneBattery
 	lastBatteryAt   time.Time
+	dataRev         uint64 // 生成 h.data 时的配置版本，见 Snapshot
 
 	// APN 列表读一次要两三秒（content query + 逐条 sub_id 关系），
 	// 而面板首页每次刷新都带上它。缓存 30 秒，切换/还原时主动失效。
@@ -1256,11 +1287,14 @@ func NewPhoneHub(mock bool) *PhoneHub {
 }
 
 // Snapshot 带 3 秒缓存，避免每次 /api/state 都拉 dumpsys。
+// 缓存同时绑配置版本号：配置一改（哪怕只改了个开关），下一次必然重采，
+// 否则面板会先显示旧值、几秒后才跳成新值。
 func (h *PhoneHub) Snapshot(cfg *Config) map[string]any {
+	rev := cfg.Rev()
 	h.mu.Lock()
-	at, cached := h.at, h.data
+	at, cached, cachedRev := h.at, h.data, h.dataRev
 	h.mu.Unlock()
-	if cached != nil && time.Since(at) < 3*time.Second {
+	if cached != nil && cachedRev == rev && time.Since(at) < 3*time.Second {
 		return cached
 	}
 	return h.Refresh(cfg)
@@ -1305,6 +1339,7 @@ func (h *PhoneHub) Refresh(cfg *Config) map[string]any {
 	h.mu.Lock()
 	h.data = data
 	h.at = time.Now()
+	h.dataRev = cfg.Rev()
 	h.lastBattery, h.lastBatteryAt = battery, time.Now()
 	h.mu.Unlock()
 	return data

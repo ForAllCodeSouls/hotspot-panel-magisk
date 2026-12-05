@@ -521,8 +521,6 @@ func analyzeDrain(r *DrainReport, pkgs map[int]string) {
 	var wakeTop *DrainItem
 	wakeMax := 0.0
 	for i := range r.Items {
-		if m := reKV.FindStringSubmatch(r.Items[i].Detail); m != nil {
-		}
 		for _, kv := range reKV.FindAllStringSubmatch(r.Items[i].Detail, -1) {
 			if kv[1] == "wake" {
 				v, _ := strconv.ParseFloat(kv[2], 64)
