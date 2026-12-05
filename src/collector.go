@@ -64,12 +64,32 @@ func (c *Collector) HotspotIface(now time.Time) (string, string) {
 	}
 	c.hotIf.mu.Lock()
 	defer c.hotIf.mu.Unlock()
-	if c.hotIf.seen && now.Sub(c.hotIf.at) < 20*time.Second {
-		return c.hotIf.name, c.hotIf.ip
+	if c.hotIf.seen {
+		// 探到热点口才缓存 20 秒；探不到只缓存 3 秒。
+		// 原来不管探没探到都压 20 秒：热点刚被拉起来时，前面那次"没探到"
+		// 还挂在缓存里，于是 applyRouterPolicy / applyQoS 一边看着 wlan1
+		// 明明有 IP，一边回"未识别热点接口，策略未下发"——白名单、隔离、
+		// 端口转发全都没落地。
+		ttl := 3 * time.Second
+		if validIface(c.hotIf.name) {
+			ttl = 20 * time.Second
+		}
+		if now.Sub(c.hotIf.at) < ttl {
+			return c.hotIf.name, c.hotIf.ip
+		}
 	}
 	name, ip := detectHotspotIface()
 	c.hotIf.name, c.hotIf.ip, c.hotIf.at, c.hotIf.seen = name, ip, now, true
 	return name, ip
+}
+
+// InvalidateHotspotIface 丢掉接口探测缓存。
+// 开/关/重启热点后调用：新接口出现的瞬间就要能被看见，不能等缓存过期。
+func (c *Collector) InvalidateHotspotIface() {
+	c.hotIf.mu.Lock()
+	c.hotIf.seen = false
+	c.hotIf.name, c.hotIf.ip = "", ""
+	c.hotIf.mu.Unlock()
 }
 
 func NewCollector() *Collector {

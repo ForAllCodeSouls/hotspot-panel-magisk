@@ -534,6 +534,11 @@ func (s *Service) StartHotspot(hc HotspotConfig) (string, error) {
 		return "mock: 热点已开启", nil
 	}
 	out, err := s.startHotspot(hc)
+	// 接口名要重新探：热点口的探测结果是有缓存的，开热点前那次"没探到"
+	// 会让后续策略下发误判成"未识别热点接口"。
+	if s.col != nil {
+		s.col.InvalidateHotspotIface()
+	}
 	if err == nil {
 		s.markHotspot(true)
 	}
@@ -598,6 +603,9 @@ func (s *Service) StopHotspot() (string, error) {
 		return "mock: 热点已关闭", nil
 	}
 	out, err := s.stopHotspot()
+	if s.col != nil {
+		s.col.InvalidateHotspotIface()
+	}
 	if err == nil {
 		s.markHotspot(false)
 	}
