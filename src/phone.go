@@ -1451,17 +1451,51 @@ func (h *PhoneHub) Snapshot(cfg *Config) map[string]any {
 	// 负载高的时候能到 2~9 秒。以前这里是同步等，于是面板每隔三秒就有一
 	// 次"卡住不动"，用户以为面板挂了。手机状态本来就没有"必须精确到毫秒"
 	// 的需求，先给上一份、标个 age_s，比让页面转圈强。
-	if cached != nil && cachedRev == rev {
+	if cached != nil {
+		// 配置刚改过（rev 变了）也照样先给旧数据，只是把"纯配置"的那几项
+		// 就地覆盖成新值——告警阈值、充电档位这些都不需要跑 shell，改完
+		// 立刻就能看到，电池/信号那部分等后台补。
 		h.refreshAsync(cfg)
 		out := make(map[string]any, len(cached)+2)
 		for k, v := range cached {
 			out[k] = v
 		}
+		h.overlayConfig(out, cfg)
 		out["stale"] = true
 		out["age_s"] = int(time.Since(at).Seconds())
 		return out
 	}
 	return h.Refresh(cfg)
+}
+
+// overlayConfig 把只依赖配置的字段原地刷新一遍（不碰硬件）。
+func (h *PhoneHub) overlayConfig(out map[string]any, cfg *Config) {
+	alerts := cfg.PhoneAlertsCopy()
+	out["alerts"] = alerts
+	if ch, ok := out["charge"].(map[string]any); ok {
+		g := cfg.ChargeGuardCopy()
+		ch["enabled"] = g.Enabled
+		ch["stop_at"] = g.StopAt
+		ch["resume_at"] = g.ResumeAt
+		ch["min_interval_min"] = g.MinIntervalMin
+		tg := cfg.TempGuardCopy()
+		if m, ok := ch["temp_guard"].(map[string]any); ok {
+			m["enabled"] = tg.Enabled
+			m["stop_at"] = tg.StopAt
+			m["resume_at"] = tg.ResumeAt
+			m["min_interval_min"] = tg.MinIntervalMin
+		}
+		sc := cfg.SmartChargeCopy()
+		if m, ok := ch["smart_charge"].(map[string]any); ok {
+			m["enabled"] = sc.Enabled
+			m["target"] = sc.Target
+			m["from"] = sc.From
+			m["to"] = sc.To
+			m["fill_lead_min"] = sc.FillLeadMin
+			m["hysteresis"] = sc.Hysteresis
+			m["cool_down_c"] = sc.CoolDownC
+		}
+	}
 }
 
 // refreshAsync 起一个后台补采，已经在跑就不重复起。

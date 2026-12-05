@@ -168,6 +168,7 @@ check "还原原始 APN 接口可用" "$(curl -s -b "$COOKIE" -X POST -H 'Conten
 
 curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json'     -d '{"enabled":true,"warn":25,"critical":12,"emergency":4,"renotify_min":10}' "$BASE/api/phone/alerts" >/dev/null
 check "告警阈值落到 config" "$(cfg 'c["phone_alerts"]["warn"]')" "25"
+check "改完阈值 /api/phone 立刻是新值" "$(curl -s -b "$COOKIE" "$BASE/api/phone" | jget 'd["phone"]["alerts"]["warn"]')" "25"
 check "阈值倒挂被拒" "$(curl -s -b "$COOKIE" -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"enabled":true,"warn":10,"critical":20,"emergency":4,"renotify_min":10}' "$BASE/api/phone/alerts")" "400"
 
 curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json'     -d '{"enabled":true,"stop_at":80,"resume_at":75,"min_interval_min":10}' "$BASE/api/phone/charge" >/dev/null
