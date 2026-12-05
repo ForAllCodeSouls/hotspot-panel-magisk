@@ -382,7 +382,9 @@ func (t *TrafficStore) Apply(iface string, clients []Client) []string {
 		// 不能把 sig 记下来：热点接口读空只是这一次采集的瞬时状态，
 		// 记住之后下一轮签名相同就会直接 return，installed 永远回不来。
 		t.installed = false
-		t.readErr = "热点接口未知，流量计数未挂载"
+		// 热点没开时 iptables 链要么不存在、要么没接口，这不是故障：
+		// 面板上别写"未挂载"，看着像坏了。开热点后下一轮会自动重建。
+		t.readErr = "热点没开，流量计数暂停（开热点后自动恢复）"
 		return nil
 	}
 
