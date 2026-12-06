@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -104,6 +105,18 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("/api/router/schedule", a.auth(a.handleRouterSchedule))
 	mux.HandleFunc("/api/router/traffic", a.auth(a.handleRouterTraffic))
 	mux.HandleFunc("/api/router/history", a.auth(a.handleRouterHistory))
+	mux.HandleFunc("/api/router/quota", a.auth(a.handleRouterQuota))
+	mux.HandleFunc("/api/router/leases", a.auth(a.handleRouterLeases))
+	mux.HandleFunc("/api/phone/history", a.auth(a.handlePhoneHistory))
+	mux.HandleFunc("/api/upstream", a.auth(a.handleUpstream))
+	mux.HandleFunc("/api/api-token", a.auth(a.handleAPIToken))
+	mux.HandleFunc("/api/backup/export", a.auth(a.handleBackupExport))
+	mux.HandleFunc("/api/backup/import", a.auth(a.handleBackupImport))
+	mux.HandleFunc("/api/update", a.auth(a.handleUpdate))
+	mux.HandleFunc("/api/screen/gesture", a.auth(a.handleScreenGesture))
+	mux.HandleFunc("/api/screen/save", a.auth(a.handleScreenSave))
+	mux.HandleFunc("/api/screen/shots", a.auth(a.handleScreenShots))
+	mux.HandleFunc("/api/screen/shot", a.auth(a.handleScreenShot))
 	mux.HandleFunc("/api/scene", a.auth(a.handleScene))
 	mux.HandleFunc("/api/scene/rule", a.auth(a.handleSceneRule))
 	mux.HandleFunc("/api/scene/loc", a.auth(a.handleSceneLoc))
@@ -169,6 +182,15 @@ func (a *API) verifyToken(token string) bool {
 
 func (a *API) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// 脚本 / Home Assistant 走 Authorization: Bearer <token>，
+		// 不用去模拟登录拿 cookie（也要能进任何 /api 接口）。
+		if tok := a.svc.cfg.APIToken(); tok != "" {
+			h := r.Header.Get("Authorization")
+			if strings.HasPrefix(h, "Bearer ") && subtle.ConstantTimeCompare([]byte(strings.TrimPrefix(h, "Bearer ")), []byte(tok)) == 1 {
+				next(w, r)
+				return
+			}
+		}
 		cookie, err := r.Cookie(sessionCookie)
 		if err != nil || !a.verifyToken(cookie.Value) {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "未登录或登录已过期"})
@@ -688,7 +710,18 @@ func (a *API) handleLog(w http.ResponseWriter, r *http.Request) {
 	query := strings.TrimSpace(r.URL.Query().Get("q"))
 	level := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("level")))
 
-	data, err := os.ReadFile(filepath.Join(DataDir, "hotspotd.log"))
+	logPath := filepath.Join(DataDir, "hotspotd.log")
+	var buf bytes.Buffer
+	// 轮转出去的 .1 也要读，否则"昨天出的问题"永远搜不到
+	if prev, err := os.ReadFile(logPath + ".1"); err == nil {
+		buf.Write(prev)
+		if len(prev) > 0 && prev[len(prev)-1] != '\n' {
+			buf.WriteByte('\n')
+		}
+	}
+	cur, err := os.ReadFile(logPath)
+	buf.Write(cur)
+	data := buf.Bytes()
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "lines": []string{"日志文件暂不可用：" + err.Error()}, "total": 0, "matched": 0})
 		return
@@ -780,6 +813,9 @@ var configMutableKeys = map[string]bool{
 	"chime":              true,
 	"scene":              true,
 	"power":              true,
+	"upstream":           true,
+	"update":             true,
+	"api_token":          true,
 	"apn_original":       true,
 }
 
@@ -1491,17 +1527,59 @@ func (a *API) handleRouterNotify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Enabled bool `json:"enabled"`
+		Enabled     *bool `json:"enabled"`
+		NotifyLeave *bool `json:"notify_leave"`
+		MaxClients  *int  `json:"max_clients"`
+		KickIdle    *bool `json:"kick_idle"`
 	}
 	if err := decodeBody(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
 		return
 	}
-	msg := "新设备接入通知：已关闭"
-	if body.Enabled {
-		msg = "新设备接入通知：已开启（有人连上热点就推一条）"
+	p := a.svc.cfg.RouterCopy()
+	var parts []string
+	if body.Enabled != nil {
+		p.NotifyJoin = *body.Enabled
+		if *body.Enabled {
+			parts = append(parts, "接入通知已开（走所有启用的推送通道）")
+		} else {
+			parts = append(parts, "接入通知已关")
+		}
 	}
-	replyResult(w, msg, a.svc.SetNotifyJoin(body.Enabled))
+	if body.NotifyLeave != nil {
+		p.NotifyLeave = *body.NotifyLeave
+		if *body.NotifyLeave {
+			parts = append(parts, "断开通知已开")
+		} else {
+			parts = append(parts, "断开通知已关")
+		}
+	}
+	if body.MaxClients != nil {
+		n := *body.MaxClients
+		if n < 0 || n > 64 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "最大连接数只能是 0~64（0 = 不限）"})
+			return
+		}
+		p.MaxClients = n
+		if n == 0 {
+			parts = append(parts, "连接数不限")
+		} else {
+			parts = append(parts, fmt.Sprintf("最多 %d 台在线", n))
+		}
+	}
+	if body.KickIdle != nil {
+		p.KickIdle = *body.KickIdle
+		if *body.KickIdle {
+			parts = append(parts, "超员时踢最久空闲")
+		} else {
+			parts = append(parts, "超员不自动踢")
+		}
+	}
+	if len(parts) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "没有可修改的字段"})
+		return
+	}
+	replyResult(w, strings.Join(parts, "；"), a.svc.SetRouter(p))
 }
 
 func (a *API) handleRouterTraffic(w http.ResponseWriter, r *http.Request) {
@@ -1539,6 +1617,99 @@ func (a *API) handleRouterHistory(w http.ResponseWriter, r *http.Request) {
 		minutes = v
 	}
 	writeJSON(w, http.StatusOK, a.svc.traffic.History(minutes))
+}
+
+// handleRouterQuota 单设备日流量配额：set / remove。
+func (a *API) handleRouterQuota(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
+		return
+	}
+	var body struct {
+		Action  string `json:"action"`
+		MAC     string `json:"mac"`
+		DailyMB int    `json:"daily_mb"`
+		Act     string `json:"act"`
+	}
+	if err := decodeBody(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
+		return
+	}
+	mac := strings.ToLower(strings.TrimSpace(body.MAC))
+	if !validMAC(mac) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "MAC 地址格式不正确"})
+		return
+	}
+	p := a.svc.cfg.RouterCopy()
+	if p.Quotas == nil {
+		p.Quotas = map[string]QuotaSpec{}
+	}
+	switch strings.ToLower(body.Action) {
+	case "remove", "del", "delete":
+		if _, ok := p.Quotas[mac]; !ok {
+			writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "这台设备没有配额"})
+			return
+		}
+		delete(p.Quotas, mac)
+		replyResult(w, "已取消该设备的流量配额", a.svc.SetRouter(p))
+	case "set", "add", "":
+		if body.DailyMB <= 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "配额要大于 0 MB（要取消请用 remove）"})
+			return
+		}
+		if body.DailyMB > 1024*1024 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "配额上限 1048576 MB"})
+			return
+		}
+		act, err := normalizeQuotaAction(body.Act)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		p.Quotas[mac] = QuotaSpec{DailyMB: body.DailyMB, Action: act}
+		name := a.svc.cfg.NamesCopy()[mac]
+		if name == "" {
+			name = mac
+		}
+		replyResult(w, fmt.Sprintf("%s：每天超过 %d MB 自动%s", name, body.DailyMB, quotaActionCN(act)), a.svc.SetRouter(p))
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "action 只支持 set / remove"})
+	}
+}
+
+func quotaActionCN(act string) string {
+	switch act {
+	case "block":
+		return "断网"
+	case "kick":
+		return "踢下线"
+	default:
+		return "限速（512/256 kbps）"
+	}
+}
+
+// handleRouterLeases 读 DHCP 租约。
+func (a *API) handleRouterLeases(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 GET"})
+		return
+	}
+	if a.svc.mock {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":     true,
+			"leases": []Lease{{Expiry: time.Now().Add(2 * time.Hour).Unix(), LeftS: 7200, MAC: "aa:bb:cc:dd:ee:ff", IP: "192.168.43.101", Hostname: "mock-laptop"}},
+			"source": "mock",
+		})
+		return
+	}
+	leases, src := ReadLeases()
+	out := map[string]any{"ok": true, "leases": leases}
+	if len(leases) == 0 {
+		out["error"] = src
+	} else {
+		out["source"] = src
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // handleRouterSchedule 定时断网：add / remove / toggle。

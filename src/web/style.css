@@ -2226,3 +2226,75 @@ canvas {
 .log-tools select {
     flex: 0 0 auto;
 }
+
+/* ---------- 配额 / 租约 / 截图 ---------- */
+.quota-list, .lease-list {
+    margin: 6px 0 10px;
+    font-size: 13px;
+}
+
+.quota-list .sch-row, .lease-list .sch-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--line);
+}
+
+.quota-list .sch-row b, .lease-list .sch-row b {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.quota-list .sch-row span, .lease-list .sch-row span {
+    flex: 1 1 auto;
+    color: var(--muted);
+    text-align: right;
+}
+
+.quota-list .sch-row i, .lease-list .sch-row i {
+    flex: 0 0 auto;
+    color: var(--muted);
+    font-style: normal;
+    font-size: 12px;
+}
+
+#phone-chart {
+    display: block;
+    width: 100%;
+    height: 180px;
+}
+
+.lg-charge::before { background: #4cd964; }
+.lg-temp::before { background: #ff9f0a; }
+.lg-rsrp::before { background: #5aa0ff; }
+
+.shot-list {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin: 8px 0 4px;
+}
+
+.shot-item {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 3px;
+    width: 64px;
+    font-size: 10px;
+    color: var(--muted);
+    text-decoration: none;
+}
+
+.shot-item img {
+    width: 64px;
+    height: 114px;
+    object-fit: cover;
+    border-radius: 6px;
+    border: 1px solid var(--line);
+    background: #000;
+}

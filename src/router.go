@@ -62,13 +62,17 @@ type Schedule struct {
 
 // RouterPolicy 是「路由器策略」的全部可调项，随配置一起落盘。
 type RouterPolicy struct {
-	Isolation  bool          `json:"isolation"` // 客户端隔离：禁止客人之间互相访问
-	ACLMode    string        `json:"acl_mode"`  // off / black / white
-	Allowed    []string      `json:"allowed"`   // 白名单里的 MAC（也是黑名单之外的只读视图）
-	Forwards   []ForwardRule `json:"forwards"`
-	DNS        DNSPolicy     `json:"dns"`
-	NotifyJoin bool          `json:"notify_join"` // 新设备接入时推系统通知
-	Schedules  []Schedule    `json:"schedules"`   // 定时断网
+	Isolation   bool                 `json:"isolation"` // 客户端隔离：禁止客人之间互相访问
+	ACLMode     string               `json:"acl_mode"`  // off / black / white
+	Allowed     []string             `json:"allowed"`   // 白名单里的 MAC（也是黑名单之外的只读视图）
+	Forwards    []ForwardRule        `json:"forwards"`
+	DNS         DNSPolicy            `json:"dns"`
+	NotifyJoin  bool                 `json:"notify_join"`      // 新设备接入时推通知
+	NotifyLeave bool                 `json:"notify_leave"`     // 设备断开时推通知
+	MaxClients  int                  `json:"max_clients"`      // 热点最多同时在线几台，0 = 不限
+	KickIdle    bool                 `json:"kick_idle"`        // 超员时踢最久没流量的那台
+	Schedules   []Schedule           `json:"schedules"`        // 定时断网
+	Quotas      map[string]QuotaSpec `json:"quotas,omitempty"` // 单设备日流量配额
 }
 
 // parseHM 把 "22:00" / "7:5" 这类写法解析成当天的分钟数。
@@ -765,7 +769,10 @@ type EventLog struct {
 	path     string
 	events   []Event
 	presence map[string]*presenceRec
-	seeded   bool
+	// pendingLeave 存「本轮新判定的离开」，由调用方 DrainLeaves 取走推送。
+	// 不直接返回是为了不改 Observe 的签名（单测里已经有 5 处调用）。
+	pendingLeave []Event
+	seeded       bool
 }
 
 type presenceRec struct {
@@ -860,12 +867,26 @@ func (e *EventLog) Observe(clients []Client, names map[string]string) []Event {
 		if now.Sub(rec.LastSeen) < leaveGrace {
 			continue
 		}
-		e.appendLocked(Event{
+		ev := Event{
 			At: rec.LastSeen.Unix(), MAC: mac, Name: rec.Name, IP: rec.IP, Kind: "leave",
-		})
+		}
+		e.appendLocked(ev)
+		e.pendingLeave = append(e.pendingLeave, ev)
 		delete(e.presence, mac)
 	}
 	return joins
+}
+
+// DrainLeaves 取走自上次调用以来的离开事件。
+func (e *EventLog) DrainLeaves() []Event {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.pendingLeave) == 0 {
+		return nil
+	}
+	out := e.pendingLeave
+	e.pendingLeave = nil
+	return out
 }
 
 // Snapshot 返回最近的连接记录（新的在前）。
@@ -1071,6 +1092,13 @@ func (s *Service) RouterSnapshot() map[string]any {
 		out["presence"] = s.events.Presence()
 	}
 	out["blocked"] = s.cfg.BlockedCopy()
+	if leases, src := ReadLeases(); len(leases) > 0 {
+		out["leases"] = leases
+		out["leases_src"] = src
+	} else {
+		out["leases"] = []Lease{}
+		out["leases_error"] = src
+	}
 	return out
 }
 

@@ -55,8 +55,10 @@ type Service struct {
 	hsKnown  bool
 	hsAt     time.Time
 
-	traffic *TrafficStore
-	events  *EventLog
+	traffic   *TrafficStore
+	phoneHist *PhoneHist
+	upstream  UpstreamGuard
+	events    *EventLog
 
 	// schedSig 记住「上一次下发的定时断网设备集合」，只在到点/过点时重建规则
 	schedSig string
@@ -65,6 +67,11 @@ type Service struct {
 	autoStopAt      time.Time
 	autoStopJob     *time.Timer
 	autoStopWarnJob *time.Timer
+
+	// 配额 / 超员踢人：同一设备同一天只触发一次，避免每轮重复踢
+	limitMu    sync.Mutex
+	quotaFired map[string]bool
+	lastKick   time.Time
 
 	qosRunMu   sync.Mutex // 串行化 tc 执行
 	qosStateMu sync.Mutex // 只保护 lastQoS / qosIP
@@ -106,6 +113,7 @@ func NewService(cfg *Config, mock bool) *Service {
 	s.power = NewPowerHub(cfg, cfg.PathDir(), mock)
 	s.traffic = NewTrafficStore(cfg.PathDir())
 	s.events = NewEventLog(cfg.PathDir())
+	s.phoneHist = NewPhoneHist(cfg.PathDir())
 	go s.qosWorker()
 	go s.phoneLoop()
 	go s.chimeLoop()
@@ -221,9 +229,10 @@ func (s *Service) build() map[string]any {
 		s.traffic.Attach(clients)
 	}
 	if s.events != nil {
-		if joins := s.events.Observe(clients, s.cfg.NamesCopy()); len(joins) > 0 {
-			s.notifyJoin(joins)
-		}
+		joins := s.events.Observe(clients, s.cfg.NamesCopy())
+		s.notifyJoin(joins)
+		s.notifyLeave(s.events.DrainLeaves())
+		s.enforceRouterLimits(now, clients)
 	}
 
 	state := s.baseState(now)
@@ -312,6 +321,7 @@ func (s *Service) baseState(now time.Time) map[string]any {
 		"auto_stop_at":   stopAt,
 		"auto_stop_in_s": stopLeft,
 		"router":         s.cfg.RouterCopy(),
+		"upstream":       s.UpstreamStatus(),
 		"backend": map[string]any{
 			"name":     "hotspotd",
 			"version":  Version,
@@ -947,25 +957,61 @@ func (s *Service) Reapply() {
 }
 
 // notifyJoin 有新设备连上时推一条系统通知。默认开，可在面板关掉。
+// pushNotice 把一条消息送到所有启用的通道。
+//
+// 以前"新设备接入"直接写死 notifyAndroid，绕过了用户自己配的 ntfy/Telegram/
+// webhook：没装 APK、或者开了勿扰，就一条都收不到，看着像功能坏了。
+// 现在统一走这里，一个通道都没启用时才退回系统通知。
+func (s *Service) pushNotice(title, body string) {
+	res := sendNotifications(s.cfg.NotifyCopy(), title, body)
+	if len(res) == 0 {
+		if err := notifyAndroid(title, body); err != nil {
+			log.Printf("系统通知发送失败：%v", err)
+		}
+		return
+	}
+	for _, r := range res {
+		if !r.OK {
+			log.Printf("通知发送失败 [%s]：%s", r.Label, r.Error)
+		}
+	}
+}
+
+// deviceLabel 给设备起个能认得出的名字：用户起的别名 > 主机名 > 厂商 > MAC。
+func deviceLabel(ev Event) string {
+	if ev.Name != "" {
+		return ev.Name
+	}
+	if v := vendorOf(ev.MAC); v != "" {
+		return v
+	}
+	return "未知设备"
+}
+
 func (s *Service) notifyJoin(joins []Event) {
-	if !s.cfg.RouterCopy().NotifyJoin {
+	if len(joins) == 0 || !s.cfg.RouterCopy().NotifyJoin {
 		return
 	}
 	for _, ev := range joins {
-		name := ev.Name
-		if name == "" {
-			name = vendorOf(ev.MAC)
-		}
-		if name == "" {
-			name = "未知设备"
-		}
-		body := fmt.Sprintf("%s 连上了热点（%s）", name, ev.MAC)
+		body := fmt.Sprintf("%s 连上了热点（%s）", deviceLabel(ev), ev.MAC)
 		if ev.IP != "" {
 			body += " · " + ev.IP
 		}
-		if err := notifyAndroid("新设备接入", body); err != nil {
-			log.Printf("新设备通知失败：%v", err)
+		s.pushNotice("新设备接入", body)
+	}
+}
+
+// notifyLeave 设备断开。默认关：家里进进出出的人多，开着会一直响。
+func (s *Service) notifyLeave(leaves []Event) {
+	if len(leaves) == 0 || !s.cfg.RouterCopy().NotifyLeave {
+		return
+	}
+	for _, ev := range leaves {
+		body := fmt.Sprintf("%s 断开了热点（%s）", deviceLabel(ev), ev.MAC)
+		if ev.IP != "" {
+			body += " · " + ev.IP
 		}
+		s.pushNotice("设备断开", body)
 	}
 }
 
@@ -1130,7 +1176,21 @@ func (s *Service) phoneLoop() {
 	defer ticker.Stop()
 	for range ticker.C {
 		s.phone.Tick(s.cfg)
+		s.samplePhone()
 	}
+}
+
+// samplePhone 每分钟记一个点，给"昨晚为什么掉电"这种问题留证据。
+func (s *Service) samplePhone() {
+	if s.phoneHist == nil || s.phone == nil {
+		return
+	}
+	b := s.phone.LastBattery()
+	if !b.OK {
+		return
+	}
+	charging := b.Status == 2 || b.Status == 5
+	s.phoneHist.Add(time.Now(), b.Level, b.TempC, s.phone.CachedSignal(), charging)
 }
 
 // chimeLoop 每 5 秒看一次表：整点误差控制在 5 秒内，又不会像每秒轮询那样白耗 CPU。
@@ -1167,6 +1227,7 @@ func (s *Service) sceneLoop() {
 			}
 			s.power.Tick(b, has)
 		}
+		s.checkUpstream(t)
 	}
 }
 

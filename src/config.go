@@ -79,6 +79,9 @@ type Config struct {
 	TempGuard     TempGuard            `json:"temp_guard"`
 	SmartCharge   SmartCharge          `json:"smart_charge"`
 	Router        RouterPolicy         `json:"router"`
+	Token         string               `json:"api_token,omitempty"`
+	Upstream      UpstreamCfg          `json:"upstream"`
+	Update        UpdateCfg            `json:"update"`
 	Chime         ChimeConfig          `json:"chime"`
 	Scene         SceneConfig          `json:"scene"`
 	Power         PowerConfig          `json:"power"`
@@ -91,6 +94,21 @@ type Config struct {
 	// 但"刚改完配置立刻回读还是旧值"是绝对不能接受的——面板上点了开关，
 	// 三秒后又自己弹回去，看着像没保存。快照拿 rev 做版本号，一变就重采。
 	rev atomic.Uint64
+}
+
+// APIToken 返回当前 API Token（空串表示没开）。
+func (c *Config) APIToken() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.Token
+}
+
+// SetAPIToken 设置或清空 Token 并落盘。
+func (c *Config) SetAPIToken(t string) error {
+	c.mu.Lock()
+	c.Token = t
+	c.mu.Unlock()
+	return c.Save()
 }
 
 // Rev 返回配置版本号，配合 Snapshot 判断缓存是否过期。
@@ -132,13 +150,14 @@ func newDefaultConfig(path string) *Config {
 		ChargeGuard: ChargeGuard{Enabled: false, StopAt: 80, ResumeAt: 75, MinIntervalMin: 10},
 		TempGuard:   TempGuard{Enabled: false, StopAt: 40, ResumeAt: 36, MinIntervalMin: 5},
 		SmartCharge: SmartCharge{Enabled: false, Target: 80, From: "23:00", To: "07:00", FillLeadMin: 60, Hysteresis: 3, CoolDownC: 0},
-		Router:      RouterPolicy{ACLMode: "off", NotifyJoin: true, Allowed: []string{}},
+		Router:      RouterPolicy{ACLMode: "off", NotifyJoin: true, Allowed: []string{}, Quotas: map[string]QuotaSpec{}},
 
-		Chime:   ChimeConfig{Enabled: true, OnHour: true, OnHalf: false, QuietFrom: 23, QuietTo: 7, SpeakTime: true, Tick: true, BoostVolume: true},
-		Scene:   SceneConfig{Boot: BootRule{Enabled: true, DelaySec: 25}, ManualHoldMin: 15, SpeakOn: true, SpeakOff: true, Geo: GeoFence{RadiusM: 50, HysteresisM: 30, Mode: geoHome, MaxAgeMin: 10, AutoEnable: true}, WiFi: WiFiTrigger{Mode: modeOn}},
-		Power:   PowerConfig{Enabled: false, Profile: profileBalanced, AutoSaverBelow: 20, AutoRestoreAbove: 30, TempLimitC: 42, KeepForClients: true},
-		Version: Version,
-		path:    path,
+		Upstream: defaultUpstreamCfg(),
+		Chime:    ChimeConfig{Enabled: true, OnHour: true, OnHalf: false, QuietFrom: 23, QuietTo: 7, SpeakTime: true, Tick: true, BoostVolume: true},
+		Scene:    SceneConfig{Boot: BootRule{Enabled: true, DelaySec: 25}, ManualHoldMin: 15, SpeakOn: true, SpeakOff: true, Geo: GeoFence{RadiusM: 50, HysteresisM: 30, Mode: geoHome, MaxAgeMin: 10, AutoEnable: true}, WiFi: WiFiTrigger{Mode: modeOn}},
+		Power:    PowerConfig{Enabled: false, Profile: profileBalanced, AutoSaverBelow: 20, AutoRestoreAbove: 30, TempLimitC: 42, KeepForClients: true},
+		Version:  Version,
+		path:     path,
 	}
 }
 

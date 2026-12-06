@@ -10,13 +10,14 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	_ "time/tzdata" // 内嵌时区库：安卓 root 进程一般没有 /usr/share/zoneinfo
 )
 
-const Version = "1.19.43"
+const Version = "1.19.44"
 
 // DataDir 由 -data 参数决定，模块 API 需要读取日志与配置路径。
 var DataDir = "/data/adb/hotspot-panel"
@@ -101,18 +102,65 @@ func main() {
 	log.Printf("已退出")
 }
 
+// rotator 是"写到 2MB 就换一份"的日志文件。
+//
+// 原来只在进程启动时判一次大小：常驻几个月日志能涨到几十 MB，
+// 而 /api/log 每次都要整份读进来再切，手机上就是几百毫秒的卡顿。
+// 写到 2MB 当场轮转，旧文件固定只有一份（.1），磁盘占用封顶 4MB。
+type rotator struct {
+	mu   sync.Mutex
+	path string
+	max  int64
+	file *os.File
+	size int64
+}
+
+func (r *rotator) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.file == nil {
+		if err := r.openLocked(); err != nil {
+			return 0, err
+		}
+	}
+	if r.size > 0 && r.size+int64(len(p)) > r.max {
+		_ = r.file.Close()
+		_ = os.Rename(r.path, r.path+".1")
+		if err := r.openLocked(); err != nil {
+			return 0, err
+		}
+	}
+	n, err := r.file.Write(p)
+	r.size += int64(n)
+	return n, err
+}
+
+func (r *rotator) openLocked() error {
+	f, err := os.OpenFile(r.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	info, _ := f.Stat()
+	r.size = 0
+	if info != nil {
+		r.size = info.Size()
+	}
+	r.file = f
+	return nil
+}
+
 func setupLog(dir string) {
 	logPath := filepath.Join(dir, "hotspotd.log")
 	if info, err := os.Stat(logPath); err == nil && info.Size() > 2<<20 {
 		_ = os.Rename(logPath, logPath+".1")
 	}
-	file, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
+	w := &rotator{path: logPath, max: 2 << 20}
+	if _, err := w.Write(nil); err != nil {
 		log.SetOutput(os.Stdout)
 		return
 	}
 	// 只写文件：service.sh 会把 stdout 也重定向到同目录，避免重复写
-	log.SetOutput(file)
+	log.SetOutput(w)
 	log.SetFlags(log.LstdFlags)
 }
 

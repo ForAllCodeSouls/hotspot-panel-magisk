@@ -492,6 +492,85 @@ check "导入错误字段类型被拒" "$(code 400 -b "$COOKIE" -X POST -H 'Cont
 curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"poll_seconds":2}' "$BASE/api/config/import" > /dev/null
 
 echo
+echo "[流量配额 / 租约 / 最大连接数]"
+check "配额要 MAC 合法" "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"action":"set","mac":"zz","daily_mb":100}' "$BASE/api/router/quota")" "400"
+check "配额要大于 0" "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"action":"set","mac":"aa:bb:cc:dd:ee:01","daily_mb":0}' "$BASE/api/router/quota")" "400"
+check "配额动作只能三选一" "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"action":"set","mac":"aa:bb:cc:dd:ee:01","daily_mb":100,"act":"reboot"}' "$BASE/api/router/quota")" "400"
+check "设置配额成功" "$(curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"action":"set","mac":"aa:bb:cc:dd:ee:01","daily_mb":100,"act":"throttle"}' "$BASE/api/router/quota" | jget 'd["ok"]')" "True"
+check "配额落盘" "$(cfg 'c["router"]["quotas"]["aa:bb:cc:dd:ee:01"]["daily_mb"]')" "100"
+check "配额出现在策略里" "$(curl -s -b "$COOKIE" "$BASE/api/router" | jget 'd["policy"]["quotas"]["aa:bb:cc:dd:ee:01"]["action"]')" "throttle"
+check "取消配额成功" "$(curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"action":"remove","mac":"aa:bb:cc:dd:ee:01"}' "$BASE/api/router/quota" | jget 'd["ok"]')" "True"
+check "取消后不再存在" "$(curl -s -b "$COOKIE" "$BASE/api/router" | jget '"aa:bb:cc:dd:ee:01" not in d["policy"].get("quotas", {})')" "True"
+check "取消不存在的配额回 404" "$(code 404 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"action":"remove","mac":"aa:bb:cc:dd:ee:01"}' "$BASE/api/router/quota")" "404"
+check "租约接口可用" "$(code 200 -b "$COOKIE" "$BASE/api/router/leases")" "200"
+check "租约是数组" "$(curl -s -b "$COOKIE" "$BASE/api/router/leases" | jget 'isinstance(d["leases"], list)')" "True"
+check "最大连接数能存" "$(curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"max_clients":4,"kick_idle":true}' "$BASE/api/router/notify" | jget 'd["ok"]')" "True"
+check "最大连接数落盘" "$(cfg 'c["router"]["max_clients"]')" "4"
+check "最大连接数上限被拒" "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"max_clients":999}' "$BASE/api/router/notify")" "400"
+curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"max_clients":0,"kick_idle":false}' "$BASE/api/router/notify" > /dev/null
+
+echo
+echo "[手机状态曲线]"
+check "曲线接口可用" "$(code 200 -b "$COOKIE" "$BASE/api/phone/history")" "200"
+check "曲线返回点数组" "$(curl -s -b "$COOKIE" "$BASE/api/phone/history" | jget 'isinstance(d["points"], list)')" "True"
+check "窗口可调" "$(curl -s -b "$COOKIE" "$BASE/api/phone/history?minutes=60" | jget 'd["minutes"]')" "60"
+check "窗口上限被夹住" "$(curl -s -b "$COOKIE" "$BASE/api/phone/history?minutes=99999" | jget 'd["minutes"]')" "1440"
+
+echo
+echo "[上游守护]"
+check "上游状态可用" "$(code 200 -b "$COOKIE" "$BASE/api/upstream")" "200"
+check "默认未开启" "$(curl -s -b "$COOKIE" "$BASE/api/upstream" | jget 'd["enabled"]')" "False"
+check "探测目标非法被拒" "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"target":"rm -rf /"}' "$BASE/api/upstream")" "400"
+check "间隔过小被拒" "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"interval":1}' "$BASE/api/upstream")" "400"
+check "开启上游守护" "$(curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"enabled":true,"target":"223.5.5.5","interval":60,"fails":3,"speak":false,"notify":false}' "$BASE/api/upstream" | jget 'd["ok"]')" "True"
+check "上游守护落盘" "$(cfg 'c["upstream"]["enabled"]')" "True"
+check "状态里带上游" "$(curl -s -b "$COOKIE" "$BASE/api/state" | jget '"upstream" in d')" "True"
+curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"enabled":false}' "$BASE/api/upstream" > /dev/null
+
+echo
+echo "[API Token]"
+check "Token 状态可用" "$(code 200 -b "$COOKIE" "$BASE/api/api-token")" "200"
+check "生成 Token" "$(curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"action":"generate"}' "$BASE/api/api-token" | jget 'len(d.get("token","")) >= 32')" "True"
+TOK=$(curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"action":"generate"}' "$BASE/api/api-token" | jget 'd.get("token","")')
+check "Bearer 免登录可用" "$(code 200 -H "Authorization: Bearer $TOK" "$BASE/api/caps")" "200"
+check "错误 Bearer 被拒" "$(code 401 -H "Authorization: Bearer wrong-token-value-123456" "$BASE/api/caps")" "401"
+check "无凭证仍被拒" "$(code 401 "$BASE/api/caps")" "401"
+check "清空 Token" "$(curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"action":"clear"}' "$BASE/api/api-token" | jget 'd["ok"]')" "True"
+check "清空后 Bearer 失效" "$(code 401 -H "Authorization: Bearer $TOK" "$BASE/api/caps")" "401"
+
+echo
+echo "[整包备份]"
+check "备份下载可用" "$(code 200 -b "$COOKIE" "$BASE/api/backup/export")" "200"
+check "备份是 zip" "$(curl -s -b "$COOKIE" "$BASE/api/backup/export" | head -c 2)" "PK"
+curl -s -b "$COOKIE" "$BASE/api/backup/export" -o /tmp/e2e-backup.zip
+check "还原自己的备份" "$(curl -s -b "$COOKIE" -X POST --data-binary @/tmp/e2e-backup.zip "$BASE/api/backup/import" | jget 'd["ok"]')" "True"
+check "还原了 config.json" "$(curl -s -b "$COOKIE" -X POST --data-binary @/tmp/e2e-backup.zip "$BASE/api/backup/import" | jget '"config.json" in d.get("restored", [])')" "True"
+check "非 zip 被拒" "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/zip' --data-binary 'not a zip' "$BASE/api/backup/import")" "400"
+echo "hello" > /tmp/e2e-bad.zip
+(cd /tmp && rm -f evil.zip && echo x > evil.txt && zip -q evil.zip evil.txt)
+check "白名单外条目被拒" "$(code 400 -b "$COOKIE" -X POST --data-binary @/tmp/e2e-bad.zip "$BASE/api/backup/import")" "400"
+
+echo
+echo "[自更新]"
+check "更新状态可用" "$(code 200 -b "$COOKIE" "$BASE/api/update")" "200"
+check "更新带版本号" "$(curl -s -b "$COOKIE" "$BASE/api/update" | jget 'len(d["version"]) > 0')" "True"
+check "下载要 http 地址" "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"action":"download","url":"file:///etc/passwd"}' "$BASE/api/update")" "400"
+check "保存更新地址" "$(curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"action":"set","url":"https://example.com/hotspotd-arm64"}' "$BASE/api/update" | jget 'd["ok"]')" "True"
+check "地址落盘" "$(cfg 'c["update"]["url"]')" "https://example.com/hotspotd-arm64"
+check "没下载就不能应用" "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"action":"apply"}' "$BASE/api/update")" "400"
+
+echo
+echo "[投屏手势 / 存帧]"
+check "长按可用" "$(curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"kind":"longpress","x":100,"y":200,"ms":600}' "$BASE/api/screen/gesture" | jget 'd["ok"]')" "True"
+check "双击可用" "$(curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"kind":"doubletap","x":100,"y":200}' "$BASE/api/screen/gesture" | jget 'd["ok"]')" "True"
+check "未知手势被拒" "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"kind":"pinch"}' "$BASE/api/screen/gesture")" "400"
+check "存帧可用" "$(curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{}' "$BASE/api/screen/save" | jget 'd["ok"]')" "True"
+check "截图列表可用" "$(curl -s -b "$COOKIE" "$BASE/api/screen/shots" | jget 'len(d["shots"]) >= 1')" "True"
+SHOT=$(curl -s -b "$COOKIE" "$BASE/api/screen/shots" | jget 'd["shots"][0]["name"]')
+check "截图能取回" "$(code 200 -b "$COOKIE" "$BASE/api/screen/shot?name=$SHOT")" "200"
+check "截图拒绝路径穿越" "$(code 400 -b "$COOKIE" "$BASE/api/screen/shot?name=../config.json")" "400"
+
+echo
 echo "[兜底路由]"
 check "不存在的接口回 404" "$(code 404 -b "$COOKIE" "$BASE/api/no-such-thing")" "404"
 check "不存在的接口回 JSON 而不是整页 HTML" "$(curl -s -b "$COOKIE" "$BASE/api/no-such-thing" | jget 'd["ok"]')" "False"

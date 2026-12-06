@@ -137,3 +137,70 @@ func indexOf(s, sub string) int {
 	}
 	return -1
 }
+
+func TestPhoneHistSameMinuteOverwrite(t *testing.T) {
+	dir := t.TempDir()
+	h := NewPhoneHist(dir)
+	base := time.Now().Truncate(time.Minute)
+	h.Add(base.Add(5*time.Second), 80, 35.0, -95, false)
+	h.Add(base.Add(25*time.Second), 79, 35.6, -97, true)
+	data := h.History(10)
+	pts, _ := data["points"].([]PhonePoint)
+	if len(pts) != 1 {
+		t.Fatalf("同一分钟应该只有一个点，实际 %d", len(pts))
+	}
+	if pts[0].Level != 79 || !pts[0].Charging || pts[0].N != 2 {
+		t.Fatalf("后到的样本应覆盖前一个：%+v", pts[0])
+	}
+}
+
+func TestPhoneHistWindow(t *testing.T) {
+	dir := t.TempDir()
+	h := NewPhoneHist(dir)
+	now := time.Now()
+	h.Add(now.Add(-90*time.Minute), 50, 30, -110, false)
+	h.Add(now.Add(-10*time.Minute), 90, 40, -80, true)
+	data := h.History(60)
+	pts, _ := data["points"].([]PhonePoint)
+	if len(pts) != 1 {
+		t.Fatalf("60 分钟窗口应只含 1 个点，实际 %d", len(pts))
+	}
+	if pts[0].Level != 90 {
+		t.Fatalf("窗口内应是新点，实际 %+v", pts[0])
+	}
+	if got := data["min_level"].(int); got != 90 {
+		t.Fatalf("min_level 应为 90，实际 %d", got)
+	}
+}
+
+func TestQuotaActionNormalize(t *testing.T) {
+	cases := map[string]string{
+		"":           "throttle",
+		"limit":      "throttle",
+		"BLOCK":      "block",
+		"deny":       "block",
+		"kick":       "kick",
+		"disconnect": "kick",
+	}
+	for in, want := range cases {
+		got, err := normalizeQuotaAction(in)
+		if err != nil {
+			t.Fatalf("%q 不该报错：%v", in, err)
+		}
+		if got != want {
+			t.Fatalf("%q → %q，期望 %q", in, got, want)
+		}
+	}
+	if _, err := normalizeQuotaAction("reboot"); err == nil {
+		t.Fatal("未知动作应该报错")
+	}
+}
+
+func TestBytesCNAndLeaseParse(t *testing.T) {
+	if got := bytesCN(1536); got != "1.5 KB" {
+		t.Fatalf("bytesCN(1536) = %q", got)
+	}
+	if got := bytesCN(3 << 30); got != "3.0 GB" {
+		t.Fatalf("bytesCN(3GB) = %q", got)
+	}
+}

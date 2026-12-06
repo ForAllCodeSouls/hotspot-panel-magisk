@@ -216,6 +216,10 @@
         if (id !== 'screen' && typeof screenUI !== 'undefined' && screenUI.live) {
             screenLive(false);
         }
+        if (id === 'phone') startPhoneHistory();
+        else stopPhoneHistory();
+        if (id === 'screen') loadShots();
+        if (id === 'system') { loadToken(); loadUpdate(); }
         if (id !== 'router') stopHistory();
         if (id === 'router') startHistory();
         if (id === 'screen') {
@@ -428,6 +432,7 @@
         renderChime(s.chime);
         renderScene(s.scene);
         renderPower(s.power);
+        renderUpstreamGuard(s);
 
         // 别的栏里有事要你管，就在标签上点个小黄点，不用逐栏翻。
         const alertLevel = s.phone && s.phone.alerts && s.phone.alerts.enabled
@@ -667,7 +672,12 @@
             : (t.installed === false && items.length
                 ? '计数链未安装（可能不是 root），下面的数字来自上一次成功采样'
                 : '按客户端 IP 在 iptables 上双向计数，只统计经过热点转发的真实流量，不包含手机自己的上网。');
-        if (activeTab === 'router') drawHistory();
+        renderQuota(s);
+        renderMaxClients(p);
+        if (activeTab === 'router') {
+            drawHistory();
+            loadLeases(false);
+        }
     }
 
     // ------------------------------------------------------------ 流量曲线
@@ -2939,6 +2949,7 @@
             setTimeout(() => stage.classList.remove('tapped'), 160);
         }
 
+        lastTapPos = { x, y };
         const r = await post('/api/screen/tap', { x, y });
         if (!r.ok) screenMsg('点击失败：' + r.error, 'err');
         if (!screenVideo.on) screenRefreshFrame(350);   // 视频模式流自己会推，不用额外刷
@@ -3043,6 +3054,7 @@
 
     async function boot() {
         bind();
+        bindExtras();
         initTabs();
         try {
             const res = await fetch('/api/state', { credentials: 'same-origin' });
@@ -3504,6 +3516,478 @@
         if (notes) {
             notes.innerHTML = (d.notes || []).map((n) => `<p>· ${esc(n)}</p>`).join('');
         }
+    }
+
+
+    // ---------------------------------------------------------------- 配额 / 租约 / 最大连接数
+
+    function renderQuota(s) {
+        const p = s.router || {};
+        const quotas = p.quotas || {};
+        const names = (s.config && s.config.names) || {};
+        const macs = Object.keys(quotas);
+        const box = $('quota-list');
+        if (!box) return;
+        if (!macs.length) {
+            box.innerHTML = '<div class="empty">还没有设备配额</div>';
+        } else {
+            box.innerHTML = macs.map((m) => {
+                const q = quotas[m] || {};
+                const act = q.action === 'block' ? '断网' : q.action === 'kick' ? '踢下线' : '限速';
+                return `<div class="sch-row" data-mac="${esc(m)}">
+                        <b>${esc(names[m] || m)}</b>
+                        <span>${esc(String(q.daily_mb || 0))} MB / 天 · ${act}</span>
+                        <button class="mini-x" data-quota-del="1">×</button>
+                    </div>`;
+            }).join('');
+        }
+        const sel = $('quota-mac');
+        if (sel) {
+            const known = (s.clients || []).slice();
+            const cur = sel.value;
+            sel.innerHTML = known.length
+                ? known.map((c) => `<option value="${esc(c.mac)}">${esc(names[c.mac] || c.name || c.mac)}${c.ip ? ' · ' + esc(c.ip) : ''}</option>`).join('')
+                : '<option value="">当前没有设备</option>';
+            if (cur && known.some((c) => c.mac === cur)) sel.value = cur;
+        }
+    }
+
+    function renderMaxClients(p) {
+        if (!routerFilled) return;
+        if ($('max-clients')) $('max-clients').value = p.max_clients || 0;
+        if ($('kick-idle')) $('kick-idle').checked = !!p.kick_idle;
+        if ($('leave-notify')) $('leave-notify').checked = !!p.notify_leave;
+    }
+
+    const leaseUI = { at: 0, busy: false };
+
+    async function loadLeases(force) {
+        if (!force && Date.now() - leaseUI.at < 20000) return;
+        leaseUI.at = Date.now();
+        const box = $('lease-list');
+        if (!box) return;
+        try {
+            const d = await api('/api/router/leases');
+            const list = d.leases || [];
+            const names = (snap && snap.config && snap.config.names) || {};
+            if (!list.length) {
+                box.innerHTML = '<div class="empty">读不到租约</div>';
+            } else {
+                box.innerHTML = list.map((l) => {
+                    const left = l.left_s > 0 ? Math.round(l.left_s / 60) + ' 分钟后到期' : '已过期';
+                    return `<div class="sch-row">
+                            <b>${esc(l.hostname || names[l.mac] || l.mac)}</b>
+                            <span>${esc(l.ip)}</span>
+                            <i>${esc(left)}</i>
+                        </div>`;
+                }).join('');
+            }
+            $('lease-note').textContent = d.error ? '读不到' : `${list.length} 条`;
+            $('lease-help').textContent = d.error || '读的是 dnsmasq 的租约文件；有的 ROM 由 netd 内部 DHCP 提供、不落盘，那就读不到，不是面板的错。';
+        } catch (err) {
+            box.innerHTML = '<div class="empty">读取失败</div>';
+        }
+    }
+
+    function bindQuota() {
+        const add = $('btn-quota-add');
+        if (add) add.addEventListener('click', async () => {
+            const mac = $('quota-mac').value;
+            if (!mac) return toast('warn', '没有可选设备');
+            const mb = Number($('quota-mb').value) || 0;
+            const act = $('quota-act').value;
+            const r = await post('/api/router/quota', { action: 'set', mac, daily_mb: mb, act });
+            toast(r.ok ? 'ok' : 'err', r.ok ? (r.output || '已保存') : r.error);
+            loadEvents();
+        });
+        const box = $('quota-list');
+        if (box) box.addEventListener('click', async (e) => {
+            const btn = e.target.closest('[data-quota-del]');
+            if (!btn) return;
+            const row = btn.closest('.sch-row');
+            const mac = row && row.dataset.mac;
+            if (!mac) return;
+            const r = await post('/api/router/quota', { action: 'remove', mac });
+            toast(r.ok ? 'ok' : 'err', r.ok ? (r.output || '已取消') : r.error);
+            loadEvents();
+        });
+        const save = $('btn-max-save');
+        if (save) save.addEventListener('click', async () => {
+            const n = Number($('max-clients').value) || 0;
+            const r = await post('/api/router/notify', {
+                max_clients: n,
+                kick_idle: $('kick-idle').checked,
+                notify_leave: $('leave-notify').checked,
+            });
+            toast(r.ok ? 'ok' : 'err', r.ok ? (r.output || '已保存') : r.error);
+            loadEvents();
+        });
+    }
+
+    // ---------------------------------------------------------------- 手机状态曲线
+
+    const phoneChart = { timer: 0, data: null, minutes: 360 };
+    let phoneHistFilled = false;
+
+    async function loadPhoneHistory(force) {
+        try {
+            phoneChart.data = await api('/api/phone/history?minutes=' + phoneChart.minutes);
+            drawPhoneHistory();
+            if (!phoneHistFilled) {
+                phoneHistFilled = true;
+            }
+        } catch (err) { /* 曲线失败不弹错 */ }
+    }
+
+    function startPhoneHistory() {
+        stopPhoneHistory();
+        loadPhoneHistory(true);
+        phoneChart.timer = setInterval(() => loadPhoneHistory(false), 60000);
+    }
+
+    function stopPhoneHistory() {
+        if (phoneChart.timer) { clearInterval(phoneChart.timer); phoneChart.timer = 0; }
+    }
+
+    const WAKE = {};
+
+    function drawPhoneHistory() {
+        const canvas = $('phone-chart');
+        if (!canvas || !canvas.getContext) return;
+        const d = phoneChart.data || {};
+        const pts = (d.points || []).slice().sort((a, b) => a.t - b.t);
+        const dpr = window.devicePixelRatio || 1;
+        const cssW = Math.max(240, canvas.clientWidth || 600);
+        const cssH = 180;
+        if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
+            canvas.width = Math.round(cssW * dpr);
+            canvas.height = Math.round(cssH * dpr);
+        }
+        const ctx = canvas.getContext('2d');
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, cssW, cssH);
+        if (!pts.length) {
+            ctx.fillStyle = 'rgba(255,255,255,.45)';
+            ctx.font = '12px system-ui, sans-serif';
+            ctx.fillText('还没有采样，跑几分钟就会出来', 12, cssH / 2);
+            $('phone-chart-note').textContent = '—';
+            return;
+        }
+        const span = phoneChart.minutes * 60;
+        const end = Date.now() / 1000;
+        const start = end - span;
+        const pad = 8;
+        const x = (t) => pad + ((t - start) / span) * (cssW - pad * 2);
+        const yPct = (v) => cssH - 18 - (v / 100) * (cssH - 36);
+
+        // 网格：25/50/75%
+        ctx.strokeStyle = 'rgba(255,255,255,.06)';
+        ctx.lineWidth = 1;
+        [25, 50, 75].forEach((v) => {
+            const y = yPct(v);
+            ctx.beginPath(); ctx.moveTo(pad, y); ctx.lineTo(cssW - pad, y); ctx.stroke();
+        });
+
+        // 充电区间涂底
+        ctx.fillStyle = 'rgba(76, 217, 100, .10)';
+        let segStart = null;
+        let lastT = 0;
+        pts.forEach((p) => {
+            if (p.charging && segStart === null) segStart = p.t;
+            if (!p.charging && segStart !== null) {
+                ctx.fillRect(x(segStart), pad, Math.max(1, x(p.t) - x(segStart)), cssH - 2 * pad);
+                segStart = null;
+            }
+            lastT = p.t;
+        });
+        if (segStart !== null) ctx.fillRect(x(segStart), pad, Math.max(1, x(lastT) - x(segStart)), cssH - 2 * pad);
+
+        // 电量线
+        ctx.strokeStyle = '#4cd964';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        pts.forEach((p, i) => {
+            const px = x(p.t), py = yPct(p.level);
+            i ? ctx.lineTo(px, py) : ctx.moveTo(px, py);
+        });
+        ctx.stroke();
+
+        // 温度线（按 20~50℃ 映射）
+        ctx.strokeStyle = '#ff9f0a';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        pts.forEach((p, i) => {
+            const v = Math.max(20, Math.min(50, p.temp));
+            const py = cssH - pad - ((v - 20) / 30) * (cssH - 2 * pad);
+            i ? ctx.lineTo(x(p.t), py) : ctx.moveTo(x(p.t), py);
+        });
+        ctx.stroke();
+
+        // 信号（-140 ~ -40 dBm 映射到 0~100%）
+        ctx.strokeStyle = 'rgba(90, 160, 255, .85)';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        let started = false;
+        pts.forEach((p) => {
+            if (!p.rsrp || p.rsrp > 0) { started = false; return; }
+            const v = Math.max(0, Math.min(100, ((p.rsrp + 140) / 100) * 100));
+            const py = yPct(v);
+            if (!started) { ctx.moveTo(x(p.t), py); started = true; }
+            else ctx.lineTo(x(p.t), py);
+        });
+        ctx.stroke();
+
+        const minLv = d.min_level, maxT = d.max_temp;
+        $('phone-chart-note').textContent = `最低 ${minLv}% · 最高 ${maxT ? maxT.toFixed(1) : '—'}℃ · ${pts.length} 点`;
+    }
+
+    function bindPhoneHistory() {
+        const seg = $('ph-range');
+        if (!seg) return;
+        seg.addEventListener('click', (e) => {
+            const b = e.target.closest('button');
+            if (!b) return;
+            seg.querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b));
+            phoneChart.minutes = Number(b.dataset.m) || 360;
+            phoneHistFilled = false;
+            loadPhoneHistory(true);
+        });
+    }
+
+    // ---------------------------------------------------------------- 上游守护
+
+    let upstreamFilled = false;
+
+    function renderUpstreamGuard(s) {
+        const box = $('ug-state');
+        if (!box) return;
+        const u = (s && s.upstream) || {};
+        const on = !!u.enabled;
+        const down = !!u.down;
+        box.textContent = !on ? '未开启' : down ? `已断 ${Math.round((u.down_for_s || 0) / 60)} 分钟` : '正常';
+        box.className = 'dim' + (on && down ? ' warn' : '');
+        const parts = [];
+        if (u.target) parts.push(`目标 ${u.target}`);
+        if (u.interval) parts.push(`每 ${u.interval} 秒`);
+        if (typeof u.last_rtt_ms === 'number') parts.push(`延迟 ${u.last_rtt_ms.toFixed(0)} ms`);
+        if (u.misses) parts.push(`连续失败 ${u.misses}`);
+        $('ug-note').textContent = parts.join(' · ') || '—';
+        if (!upstreamFilled) {
+            upstreamFilled = true;
+            if ($('ug-enabled')) $('ug-enabled').checked = on;
+            if ($('ug-target')) $('ug-target').value = u.target || '223.5.5.5';
+            if ($('ug-interval')) $('ug-interval').value = u.interval || 60;
+            if ($('ug-fails')) $('ug-fails').value = u.fails || 3;
+            const c = u.config || {};
+            if ($('ug-speak')) $('ug-speak').checked = c.speak !== false;
+            if ($('ug-notify')) $('ug-notify').checked = c.notify !== false;
+        }
+    }
+
+    function bindUpstreamGuard() {
+        const payload = (probe) => ({
+            enabled: $('ug-enabled').checked,
+            target: $('ug-target').value.trim(),
+            interval: Number($('ug-interval').value) || 60,
+            fails: Number($('ug-fails').value) || 3,
+            speak: $('ug-speak').checked,
+            notify: $('ug-notify').checked,
+            probe: !!probe,
+        });
+        const save = $('btn-ug-save');
+        if (save) save.addEventListener('click', async () => {
+            const r = await post('/api/upstream', payload(false));
+            toast(r.ok ? 'ok' : 'err', r.ok ? (r.output || '已保存') : r.error);
+            upstreamFilled = false;
+            pollOnce();
+        });
+        const probe = $('btn-ug-probe');
+        if (probe) probe.addEventListener('click', async () => {
+            probe.disabled = true;
+            const r = await post('/api/upstream', payload(true));
+            probe.disabled = false;
+            toast(r.ok ? 'ok' : 'err', r.ok ? (r.output || '探过了') : r.error);
+            upstreamFilled = false;
+            pollOnce();
+        });
+    }
+
+    // ---------------------------------------------------------------- Token / 备份 / 自更新
+
+    async function loadToken() {
+        try {
+            const d = await api('/api/api-token');
+            $('token-note').textContent = d.enabled ? '已开启' : '未开启';
+            if (d.enabled && $('in-api-token')) $('in-api-token').value = d.token_masked || '';
+        } catch (err) { /* 忽略 */ }
+    }
+
+    function bindToken() {
+        const save = $('btn-token-save');
+        if (save) save.addEventListener('click', async () => {
+            const t = $('in-api-token').value.trim();
+            const r = await post('/api/api-token', { action: 'set', token: t });
+            toast(r.ok ? 'ok' : 'err', r.ok ? (r.output || '已保存') : r.error);
+            loadToken();
+        });
+        const gen = $('btn-token-gen');
+        if (gen) gen.addEventListener('click', async () => {
+            const r = await post('/api/api-token', { action: 'generate' });
+            if (r.ok && r.token) {
+                $('in-api-token').value = r.token;
+                toast('ok', '已生成，复制走存好（页面只显示这一次）');
+            } else {
+                toast('err', r.error || '生成失败');
+            }
+            $('token-note').textContent = r.ok ? '已开启' : $('token-note').textContent;
+        });
+        const clr = $('btn-token-clear');
+        if (clr) clr.addEventListener('click', async () => {
+            const r = await post('/api/api-token', { action: 'clear' });
+            toast(r.ok ? 'ok' : 'err', r.ok ? (r.output || '已关闭') : r.error);
+            $('in-api-token').value = '';
+            $('token-note').textContent = '未开启';
+        });
+        const exp = $('btn-backup-export');
+        if (exp) exp.addEventListener('click', () => {
+            const a = document.createElement('a');
+            a.href = '/api/backup/export?ts=' + Date.now();
+            a.download = '';
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            toast('ok', '开始下载备份');
+        });
+        const impBtn = $('btn-backup-import');
+        const file = $('backup-file');
+        if (impBtn && file) {
+            impBtn.addEventListener('click', () => file.click());
+            file.addEventListener('change', async () => {
+                const f = file.files && file.files[0];
+                if (!f) return;
+                if (!confirm('还原会覆盖当前的配置与统计，确定？')) { file.value = ''; return; }
+                try {
+                    const res = await fetch('/api/backup/import', {
+                        method: 'POST', credentials: 'same-origin', body: f,
+                    });
+                    const d = await res.json().catch(() => ({}));
+                    if (res.ok && d.ok !== false) toast('ok', d.output || '已还原');
+                    else toast('err', d.error || ('HTTP ' + res.status));
+                } catch (err) {
+                    toast('err', '上传失败：' + err.message);
+                }
+                file.value = '';
+            });
+        }
+    }
+
+    async function loadUpdate() {
+        try {
+            const d = await api('/api/update');
+            $('update-version').textContent = d.version || '—';
+            if ($('in-update-url') && !$('in-update-url').value) $('in-update-url').value = d.url || '';
+            if ($('in-update-sha') && !$('in-update-sha').value) $('in-update-sha').value = d.sha256 || '';
+            $('update-note').textContent = d.self_path ? d.self_path : '—';
+        } catch (err) { /* 忽略 */ }
+    }
+
+    function bindUpdate() {
+        const save = $('btn-update-save');
+        if (save) save.addEventListener('click', async () => {
+            const r = await post('/api/update', {
+                action: 'set', url: $('in-update-url').value.trim(), sha256: $('in-update-sha').value.trim(),
+            });
+            toast(r.ok ? 'ok' : 'err', r.ok ? (r.output || '已保存') : r.error);
+        });
+        const dl = $('btn-update-download');
+        if (dl) dl.addEventListener('click', async () => {
+            dl.disabled = true;
+            $('update-msg').textContent = '下载中…';
+            const r = await post('/api/update', {
+                action: 'download', url: $('in-update-url').value.trim(), sha256: $('in-update-sha').value.trim(),
+            });
+            dl.disabled = false;
+            $('update-msg').textContent = r.ok ? (r.output || '下载完成') : (r.error || '下载失败');
+            toast(r.ok ? 'ok' : 'err', r.ok ? '下载完成' : (r.error || '下载失败'));
+        });
+        const ap = $('btn-update-apply');
+        if (ap) ap.addEventListener('click', async () => {
+            if (!confirm('现在替换正在运行的二进制？下次启动生效。')) return;
+            const r = await post('/api/update', { action: 'apply' });
+            $('update-msg').textContent = r.ok ? (r.output || '已替换') : (r.error || '替换失败');
+            toast(r.ok ? 'ok' : 'err', r.ok ? '已替换，重启进程生效' : (r.error || '替换失败'));
+        });
+    }
+
+    // ---------------------------------------------------------------- 投屏手势 / 存帧
+
+    let lastTapPos = { x: 0, y: 0 };
+
+    function rememberTapPos() {
+        // 画面上的点击已经算过一次坐标，这里用最后一次已知位置
+        return lastTapPos;
+    }
+
+    function bindScreenGestures() {
+        const long = $('btn-screen-long');
+        if (long) long.addEventListener('click', async () => {
+            const p = lastFramePos();
+            const r = await post('/api/screen/gesture', { kind: 'longpress', x: p.x, y: p.y });
+            $('screen-msg').textContent = r.ok ? (r.output || '已长按') : (r.error || '失败');
+        });
+        const dbl = $('btn-screen-double');
+        if (dbl) dbl.addEventListener('click', async () => {
+            const p = lastFramePos();
+            const r = await post('/api/screen/gesture', { kind: 'doubletap', x: p.x, y: p.y });
+            $('screen-msg').textContent = r.ok ? (r.output || '已双击') : (r.error || '失败');
+        });
+        const sv = $('btn-screen-save');
+        if (sv) sv.addEventListener('click', async () => {
+            const r = await post('/api/screen/save', {});
+            toast(r.ok ? 'ok' : 'err', r.ok ? (r.output || '已保存') : (r.error || '保存失败'));
+            if (r.ok) loadShots();
+        });
+    }
+
+    // 画面中心作为「长按 / 双击」默认位置（用户点画面时会被记录）
+    function lastFramePos() {
+        if (lastTapPos.x || lastTapPos.y) return lastTapPos;
+        const img = $('screen-frame');
+        const w = (img && img.naturalWidth) || 540;
+        const h = (img && img.naturalHeight) || 1200;
+        return { x: Math.round(w / 2), y: Math.round(h / 2) };
+    }
+
+    async function loadShots() {
+        const box = $('shot-list');
+        if (!box) return;
+        try {
+            const d = await api('/api/screen/shots');
+            const list = d.shots || [];
+            if (!list.length) { box.hidden = true; return; }
+            box.hidden = false;
+            box.innerHTML = list.slice(0, 6).map((x) =>
+                `<a class="shot-item" href="/api/screen/shot?name=${encodeURIComponent(x.name)}" target="_blank" rel="noopener">
+                    <img src="/api/screen/shot?name=${encodeURIComponent(x.name)}" alt="${esc(x.name)}">
+                    <span>${esc(x.name.slice(4, 15))}</span>
+                </a>`
+            ).join('');
+        } catch (err) { /* 忽略 */ }
+    }
+
+    // pollOnce：改完设置立刻回读一次状态，不用等下一轮轮询
+    function pollOnce() {
+        api('/api/state').then(render).catch(() => {});
+    }
+
+    function bindExtras() {
+        bindQuota();
+        bindPhoneHistory();
+        bindUpstreamGuard();
+        bindToken();
+        bindUpdate();
+        bindScreenGestures();
+        pollOnce();
     }
 
     function bindPower() {

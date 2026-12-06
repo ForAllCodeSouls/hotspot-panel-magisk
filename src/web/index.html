@@ -153,6 +153,31 @@
             <div class="kv" id="upstream-kv"></div>
         </article>
 
+        <article data-tab="hotspot" class="card span-12" id="upstream-guard-card">
+            <div class="card-head">
+                <div class="card-title">上游断网守护 <span class="dim" id="ug-state">—</span></div>
+                <span class="card-note" id="ug-note">—</span>
+            </div>
+            <div class="phone-grid">
+                <div class="phone-block">
+                    <div class="phone-block-title">探测</div>
+                    <label class="check-row"><input type="checkbox" id="ug-enabled"><span>热点开着时定期 ping 上游，断了就通知</span></label>
+                    <div class="row">
+                        <div class="field grow"><label>探测目标</label><input id="ug-target" placeholder="223.5.5.5" spellcheck="false"></div>
+                        <div class="field"><label>间隔（秒）</label><input id="ug-interval" type="number" min="15" max="3600"></div>
+                        <div class="field"><label>连续几次算断</label><input id="ug-fails" type="number" min="1" max="20"></div>
+                    </div>
+                    <div class="row">
+                        <label class="check-row"><input type="checkbox" id="ug-speak"><span>语音播报</span></label>
+                        <label class="check-row"><input type="checkbox" id="ug-notify"><span>推通知</span></label>
+                        <button class="btn" id="btn-ug-save">保存</button>
+                        <button class="btn" id="btn-ug-probe">立刻探测</button>
+                    </div>
+                    <div class="dim" id="ug-help">只判「热点上游通不通」，不看手机自己能不能上网。断了会念「上游网络已断开」，恢复会念「上游网络已恢复」——客人喊「连上了没网」之前，你就先知道了。</div>
+                </div>
+            </div>
+        </article>
+
         <article data-tab="overview" class="card span-12">
             <div class="chart-head">
                 <div class="card-title" style="margin:0">实时流量</div>
@@ -294,6 +319,27 @@
             </div>
         </article>
 
+
+        <article data-tab="phone" class="card span-12" id="phone-hist-card">
+            <div class="card-head">
+                <div class="card-title">手机状态曲线</div>
+                <div class="seg" id="ph-range">
+                    <button data-m="120">2 小时</button>
+                    <button data-m="360" class="on">6 小时</button>
+                    <button data-m="1440">24 小时</button>
+                </div>
+            </div>
+            <div class="hist-wrap">
+                <canvas id="phone-chart" width="600" height="180"></canvas>
+                <div class="hist-legend">
+                    <span class="lg lg-charge">电量</span>
+                    <span class="lg lg-temp">温度</span>
+                    <span class="lg lg-rsrp">信号</span>
+                    <span class="dim" id="phone-chart-note">—</span>
+                </div>
+            </div>
+            <div class="dim" id="phone-hist-help">每分钟一个点，只留 24 小时。「昨晚为什么掉电快」这种问题，看曲线比猜靠谱：掉电陡的那段有没有在充电、温度是不是飙了、信号是不是一直烂。</div>
+        </article>
 
         <article data-tab="scene" class="card span-12" id="scene-card">
             <div class="card-head">
@@ -514,6 +560,12 @@
                         <button class="btn" id="btn-screen-swipe-back">右滑返回</button>
                     </div>
                     <div class="row">
+                        <button class="btn" id="btn-screen-long">长按画面</button>
+                        <button class="btn" id="btn-screen-double">双击画面</button>
+                        <button class="btn" id="btn-screen-save">存当前帧</button>
+                    </div>
+                    <div class="shot-list" id="shot-list" hidden>—</div>
+                    <div class="row">
                         <div class="field grow"><label>发送文字到手机</label><input id="screen-text" placeholder="先点中输入框再发送"></div>
                         <button class="btn" id="btn-screen-send">发送</button>
                     </div>
@@ -705,6 +757,47 @@
                     <div class="dim" id="sch-help">到点直接把这台设备挡在热点外面（不踢下线，只是断网）。开始&gt;结束表示跨零点，比如 22:00→07:00 管到第二天早上。</div>
                 </div>
 
+                <div class="phone-block">
+                    <div class="phone-block-title">每设备流量配额</div>
+                    <div class="quota-list" id="quota-list">—</div>
+                    <div class="row">
+                        <select id="quota-mac"></select>
+                    </div>
+                    <div class="row">
+                        <div class="field"><label>每天上限（MB）</label><input id="quota-mb" type="number" min="1" max="1048576" value="1024"></div>
+                        <div class="field"><label>超额动作</label>
+                            <select id="quota-act">
+                                <option value="throttle">限速 512/256</option>
+                                <option value="block">断网</option>
+                                <option value="kick">踢下线</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div class="row">
+                        <button class="btn" id="btn-quota-add">添加</button>
+                    </div>
+                    <div class="dim" id="quota-help">按今天经过热点的累计流量算，凌晨清零；每台设备每天只触发一次，不会反复踢你。</div>
+                </div>
+
+                <div class="phone-block">
+                    <div class="phone-block-title">最大连接数</div>
+                    <div class="row">
+                        <div class="field grow"><label>最多同时在线（0 = 不限）</label><input id="max-clients" type="number" min="0" max="64"></div>
+                    </div>
+                    <label class="check-row"><input type="checkbox" id="kick-idle"><span>超员时自动断开最久没流量的那台</span></label>
+                    <div class="row">
+                        <label class="check-row"><input type="checkbox" id="leave-notify"><span>设备断开时推通知</span></label>
+                        <button class="btn" id="btn-max-save">保存</button>
+                    </div>
+                    <div class="dim" id="max-help">安卓热点连满后再来的设备表现是「密码对的但连不上」，与其让人怀疑密码，不如主动腾一个位置。</div>
+                </div>
+
+                <div class="phone-block">
+                    <div class="phone-block-title">DHCP 租约 <span class="dim" id="lease-note">—</span></div>
+                    <div class="lease-list" id="lease-list">—</div>
+                    <div class="dim" id="lease-help">读的是 dnsmasq 的租约文件；有的 ROM 由 netd 内部 DHCP 提供、不落盘，那就读不到，不是面板的错。</div>
+                </div>
+
                 <div class="phone-block" style="grid-column:1/-1">
                     <div class="phone-block-title">连接记录 <span class="dim" id="event-note">—</span></div>
                     <div class="event-list" id="event-list">—</div>
@@ -756,6 +849,54 @@
                 <input type="file" id="config-file" accept=".json,application/json" hidden>
                 <button class="btn" id="btn-restart-panel">重启面板进程</button>
             </div>
+        </article>
+
+        <article data-tab="system" class="card span-6">
+            <div class="card-head">
+                <div class="card-title">脚本接口 Token</div>
+                <span class="card-note" id="token-note">—</span>
+            </div>
+            <div class="dim" id="token-help">脚本 / Home Assistant 用 <code>Authorization: Bearer &lt;token&gt;</code> 调用任意 /api 接口，不用模拟登录。开着就不需要再拿 cookie。</div>
+            <div class="limit-row" style="margin-top:10px">
+                <input id="in-api-token" type="text" placeholder="点「生成」或手填，至少 16 位" spellcheck="false">
+                <button class="btn" id="btn-token-show">显示</button>
+            </div>
+            <div class="btn-row">
+                <button class="btn" id="btn-token-save">保存</button>
+                <button class="btn" id="btn-token-gen">生成</button>
+                <button class="btn btn-danger" id="btn-token-clear">关闭</button>
+            </div>
+        </article>
+
+        <article data-tab="system" class="card span-6">
+            <div class="card-head">
+                <div class="card-title">整包备份 / 还原</div>
+                <span class="card-note" id="backup-note">—</span>
+            </div>
+            <div class="dim" id="backup-help">打包配置、流量账、连接记录、手机曲线、截图画质。日志和二进制不收（太大且随时能重下）。还原只认白名单里的文件名，带路径的 zip 条目一律拒收。</div>
+            <div class="btn-row">
+                <button class="btn" id="btn-backup-export">下载备份</button>
+                <button class="btn" id="btn-backup-import">还原备份</button>
+                <input type="file" id="backup-file" accept=".zip,application/zip" hidden>
+            </div>
+        </article>
+
+        <article data-tab="system" class="card span-12">
+            <div class="card-head">
+                <div class="card-title">面板自更新 <span class="dim" id="update-version">—</span></div>
+                <span class="card-note" id="update-note">—</span>
+            </div>
+            <div class="row">
+                <div class="field grow"><label>二进制下载地址（arm64）</label><input id="in-update-url" placeholder="https://…/hotspotd-arm64" spellcheck="false"></div>
+                <div class="field grow"><label>sha256（可留空）</label><input id="in-update-sha" placeholder="下载后自动算，填了就强校验" spellcheck="false"></div>
+            </div>
+            <div class="btn-row">
+                <button class="btn" id="btn-update-save">保存地址</button>
+                <button class="btn" id="btn-update-download">下载</button>
+                <button class="btn" id="btn-update-apply">应用替换</button>
+            </div>
+            <div class="dim" id="update-help">下载到 hotspotd.new，校验通过才覆盖；覆盖前留一份 hotspotd.&lt;版本&gt;.bak。替换后要重启进程才生效（有 Magisk 模块就点「重启面板进程」，手动跑的得用 adb 重新起）。</div>
+            <div class="dim" id="update-msg">—</div>
         </article>
 
         <article data-tab="system" class="card span-6">
