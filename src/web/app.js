@@ -222,7 +222,11 @@
         if (id !== 'screen' && typeof screenUI !== 'undefined' && screenUI.live) {
             screenLive(false);
         }
-        if (id === 'phone') startPhoneHistory();
+        if (id === 'phone') {
+            startPhoneHistory();
+            const apnSel = $('apn-select');
+            if (apnSel && (!apnSel.options.length || apnSel.options[0].textContent === '读取中…')) loadAPN();
+        }
         else stopPhoneHistory();
         if (id === 'screen') loadShots();
         if (id === 'system') { loadToken(); loadUpdate(); }
@@ -1371,6 +1375,8 @@
     async function loadAPN() {
         const select = $('apn-select');
         if (!select) return;
+        // 先占位：空 <select> 在页面上只有一个小方块，看起来像坏了
+        if (!select.options.length) select.innerHTML = '<option value="0">读取中…</option>';
         try {
             const data = await api('/api/phone/apn');
             const list = data.list || [];
@@ -1393,7 +1399,7 @@
                 }
             }
             if (!list.length) {
-                select.innerHTML = '<option value="0">没有可用的 APN</option>';
+                select.innerHTML = '<option value="0">没有可用的 APN，点「重新读取」</option>';
                 return;
             }
             select.innerHTML = list.map((a) => {
@@ -1403,6 +1409,7 @@
             }).join('');
         } catch (err) {
             $('apn-note').textContent = err.message || '读取 APN 失败';
+            if (!select.options.length) select.innerHTML = '<option value="0">读取失败，点「重新读取」</option>';
         }
     }
 
