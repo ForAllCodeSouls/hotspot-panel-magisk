@@ -320,6 +320,20 @@ func (a *API) handleScreenGesture(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "投屏未就绪"})
 		return
 	}
+	// 面板上点的是"画面坐标"，长按/双击按钮用的是画面中心；
+	// 万一尺寸没同步（换过画质档），夹一下再发，别为了一个越界报错白点一次。
+	if w, h := a.svc.screen.Pixels(); w > 0 && h > 0 {
+		if body.X < 0 {
+			body.X = 0
+		} else if body.X > w {
+			body.X = w
+		}
+		if body.Y < 0 {
+			body.Y = 0
+		} else if body.Y > h {
+			body.Y = h
+		}
+	}
 	switch strings.ToLower(body.Kind) {
 	case "longpress", "long":
 		ms := body.Ms

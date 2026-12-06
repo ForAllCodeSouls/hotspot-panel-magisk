@@ -356,7 +356,11 @@ func (h *ScreenHub) Pixels() (int, int) {
 	if pixW > 0 && pixH > 0 {
 		return pixW, pixH
 	}
-	if len(frame) >= 24 {
+	// 只有确实是 PNG 才按 PNG 头去读宽高（IHDR 固定在 16~23 字节）。
+	// 缓存帧可能是 JPEG（raw 截屏自己压的），JPEG 的这几字节是量化表，
+	// 读出来的"宽高"是随机数——之前就因此把 1080x2400 认成几十像素宽，
+	// 于是"点一下屏幕"被判成坐标越界。
+	if len(frame) >= 24 && frame[1] == 'P' && frame[2] == 'N' && frame[3] == 'G' {
 		w := int(frame[16])<<24 | int(frame[17])<<16 | int(frame[18])<<8 | int(frame[19])
 		ht := int(frame[20])<<24 | int(frame[21])<<16 | int(frame[22])<<8 | int(frame[23])
 		if w > 0 && ht > 0 && w < 20000 && ht < 20000 {
