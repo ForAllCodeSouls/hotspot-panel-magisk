@@ -1767,8 +1767,13 @@ func (a *API) handleScene(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "scene": a.svc.scene.Snapshot()})
 	case http.MethodPost:
 		var body SceneConfig
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 65536)).Decode(&body); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体不是合法 JSON"})
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 65536))
+		// 这里是把整份场景配置覆盖写进去，多一个不认识的字段就说明调错了接口
+		// （比如把 {"op":"add","rule":{...}} 发给 /api/scene 而不是 /api/scene/rule），
+		// 静默接受等于把用户的定时规则、围栏、报时全部清零，所以直接拒。
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体不是合法的场景配置（多字段少字段都会覆盖整份配置，加删单条规则请用 /api/scene/rule）：" + err.Error()})
 			return
 		}
 		if err := a.svc.scene.SetConfig(body); err != nil {

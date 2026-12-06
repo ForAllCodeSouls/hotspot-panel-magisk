@@ -416,6 +416,7 @@ check "删不存在的规则被拒" "$(code 400 -b "$COOKIE" -X POST -H 'Content
 check "按名字也能删（不带 id）" "$(SR '{"name":"回家","from":"08:00","to":"22:00","delete":true}' | jget 'len(d["schedules"])')" "0"
 check "围栏启用但没中心点被拒" "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"schedules":[],"geo":{"enabled":true,"radius_m":50}}' "$BASE/api/scene")" "400"
 check "半径越界被拒" "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"schedules":[],"geo":{"enabled":true,"lat":22.9,"lon":113.9,"radius_m":9999}}' "$BASE/api/scene")" "400"
+check "错发到 /api/scene 的 op/rule 被拒" "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"op":"add","rule":{"name":"x","from":"01:00","to":"02:00","mode":"off"}}' "$BASE/api/scene")" "400"
 check "保存合法场景配置" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"schedules":[{"name":"全天开","from":"00:00","to":"23:59","mode":"on"}],"geo":{"enabled":true,"lat":22.9786,"lon":113.9818,"radius_m":50,"hysteresis_m":30,"mode":"home","max_age_min":10,"auto_enable":true,"speak":true,"label":"家"},"wifi":{"enabled":true,"ssids":["lilikuaihuijia"],"mode":"on","delay_sec":0,"speak":true},"boot":{"enabled":false,"delay_sec":25,"speak":false},"enforce_on_window":false,"manual_hold_min":15,"speak_on":true,"speak_off":true}' "$BASE/api/scene")" "200"
 check "围栏半径落盘" "$(SC | jget 'd["scene"]["config"]["geo"]["radius_m"]')" "50"
 check "WiFi SSID 落盘" "$(SC | jget 'd["scene"]["config"]["wifi"]["ssids"][0]')" "lilikuaihuijia"
