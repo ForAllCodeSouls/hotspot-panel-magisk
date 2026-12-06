@@ -442,6 +442,8 @@
         renderChime(s.chime);
         renderScene(s.scene);
         renderPower(s.power);
+        renderWake(s.wake);
+        renderDev(s.dev);
         renderUpstreamGuard(s);
 
         // 别的栏里有事要你管，就在标签上点个小黄点，不用逐栏翻。
@@ -3490,6 +3492,142 @@
         }
     }
 
+    // ------------------------------------------------------- 后台防冻结（wakelock）
+
+    function wakeDur(sec) {
+        sec = Math.max(0, Math.round(Number(sec) || 0));
+        if (sec < 60) return `${sec} 秒`;
+        if (sec < 3600) return `${Math.floor(sec / 60)} 分钟`;
+        const h = Math.floor(sec / 3600);
+        const m = Math.floor((sec % 3600) / 60);
+        return m ? `${h} 小时 ${m} 分` : `${h} 小时`;
+    }
+
+    function renderWake(w) {
+        if (!w) return;
+        const cfg = w.config || {};
+        setVal('wake-enabled', cfg.enabled);
+        setVal('wake-guard', cfg.guard);
+        if (document.activeElement !== $('wake-min')) setVal('wake-min', cfg.min_level);
+        if ($('wake-mode') && document.activeElement !== $('wake-mode')) {
+            $('wake-mode').value = cfg.mode || 'hotspot';
+        }
+        const st = $('wake-state');
+        if (st) {
+            if (!w.available) {
+                st.textContent = `系统不支持：${w.error || '没有 wake_lock 节点'}`;
+            } else if (w.held) {
+                st.textContent = `已持有 · ${w.held_since || '刚刚'} 起 ${wakeDur(w.held_sec)}`;
+            } else {
+                st.textContent = `未持有 · ${w.reason || '等下一轮判断'}`;
+            }
+        }
+        const note = $('wake-note');
+        if (note) {
+            const bits = [];
+            if (w.held) bits.push(`${w.reason || '—'}，看门狗${w.watchdog ? '在跑' : '没开'}`);
+            else if (w.reason) bits.push(w.reason);
+            if (cfg.enabled && cfg.mode === 'always') bits.push('一直持有会让待机耗电明显上升');
+            if (cfg.enabled && cfg.mode === 'clients' && !w.held) bits.push('无设备在线时允许睡眠，定时任务可能晚点');
+            note.textContent = bits.join(' · ') || '—';
+        }
+        const fz = $('wake-freeze');
+        if (fz) {
+            const age = Number(w.beat_age_s) || 0;
+            if (!w.freeze_count) {
+                fz.textContent = `心跳 ${age} 秒前 · 本进程启动以来没被冻过`;
+            } else {
+                fz.textContent = `心跳 ${age} 秒前 · 被冻住 ${w.freeze_count} 次，累计 ${wakeDur(w.freeze_sec)}` +
+                    `（最长一次 ${wakeDur(w.max_gap_sec)}）`;
+            }
+        }
+    }
+
+    function collectWake() {
+        return {
+            enabled: $('wake-enabled').checked,
+            mode: $('wake-mode').value,
+            guard: $('wake-guard').checked,
+            min_level: Number($('wake-min').value) || 0,
+        };
+    }
+
+    async function saveWake() {
+        try {
+            const r = await postMust('/api/power/wake', collectWake());
+            toast('ok', r.output || '已保存');
+            if (r.wake) renderWake(r.wake);
+        } catch (err) {
+            toast('bad', '保存失败', String(err.message || err));
+        }
+    }
+
+    async function refreshWake() {
+        try {
+            const r = await api('/api/power/wake');
+            if (r.wake) renderWake(r.wake);
+            toast('ok', r.wake && r.wake.held ? '当前正在持锁' : '当前没有持锁');
+        } catch (err) {
+            toast('bad', '读取失败', String(err.message || err));
+        }
+    }
+
+    // ------------------------------------------------------- 开发者与调试
+
+    function renderDev(d) {
+        if (!d) return;
+        const cfg = d.config || {};
+        setVal('dev-enabled', cfg.enabled);
+        setVal('dev-developer', cfg.developer);
+        setVal('dev-usb', cfg.usb);
+        setVal('dev-wifi', cfg.wifi);
+        if (document.activeElement !== $('dev-port')) setVal('dev-port', cfg.port);
+        const note = $('dev-note');
+        if (note) note.textContent = d.mock ? 'mock 模式（没有真的写系统开关）' : '改完点保存，系统开关立即生效';
+        const st = $('dev-state');
+        if (st) {
+            if (d.mock) {
+                st.textContent = '本机模拟：开关只是记在配置里';
+            } else {
+                const bits = [
+                    `系统实际：开发者${d.developer ? '开' : '关'} / USB${d.usb ? '开' : '关'} / 无线${d.wifi ? '开' : '关'}`,
+                    d.port_active ? `TCP 端口 ${d.port_active}` : 'TCP 端口未接管',
+                    d.adb_secure ? 'adb 需要授权（首次会弹窗）' : 'adb 免授权（注意安全）',
+                ];
+                if (d.last_msg) bits.push(`${d.last_at || ''} ${d.last_msg}`);
+                st.textContent = bits.join(' · ');
+            }
+        }
+    }
+
+    function collectDev() {
+        return {
+            enabled: $('dev-enabled').checked,
+            developer: $('dev-developer').checked,
+            usb: $('dev-usb').checked,
+            wifi: $('dev-wifi').checked,
+            port: Number($('dev-port').value) || 0,
+        };
+    }
+
+    async function saveDev(restart) {
+        const body = collectDev();
+        if (restart) body.restart = true;
+        try {
+            const r = await postMust('/api/dev', body);
+            toast('ok', r.output || '已应用');
+            if (r.dev) renderDev(r.dev);
+        } catch (err) {
+            toast('bad', '应用失败', String(err.message || err));
+        }
+    }
+
+    function bindDev() {
+        const on = (id, fn) => { const el = $(id); if (el) el.addEventListener('click', fn); };
+        on('btn-dev-save', () => saveDev(false));
+        on('btn-dev-restart', () => saveDev(true));
+    }
+
     async function loadDrain(force) {
         const msg = $('drain-msg');
         if (msg) msg.textContent = '读取中（batterystats 有点大，等几秒）…';
@@ -4049,6 +4187,7 @@
         bindUpstreamGuard();
         bindToken();
         bindUpdate();
+        bindDev();
         bindScreenGestures();
         pollOnce();
     }
@@ -4060,5 +4199,7 @@
         on('btn-power-restore', restorePower);
         on('btn-drain-load', () => loadDrain(false));
         on('btn-drain-force', () => loadDrain(true));
+        on('btn-wake-save', saveWake);
+        on('btn-wake-now', refreshWake);
     }
 })();

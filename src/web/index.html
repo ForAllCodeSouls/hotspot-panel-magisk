@@ -502,6 +502,32 @@
                     <div class="drain-list" id="drain-list"></div>
                     <div class="drain-notes" id="drain-notes"></div>
                 </div>
+
+                <div class="phone-block">
+                    <div class="phone-block-title">后台防冻结 <span class="dim" id="wake-state">—</span></div>
+                    <div class="dim" style="margin-bottom:8px">
+                        息屏后系统会让内核 suspend，所有定时器停表——采集、整点报时、定时开关热点、上游探测都会一起停摆。
+                        持有 partial wakelock 只挡 suspend，不点亮屏幕；代价是待机功耗略升。
+                    </div>
+                    <label class="check-row"><input type="checkbox" id="wake-enabled"><span>息屏时保持后台运行</span></label>
+                    <div class="row">
+                        <div class="field"><label>什么时候持锁</label>
+                            <select id="wake-mode">
+                                <option value="hotspot">热点开着就持有（默认）</option>
+                                <option value="clients">有设备在线才持有（最省电）</option>
+                                <option value="always">一直持有（定时任务最准）</option>
+                            </select>
+                        </div>
+                        <div class="field"><label>保命电量（%）</label><input id="wake-min" type="number" min="0" max="60"></div>
+                    </div>
+                    <label class="check-row"><input type="checkbox" id="wake-guard"><span>进程被杀时由看门狗自动解锁（防残留耗电）</span></label>
+                    <div class="row">
+                        <button class="btn" id="btn-wake-save">保存并立即生效</button>
+                        <button class="btn btn-ghost" id="btn-wake-now">立即重算</button>
+                    </div>
+                    <div class="dim" id="wake-note">—</div>
+                    <div class="dim" id="wake-freeze">—</div>
+                </div>
             </div>
         </article>
 
@@ -906,6 +932,28 @@
             </div>
             <div class="caps" id="caps-list"></div>
             <div class="cap-notes" id="cap-notes"></div>
+        </article>
+
+        <article data-tab="system" class="card span-6" id="dev-card">
+            <div class="card-head">
+                <div class="card-title">开发者与调试</div>
+                <span class="card-note" id="dev-note">—</span>
+            </div>
+            <div class="dim" style="margin-bottom:8px">
+                无线调试常开时，同一局域网里知道口令的人都能 adb 进来；这是为了折腾方便，别在外网环境里开着。
+            </div>
+            <label class="check-row"><input type="checkbox" id="dev-enabled"><span>面板启动后自动维持这些开关（重启/开机仍然有效）</span></label>
+            <label class="check-row"><input type="checkbox" id="dev-developer"><span>开发者选项</span></label>
+            <label class="check-row"><input type="checkbox" id="dev-usb"><span>USB 调试</span></label>
+            <label class="check-row"><input type="checkbox" id="dev-wifi"><span>无线调试（adb over WiFi）</span></label>
+            <div class="row">
+                <div class="field"><label>ADB TCP 端口</label><input id="dev-port" type="number" min="0" max="65535"></div>
+                <button class="btn" id="btn-dev-save">保存并应用</button>
+            </div>
+            <div class="row">
+                <button class="btn btn-ghost" id="btn-dev-restart">改端口并重启 adbd（connection 会断几秒）</button>
+            </div>
+            <div class="dim" id="dev-state">—</div>
         </article>
 
     </div>

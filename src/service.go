@@ -49,6 +49,11 @@ type Service struct {
 	screen *ScreenHub
 	scene  *SceneHub
 	power  *PowerHub
+	// wake 是后台防冻结（partial wakelock）。手机息屏进 suspend 后，
+	// 没有它的话采集/报时/定时任务会整段停摆。
+	wake *WakeLockHub
+	// dev 是开发者选项 / USB 调试 / 无线调试 的开关
+	dev *DevHub
 	// hsActive 记住最近一次"开关热点"的结果，场景引擎靠它判断当前状态
 	hsMu     sync.Mutex
 	hsActive bool
@@ -107,6 +112,11 @@ func NewService(cfg *Config, mock bool) *Service {
 		s.col = NewCollector()
 	}
 	s.phone = NewPhoneHub(mock)
+	if !mock {
+		s.phone.SetCacheDir(cfg.PathDir())
+	}
+	s.wake = NewWakeLockHub(cfg.PathDir(), mock)
+	s.dev = NewDevHub(mock)
 	s.chime = NewChimeHub(cfg, cfg.PathDir(), mock)
 	s.screen = NewScreenHub(cfg.PathDir(), mock)
 	s.scene = NewSceneHub(cfg, s, mock)
@@ -114,7 +124,18 @@ func NewService(cfg *Config, mock bool) *Service {
 	s.traffic = NewTrafficStore(cfg.PathDir())
 	s.events = NewEventLog(cfg.PathDir())
 	s.phoneHist = NewPhoneHist(cfg.PathDir())
+	// 起手就先按配置判一次：热点本来就开着的话，不用等第一轮 15 秒的
+	// 场景 tick，进程一起来就把锁拿住，避免开机后那十几秒被冻。
+	s.applyWake(cfg)
 	go s.qosWorker()
+	// 开机/启动后 15 秒把开发者调试开关按配置"维持"一次：
+	// 太早的话设置服务可能还没就绪，settings put 会偶发失败。
+	if !mock {
+		go func() {
+			time.Sleep(15 * time.Second)
+			s.dev.Ensure(s.cfg)
+		}()
+	}
 	go s.phoneLoop()
 	go s.chimeLoop()
 	go s.sceneLoop()
@@ -322,6 +343,8 @@ func (s *Service) baseState(now time.Time) map[string]any {
 		"auto_stop_in_s": stopLeft,
 		"router":         s.cfg.RouterCopy(),
 		"upstream":       s.UpstreamStatus(),
+		"wake":           s.WakePayload(),
+		"dev":            s.DevPayload(),
 		"backend": map[string]any{
 			"name":     "hotspotd",
 			"version":  Version,
@@ -1177,6 +1200,11 @@ func (s *Service) phoneLoop() {
 	for range ticker.C {
 		s.phone.Tick(s.cfg)
 		s.samplePhone()
+		// 5 秒一次心跳，比场景循环的 15 秒更细：一旦系统把进程冻住，
+		// 这里的心跳间隔会立刻暴露，面板上的"冻结次数/最长停摆"就是它。
+		if s.wake != nil {
+			s.wake.Beat(time.Now())
+		}
 	}
 }
 
@@ -1219,13 +1247,21 @@ func (s *Service) sceneLoop() {
 	defer ticker.Stop()
 	for t := range ticker.C {
 		s.scene.Tick(t)
+		b := PhoneBattery{}
+		if s.phone != nil {
+			b = s.phone.LastBattery()
+		}
+		clients := 0
+		if s.col != nil {
+			clients = len(s.currentClients())
+		}
 		if s.power != nil && s.phone != nil {
-			b := s.phone.LastBattery()
-			has := false
-			if s.col != nil {
-				has = len(s.currentClients()) > 0
-			}
-			s.power.Tick(b, has)
+			s.power.Tick(b, clients > 0)
+		}
+		// 后台防冻结：热点开着（且有设备在线，视配置）时挡住 suspend，
+		// 否则息屏后这里的定时规则、报时、上游探测会整段停摆。
+		if s.wake != nil {
+			s.wake.Tick(s.cfg, s.HotspotActive(), clients, b.Level, t)
 		}
 		s.checkUpstream(t)
 	}

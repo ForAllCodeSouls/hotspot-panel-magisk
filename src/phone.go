@@ -1,7 +1,10 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -1462,11 +1465,73 @@ type PhoneHub struct {
 	apnCache []APN
 	apnErr   string
 	apnAt    time.Time
+	// apnFile 是 APN 列表的落盘副本。冷启动那一屏必然撞上"缓存空、要读
+	// dumpsys"，真机上实测要 10 秒，下拉框只能是"读取中"；有盘上副本就先
+	// 拿它顶着，后台再悄悄读一次真的。
+	apnFile    string
+	apnLoading bool
 }
 
 func NewPhoneHub(mock bool) *PhoneHub {
 	h := &PhoneHub{mock: mock, alerts: newAlerter(), mockAPN: 1}
 	return h
+}
+
+// SetCacheDir 指定 APN 落盘缓存的位置（只有真机模式用）。
+func (h *PhoneHub) SetCacheDir(dir string) {
+	if h.mock || dir == "" {
+		return
+	}
+	h.apnMu.Lock()
+	h.apnFile = filepath.Join(dir, "apn_cache.json")
+	h.apnMu.Unlock()
+	h.loadAPNDisk()
+}
+
+type apnDiskFile struct {
+	At   int64 `json:"at"`
+	List []APN `json:"list"`
+}
+
+func (h *PhoneHub) loadAPNDisk() {
+	h.apnMu.Lock()
+	path := h.apnFile
+	h.apnMu.Unlock()
+	if path == "" {
+		return
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var f apnDiskFile
+	if json.Unmarshal(data, &f) != nil || len(f.List) == 0 {
+		return
+	}
+	h.apnMu.Lock()
+	// 只要内存里还没有更新鲜的数据就用盘上的
+	if h.apnCache == nil {
+		h.apnCache = f.List
+		h.apnAt = time.Unix(f.At, 0)
+	}
+	h.apnMu.Unlock()
+}
+
+func (h *PhoneHub) saveAPNDisk(list []APN) {
+	h.apnMu.Lock()
+	path := h.apnFile
+	h.apnMu.Unlock()
+	if path == "" || list == nil {
+		return
+	}
+	data, err := json.Marshal(apnDiskFile{At: time.Now().Unix(), List: list})
+	if err != nil {
+		return
+	}
+	tmp := path + ".tmp"
+	if os.WriteFile(tmp, data, 0o600) == nil {
+		_ = os.Rename(tmp, path)
+	}
 }
 
 // Snapshot 带 3 秒缓存，避免每次 /api/state 都拉 dumpsys。
@@ -2102,9 +2167,16 @@ func (h *PhoneHub) ListAPN() ([]APN, string) {
 	}
 	// 缓存版：/api/phone 这种高频接口走这里，30 秒内直接给上次的列表。
 	h.apnMu.Lock()
-	if h.apnCache != nil && time.Since(h.apnAt) < apnCacheTTL {
-		list, errText := h.apnCache, h.apnErr
+	if h.apnCache != nil {
+		list, errText, age := h.apnCache, h.apnErr, time.Since(h.apnAt)
+		if age < apnCacheTTL {
+			h.apnMu.Unlock()
+			return list, errText
+		}
+		// 过期了也先给旧的：真机冷启动读一次要 10 秒，让面板干等 10 秒
+		// 比给一份 30 秒前的列表糟糕得多。后台补读，读到了下次自然就新了。
 		h.apnMu.Unlock()
+		h.refreshAPNAsync()
 		return list, errText
 	}
 	h.apnMu.Unlock()
@@ -2114,8 +2186,33 @@ func (h *PhoneHub) ListAPN() ([]APN, string) {
 		h.apnMu.Lock()
 		h.apnCache, h.apnErr, h.apnAt = list, errText, time.Now()
 		h.apnMu.Unlock()
+		h.saveAPNDisk(list)
 	}
 	return list, errText
+}
+
+// refreshAPNAsync 后台补读一次 APN，读到就更新内存和盘上副本。
+// 同一时刻只允许一个在读，否则面板连着刷几屏会拉起一串 dumpsys。
+func (h *PhoneHub) refreshAPNAsync() {
+	h.apnMu.Lock()
+	if h.apnLoading {
+		h.apnMu.Unlock()
+		return
+	}
+	h.apnLoading = true
+	h.apnMu.Unlock()
+	go func() {
+		list, errText := listAPNs()
+		h.apnMu.Lock()
+		h.apnLoading = false
+		if list != nil {
+			h.apnCache, h.apnErr, h.apnAt = list, errText, time.Now()
+		}
+		h.apnMu.Unlock()
+		if list != nil {
+			h.saveAPNDisk(list)
+		}
+	}()
 }
 
 // invalidateAPN 让下次读走真机（切换、还原、删除之后必须调）。

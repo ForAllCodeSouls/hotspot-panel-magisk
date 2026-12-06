@@ -85,6 +85,8 @@ type Config struct {
 	Chime         ChimeConfig          `json:"chime"`
 	Scene         SceneConfig          `json:"scene"`
 	Power         PowerConfig          `json:"power"`
+	Wake          WakeLockCfg          `json:"wake_lock"`
+	Dev           DevCfg               `json:"dev"`
 	APNOriginal   *APNBackup           `json:"apn_original,omitempty"`
 	Version       string               `json:"version"`
 
@@ -156,6 +158,8 @@ func newDefaultConfig(path string) *Config {
 		Chime:    ChimeConfig{Enabled: true, OnHour: true, OnHalf: false, QuietFrom: 23, QuietTo: 7, SpeakTime: true, Tick: true, BoostVolume: true},
 		Scene:    SceneConfig{Boot: BootRule{Enabled: true, DelaySec: 25}, ManualHoldMin: 15, SpeakOn: true, SpeakOff: true, Geo: GeoFence{RadiusM: 50, HysteresisM: 30, Mode: geoHome, MaxAgeMin: 10, AutoEnable: true}, WiFi: WiFiTrigger{Mode: modeOn}},
 		Power:    PowerConfig{Enabled: false, Profile: profileBalanced, AutoSaverBelow: 20, AutoRestoreAbove: 30, TempLimitC: 42, KeepForClients: true},
+		Wake:     WakeLockCfg{Enabled: true, Mode: wakeModeHotspot, Guard: true, MinLevel: 10},
+		Dev:      DevCfg{Enabled: true, Developer: true, USB: true, Wireless: true, Port: devDefaultPort},
 		Version:  Version,
 		path:     path,
 	}
@@ -248,6 +252,20 @@ func LoadConfig(path string) *Config {
 		c.SmartCharge = fixed
 	} else {
 		c.SmartCharge.Enabled = false
+	}
+	// 老配置没有 wake_lock 段，读出来 Mode 是空串；补成默认（默认开）。
+	// 这是唯一一处"升级即改变行为"的默认，但用户要的就是它：不加锁后台会被冻。
+	if c.Wake.Mode == "" && !c.Wake.Enabled {
+		c.Wake = WakeLockCfg{Enabled: true, Mode: wakeModeHotspot, Guard: true, MinLevel: 10}
+	} else {
+		c.Wake = normalizeWakeCfg(c.Wake)
+	}
+	// 老配置没有 dev 段，Port 是 0；补成"默认全开"——用户要的就是开箱可用
+	// 的调试通道，不然每次刷完机还得先去设置里手点。
+	if c.Dev.Port == 0 {
+		c.Dev = DevCfg{Enabled: true, Developer: true, USB: true, Wireless: true, Port: devDefaultPort}
+	} else {
+		c.Dev = normalizeDevCfg(c.Dev)
 	}
 	c.Notify = normalizeNotifyChannels(c.Notify)
 	c.Router.ACLMode = normalizeACLMode(c.Router.ACLMode)
@@ -591,6 +609,36 @@ func (c *Config) SetPower(p PowerConfig) {
 func (c *Config) SetPowerProfile(profile string) error {
 	c.mu.Lock()
 	c.Power.Profile = profile
+	c.mu.Unlock()
+	return c.Save()
+}
+
+// WakeCopy 返回后台防冻结（partial wakelock）配置。
+func (c *Config) WakeCopy() WakeLockCfg {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.Wake
+}
+
+// SetWake 保存后台防冻结配置并落盘。
+func (c *Config) SetWake(w WakeLockCfg) error {
+	c.mu.Lock()
+	c.Wake = normalizeWakeCfg(w)
+	c.mu.Unlock()
+	return c.Save()
+}
+
+// DevCopy 返回开发者/调试开关配置。
+func (c *Config) DevCopy() DevCfg {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.Dev
+}
+
+// SetDev 保存开发者/调试开关配置并落盘。
+func (c *Config) SetDev(d DevCfg) error {
+	c.mu.Lock()
+	c.Dev = normalizeDevCfg(d)
 	c.mu.Unlock()
 	return c.Save()
 }

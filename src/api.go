@@ -123,6 +123,8 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("/api/scene/run", a.auth(a.handleSceneRun))
 	mux.HandleFunc("/api/power", a.auth(a.handlePower))
 	mux.HandleFunc("/api/power/profile", a.auth(a.handlePowerProfile))
+	mux.HandleFunc("/api/power/wake", a.auth(a.handleWakeLock))
+	mux.HandleFunc("/api/dev", a.auth(a.handleDev))
 	mux.HandleFunc("/api/power/restore", a.auth(a.handlePowerRestore))
 	mux.HandleFunc("/api/power/drain", a.auth(a.handlePowerDrain))
 	mux.HandleFunc("/api/sound", a.auth(a.handleSound))
@@ -813,6 +815,8 @@ var configMutableKeys = map[string]bool{
 	"chime":              true,
 	"scene":              true,
 	"power":              true,
+	"wake_lock":          true,
+	"dev":                true,
 	"upstream":           true,
 	"update":             true,
 	"api_token":          true,
@@ -1985,4 +1989,121 @@ func (a *API) handlePowerDrain(w http.ResponseWriter, r *http.Request) {
 			"notes":       rep.Notes,
 		},
 	})
+}
+
+// handleWakeLock 后台防冻结（partial wakelock）：GET 看状态，POST 改配置。
+func (a *API) handleWakeLock(w http.ResponseWriter, r *http.Request) {
+	if a.svc.wake == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "wakelock 模块还没就绪"})
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "wake": a.svc.WakePayload()})
+	case http.MethodPost:
+		var body struct {
+			Enabled  *bool   `json:"enabled"`
+			Mode     *string `json:"mode"`
+			Guard    *bool   `json:"guard"`
+			MinLevel *int    `json:"min_level"`
+		}
+		if err := decodeBody(r, &body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体不是合法 JSON"})
+			return
+		}
+		cur := a.svc.cfg.WakeCopy()
+		if body.Enabled != nil {
+			cur.Enabled = *body.Enabled
+		}
+		if body.Mode != nil {
+			m := strings.ToLower(strings.TrimSpace(*body.Mode))
+			if m != wakeModeHotspot && m != wakeModeClients && m != wakeModeAlways {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "模式只能是 hotspot / clients / always"})
+				return
+			}
+			cur.Mode = m
+		}
+		if body.Guard != nil {
+			cur.Guard = *body.Guard
+		}
+		if body.MinLevel != nil {
+			if *body.MinLevel < 0 || *body.MinLevel > 60 {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "保命电量应在 0~60（0 表示不限）"})
+				return
+			}
+			cur.MinLevel = *body.MinLevel
+		}
+		if err := a.svc.cfg.SetWake(cur); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "保存失败：" + err.Error()})
+			return
+		}
+		st := a.svc.applyWake(a.svc.cfg)
+		a.svc.invalidateSnapshot()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":     true,
+			"output": "已保存并立即生效",
+			"wake":   a.svc.WakePayload(),
+			"status": st,
+		})
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 GET / POST"})
+	}
+}
+
+// handleDev 开发者选项 / USB 调试 / 无线调试：GET 看系统实际值，POST 改开关。
+func (a *API) handleDev(w http.ResponseWriter, r *http.Request) {
+	if a.svc.dev == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "调试开关模块还没就绪"})
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "dev": a.svc.DevPayload()})
+	case http.MethodPost:
+		var body struct {
+			Enabled   *bool `json:"enabled"`
+			Developer *bool `json:"developer"`
+			USB       *bool `json:"usb"`
+			WiFi      *bool `json:"wifi"`
+			Port      *int  `json:"port"`
+			Restart   bool  `json:"restart"`
+		}
+		if err := decodeBody(r, &body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体不是合法 JSON"})
+			return
+		}
+		cur := a.svc.cfg.DevCopy()
+		if body.Enabled != nil {
+			cur.Enabled = *body.Enabled
+		}
+		if body.Developer != nil {
+			cur.Developer = *body.Developer
+		}
+		if body.USB != nil {
+			cur.USB = *body.USB
+		}
+		if body.WiFi != nil {
+			cur.Wireless = *body.WiFi
+		}
+		if body.Port != nil {
+			if *body.Port < 0 || *body.Port > 65535 {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "端口应在 0~65535（0 表示不接管）"})
+				return
+			}
+			cur.Port = *body.Port
+		}
+		if err := a.svc.cfg.SetDev(cur); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "保存失败：" + err.Error()})
+			return
+		}
+		output, _ := a.svc.dev.Apply(normalizeDevCfg(cur), body.Restart)
+		a.svc.invalidateSnapshot()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":     true,
+			"output": output,
+			"dev":    a.svc.DevPayload(),
+		})
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 GET / POST"})
+	}
 }

@@ -460,6 +460,42 @@ check "耗电条目带占比" "$(curl -s -b "$COOKIE" "$BASE/api/power/drain" | 
 check "强制刷新可用" "$(code 200 -b "$COOKIE" "$BASE/api/power/drain?force=1")" "200"
 
 echo
+echo "[后台防冻结 wakelock]"
+WK() { curl -s -b "$COOKIE" "$BASE/api/power/wake"; }
+check "状态接口可用" "$(code 200 -b "$COOKIE" "$BASE/api/power/wake")" "200"
+check "mock 下 lock 节点可用" "$(WK | jget 'd["wake"]["available"]')" "True"
+check "默认模式是热点开着就持有" "$(WK | jget 'd["wake"]["config"]["mode"]')" "hotspot"
+check "热点开着时已持锁" "$(WK | jget 'd["wake"]["held"]')" "True"
+check "持锁原因说得清" "$(WK | jget 'len(d["wake"]["reason"]) > 0')" "True"
+check "状态里有心跳年龄" "$(WK | jget 'd["wake"]["beat_age_s"] >= 0')" "True"
+check "非法模式被拒" "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"mode":"turbo"}' "$BASE/api/power/wake")" "400"
+check "保命线越界被拒" "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"min_level":99}' "$BASE/api/power/wake")" "400"
+check "改成常驻模式" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"mode":"always"}' "$BASE/api/power/wake")" "200"
+check "常驻模式落盘" "$(WK | jget 'd["wake"]["config"]["mode"]')" "always"
+check "关掉后立即放锁" "$(curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"enabled":false}' "$BASE/api/power/wake" | jget 'd["wake"]["held"]')" "False"
+check "关掉后原因写明" "$(WK | jget 'len(d["wake"]["reason"]) > 0')" "True"
+check "再开回来立即持锁" "$(curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"enabled":true,"mode":"hotspot","min_level":10}' "$BASE/api/power/wake" | jget 'd["wake"]["held"]')" "True"
+check "总览里也带 wake 段" "$(curl -s -b "$COOKIE" "$BASE/api/state" | jget 'd["wake"]["ok"]')" "True"
+check "导出配置含 wake_lock" "$(curl -s -b "$COOKIE" "$BASE/api/config/export" | jget 'd["wake_lock"]["mode"]')" "hotspot"
+
+echo
+echo "[开发者与调试开关]"
+DV() { curl -s -b "$COOKIE" "$BASE/api/dev"; }
+check "调试状态接口可用" "$(code 200 -b "$COOKIE" "$BASE/api/dev")" "200"
+check "默认开发者选项是开的" "$(DV | jget 'd["dev"]["config"]["developer"]')" "True"
+check "默认 USB 调试是开的" "$(DV | jget 'd["dev"]["config"]["usb"]')" "True"
+check "默认无线调试是开的" "$(DV | jget 'd["dev"]["config"]["wifi"]')" "True"
+check "默认自动维持开着" "$(DV | jget 'd["dev"]["config"]["enabled"]')" "True"
+check "默认端口 5555" "$(DV | jget 'd["dev"]["config"]["port"]')" "5555"
+check "系统实际值也带上了" "$(DV | jget 'd["dev"]["developer"]')" "True"
+check "端口越界被拒" "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"port":70000}' "$BASE/api/dev")" "400"
+check "关掉 USB 调试" "$(curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"usb":false}' "$BASE/api/dev" | jget 'd["dev"]["usb"]')" "False"
+check "关掉后配置记住" "$(DV | jget 'd["dev"]["config"]["usb"]')" "False"
+check "再开回来" "$(curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"usb":true,"developer":true,"wifi":true,"port":5555}' "$BASE/api/dev" | jget 'd["dev"]["usb"]')" "True"
+check "总览里也带 dev 段" "$(curl -s -b "$COOKIE" "$BASE/api/state" | jget 'd["dev"]["ok"]')" "True"
+check "导出配置含 dev" "$(curl -s -b "$COOKIE" "$BASE/api/config/export" | jget 'd["dev"]["port"]')" "5555"
+
+echo
 echo "[流量历史]"
 check "历史接口可用" "$(code 200 -b "$COOKIE" "$BASE/api/router/history")" "200"
 check "历史返回点数组" "$(curl -s -b "$COOKIE" "$BASE/api/router/history" | jget 'type(d["points"]).__name__')" "list"
