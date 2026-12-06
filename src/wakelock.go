@@ -208,6 +208,11 @@ func (h *WakeLockHub) Acquire(reason string, guard bool) {
 		if reason != "" {
 			h.reason = reason
 		}
+		// 已经持锁时补开守护：面板上把「进程被杀自动解锁」打开、或从关掉守护
+		// 的状态切回来时走这里，否则要等到下一次重新拿锁才会拉起看门狗。
+		if guard && !h.watchdog {
+			h.startWatchdogLocked()
+		}
 		return
 	}
 	if err := writeSuspendNode(wakeSysLock, wakeLockName); err != nil {
@@ -336,24 +341,71 @@ func (h *WakeLockHub) startWatchdogLocked() {
 	if h.dir == "" || h.mock {
 		return
 	}
-	if h.watchdogPID > 0 && processAlive(h.watchdogPID) {
-		h.watchdog = true
-		return
-	}
 	pid := os.Getpid()
 	owner := h.ownerPath()
-	_ = os.WriteFile(owner, []byte(strconv.Itoa(pid)), 0o600)
+	// 复用已在跑的看门狗。
+	//
+	// 早先只在内存里记一个 watchdog 标志、never 记 PID，于是每次「放锁→再持锁」
+	// 都会多拉一个 sh 循环；真机上跑了两小时就攒了三个。改成让脚本把自己的
+	// PID 写进 wake.pid，靠「PID 活着 + owner 仍指向本进程」判断能不能复用。
+	if wp := readPIDFile(h.pidPath()); wp > 0 && processAlive(wp) && readTextFile(owner) == strconv.Itoa(pid) {
+		h.watchdogPID, h.watchdog = wp, true
+		return
+	}
+	if err := os.WriteFile(owner, []byte(strconv.Itoa(pid)), 0o600); err != nil {
+		h.errText = "看门狗写不了 owner 文件：" + err.Error()
+		return
+	}
+	_ = os.Remove(h.pidPath())
+	logPath := filepath.Join(h.dir, "wakelock.log")
 	script := fmt.Sprintf(
-		`while kill -0 %d 2>/dev/null; do sleep 20; done; `+
+		`echo $$ > %s; while kill -0 %d 2>/dev/null; do sleep 20; done; `+
 			`if [ "$(cat %s 2>/dev/null)" = "%d" ]; then echo %s > %s; rm -f %s; echo "%s" >> %s; fi`,
-		pid, owner, pid, wakeLockName, wakeSysUnlock, owner,
-		time.Now().Format("2006-01-02 15:04:05"), filepath.Join(h.dir, "wakelock.log"))
+		h.pidPath(), pid, owner, pid, wakeLockName, wakeSysUnlock, owner,
+		time.Now().Format("2006-01-02 15:04:05"), logPath)
 	// setsid 让它脱离当前会话：面板重启（pkill）时不会把看门狗一起带走。
 	out := runCmd(fmt.Sprintf("setsid sh -c %s >/dev/null 2>&1 &", shellQuote(script)), 3*time.Second)
 	if out.TimedOut {
 		h.errText = "看门狗启动超时（锁仍然有效，只是进程被杀后可能残留）"
 	}
+	// 等脚本把 $$ 落到 wake.pid，最多 1.5 秒。
+	for i := 0; i < 15; i++ {
+		if wp := readPIDFile(h.pidPath()); wp > 0 {
+			h.watchdogPID = wp
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 	h.watchdog = true
+}
+
+func (h *WakeLockHub) pidPath() string {
+	if h.dir == "" {
+		return ""
+	}
+	return filepath.Join(h.dir, "wake.pid")
+}
+
+func readPIDFile(path string) int {
+	if path == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(readTextFile(path)))
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
+func readTextFile(path string) string {
+	if path == "" {
+		return ""
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
 }
 
 func processAlive(pid int) bool {
