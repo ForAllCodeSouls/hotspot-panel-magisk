@@ -119,19 +119,47 @@ func NewWakeLockHub(dir string, mock bool) *WakeLockHub {
 		h.available = true
 		return h
 	}
-	// 启动先解锁：上一次进程可能被 kill -9，锁没来得及释放，
-	// 不清掉的话手机会一直保持唤醒，一夜过去电量见底。
-	if err := writeSuspendNode(wakeSysUnlock, wakeLockName); err != nil {
+	// 能不能用，只看这个节点在不在、读不读得到。
+	// 早先的写法是「写一次 wake_unlock，写成功才算支持」，真机上直接误判成不支持：
+	// 这颗内核对 wake_unlock 写一个当前并没被持有的名字会返回 EINVAL
+	// （实测：`echo nosuch > /sys/power/wake_unlock` → Invalid argument，
+	//  而 `echo hotspotd >` 在 hotspotd 真的持锁时返回 0），
+	// 于是「启动先无条件解锁」这一步在正常重启时必然失败。
+	if _, err := os.ReadFile(wakeSysLock); err != nil {
 		h.available = false
-		h.errText = "系统不支持 wakelock 节点：" + err.Error()
-	} else {
-		h.available = true
+		h.errText = "读不到 " + wakeSysLock + "：" + err.Error()
+		return h
+	}
+	h.available = true
+	// 上一次进程可能被 kill -9，锁没来得及释放，不清掉手机会一直睡不着。
+	// 必须先确认节点里真有我们的名字，再去解。
+	if wakeNodeHolds(wakeLockName) {
+		if err := writeSuspendNode(wakeSysUnlock, wakeLockName); err != nil {
+			h.errText = "清理残留锁失败：" + err.Error()
+		}
 	}
 	return h
 }
 
+// wakeNodeHolds 读 /sys/power/wake_lock，判断某个名字当前是否真的被持有。
+// 内核返回的是空格分隔的锁名列表。
+func wakeNodeHolds(name string) bool {
+	b, err := os.ReadFile(wakeSysLock)
+	if err != nil {
+		return false
+	}
+	for _, f := range strings.Fields(string(b)) {
+		if f == name {
+			return true
+		}
+	}
+	return false
+}
+
 func writeSuspendNode(path, name string) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
+	// 这两个节点是追加式写的：写一次多一条，不是覆盖。
+	// 所以用 O_APPEND，别带 O_TRUNC（sysfs 上的截断没意义，个别内核还会因此报 EINVAL）。
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
 	if err != nil {
 		return err
 	}
@@ -186,6 +214,12 @@ func (h *WakeLockHub) Acquire(reason string, guard bool) {
 		h.errText = err.Error()
 		return
 	}
+	// 回读校验：写返回成功不等于真的生效（比如 SELinux 悄悄拦掉、或内核限流），
+	// 节点里没出现名字就当没拿到锁，面板上能立刻看出来。
+	if !wakeNodeHolds(wakeLockName) {
+		h.errText = "写入 wake_lock 后回读不到 " + wakeLockName
+		return
+	}
 	h.errText = ""
 	h.held, h.since, h.reason = true, time.Now(), reason
 	if guard {
@@ -205,10 +239,19 @@ func (h *WakeLockHub) Release(reason string) {
 		return
 	}
 	if !h.held {
+		// 状态和内核可能对不上（刚重启、或别处动过节点），真有残留就顺手清掉。
+		if wakeNodeHolds(wakeLockName) {
+			_ = writeSuspendNode(wakeSysUnlock, wakeLockName)
+		}
 		return
 	}
 	if err := writeSuspendNode(wakeSysUnlock, wakeLockName); err != nil {
-		h.errText = err.Error()
+		// 对没被持有的名字解锁，这颗内核会返回 EINVAL，属于“本来就没锁”，不算错误。
+		if wakeNodeHolds(wakeLockName) {
+			h.errText = err.Error()
+		} else {
+			h.errText = ""
+		}
 	}
 	h.held, h.watchdog = false, false
 	h.watchdogPID = 0
