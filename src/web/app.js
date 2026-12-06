@@ -3705,13 +3705,20 @@
         });
         if (segStart !== null) ctx.fillRect(x(segStart), pad, Math.max(1, x(lastT) - x(segStart)), cssH - 2 * pad);
 
+        // 采集断档（手机息屏后系统会冻结后台进程）超过 2.5 分钟就断开，
+        // 别用一条直线把 8 分钟的空洞连起来骗人
+        const GAP = 150;
+        let gaps = 0;
+        pts.forEach((p, i) => { if (i && p.t - pts[i - 1].t > GAP) gaps++; });
+
         // 电量线
         ctx.strokeStyle = '#4cd964';
         ctx.lineWidth = 2;
         ctx.beginPath();
         pts.forEach((p, i) => {
             const px = x(p.t), py = yPct(p.level);
-            i ? ctx.lineTo(px, py) : ctx.moveTo(px, py);
+            if (!i || p.t - pts[i - 1].t > GAP) ctx.moveTo(px, py);
+            else ctx.lineTo(px, py);
         });
         ctx.stroke();
 
@@ -3722,7 +3729,8 @@
         pts.forEach((p, i) => {
             const v = Math.max(20, Math.min(50, p.temp));
             const py = cssH - pad - ((v - 20) / 30) * (cssH - 2 * pad);
-            i ? ctx.lineTo(x(p.t), py) : ctx.moveTo(x(p.t), py);
+            if (!i || p.t - pts[i - 1].t > GAP) ctx.moveTo(x(p.t), py);
+            else ctx.lineTo(x(p.t), py);
         });
         ctx.stroke();
 
@@ -3731,12 +3739,15 @@
         ctx.lineWidth = 1.4;
         ctx.beginPath();
         let started = false;
+        let prevRsrp = null;
         pts.forEach((p) => {
-            if (!p.rsrp || p.rsrp > 0) { started = false; return; }
+            if (!p.rsrp || p.rsrp > 0) { started = false; prevRsrp = null; return; }
             const v = Math.max(0, Math.min(100, ((p.rsrp + 140) / 100) * 100));
             const py = yPct(v);
-            if (!started) { ctx.moveTo(x(p.t), py); started = true; }
+            const brk = prevRsrp !== null && p.t - prevRsrp > GAP;
+            if (!started || brk) { ctx.moveTo(x(p.t), py); started = true; }
             else ctx.lineTo(x(p.t), py);
+            prevRsrp = p.t;
         });
         ctx.stroke();
 
@@ -3781,7 +3792,9 @@
         }
 
         const minLv = d.min_level, maxT = d.max_temp;
-        $('phone-chart-note').textContent = `最低 ${minLv}% · 最高 ${maxT ? maxT.toFixed(1) : '—'}℃ · ${pts.length} 点`;
+        let note = `最低 ${minLv}% · 最高 ${maxT ? maxT.toFixed(1) : '—'}℃ · ${pts.length} 点`;
+        if (gaps) note += ` · 断档 ${gaps} 处（息屏时进程被冻结）`;
+        $('phone-chart-note').textContent = note;
     }
 
     function bindPhoneHistory() {

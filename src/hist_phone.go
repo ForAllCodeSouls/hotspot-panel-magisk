@@ -143,12 +143,10 @@ func (h *PhoneHub) CachedSignal() int {
 	if data == nil {
 		return 0
 	}
-	sig, ok := data["signal"].(map[string]any)
-	if !ok {
-		return 0
-	}
-	if v, ok := sig["rsrp"].(int); ok {
-		return v
+	// 这里存的是 Signal 结构体，不是 map——早先按 map[string]any 断言，
+	// 永远失败返回 0，曲线里的"信号"一整条贴在底线上。
+	if sig, ok := data["signal"].(Signal); ok && sig.OK {
+		return sig.Rsrp
 	}
 	return 0
 }

@@ -28,6 +28,9 @@ func (a *API) handlePhoneHistory(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "minutes": minutes, "points": []PhonePoint{}})
 		return
 	}
+	// 打开面板时补采一个点：手机息屏后系统会把后台进程冻住，
+	// 采集循环可能几分钟不动，光靠 5 秒 ticker 曲线会缺一整段。
+	a.svc.samplePhone()
 	writeJSON(w, http.StatusOK, a.svc.phoneHist.History(minutes))
 }
 
