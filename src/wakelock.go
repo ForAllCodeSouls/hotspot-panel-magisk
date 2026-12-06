@@ -291,6 +291,10 @@ func (h *WakeLockHub) Tick(cfg *Config, hotspotOn bool, clients, level int, now 
 	default:
 		if hotspotOn {
 			want, reason = true, "热点开着"
+		} else if at, name, ok := ruleFlipSoon(now, cfg.SceneCopy(), 10*time.Minute); ok {
+			// 热点关着，但马上就有定时规则要动作。
+			// 不撑住的话内核一进 suspend，定时器全停，早上该开热点的那一下永远不会发生。
+			want, reason = true, fmt.Sprintf("定时规则「%s」%s 要触发，先撑着别睡", name, at.Format("15:04"))
 		} else {
 			reason = "热点关着"
 		}
@@ -489,4 +493,44 @@ func (s *Service) WakePayload() map[string]any {
 			"min_level": w.MinLevel,
 		},
 	}
+}
+
+// ruleFlipSoon 找出「多久之后会有某条定时规则的状态发生变化」。
+//
+// 只在热点关着的时候问一次：这时候唯一还值得挡 suspend 的理由，就是再过几分钟
+// 有条定时规则要把热点开回来。热点开着时不需要它。
+func ruleFlipSoon(now time.Time, sc SceneConfig, within time.Duration) (time.Time, string, bool) {
+	if within <= 0 {
+		return time.Time{}, "", false
+	}
+	steps := int(within / time.Minute)
+	if steps <= 0 {
+		steps = 1
+	}
+	var best time.Time
+	bestName := ""
+	for _, r := range sc.Schedules {
+		if !r.isEnabled() {
+			continue
+		}
+		cur := ruleActive(r, now)
+		for i := 1; i <= steps; i++ {
+			t := now.Add(time.Duration(i) * time.Minute)
+			if ruleActive(r, t) == cur {
+				continue
+			}
+			if best.IsZero() || t.Before(best) {
+				best = t
+				bestName = r.Name
+				if bestName == "" {
+					bestName = r.From + "–" + r.To
+				}
+			}
+			break
+		}
+	}
+	if best.IsZero() {
+		return time.Time{}, "", false
+	}
+	return best, bestName, true
 }
