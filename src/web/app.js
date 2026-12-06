@@ -194,6 +194,12 @@
         return Array.from(document.querySelectorAll('#app-view [data-tab]:not(.tab)'));
     }
 
+    // 这两个状态必须在 setTab 之前初始化：setTab 在 boot() 里就会被调用，
+    // 而 boot() 的调用点在文件靠前的位置，声明放在后面会撞上 TDZ
+    // （Cannot access 'phoneChart' before initialization），整个面板白屏。
+    const phoneChart = { timer: 0, data: null, minutes: 360 };
+    let phoneHistFilled = false;
+
     function setTab(id, opts) {
         const cards = tabCards();
         if (!cards.length) return;
@@ -3626,9 +3632,6 @@
 
     // ---------------------------------------------------------------- 手机状态曲线
 
-    const phoneChart = { timer: 0, data: null, minutes: 360 };
-    let phoneHistFilled = false;
-
     async function loadPhoneHistory(force) {
         try {
             phoneChart.data = await api('/api/phone/history?minutes=' + phoneChart.minutes);
@@ -3736,6 +3739,14 @@
             else ctx.lineTo(x(p.t), py);
         });
         ctx.stroke();
+
+        // 点太少的时候（刚装、刚重启）线画不出来，直接打点，别让人以为坏了
+        if (pts.length < 3) {
+            pts.forEach((p) => {
+                ctx.fillStyle = '#4cd964';
+                ctx.beginPath(); ctx.arc(x(p.t), yPct(p.level), 3, 0, Math.PI * 2); ctx.fill();
+            });
+        }
 
         const minLv = d.min_level, maxT = d.max_temp;
         $('phone-chart-note').textContent = `最低 ${minLv}% · 最高 ${maxT ? maxT.toFixed(1) : '—'}℃ · ${pts.length} 点`;
