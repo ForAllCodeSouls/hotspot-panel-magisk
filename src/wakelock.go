@@ -348,7 +348,12 @@ func (h *WakeLockHub) startWatchdogLocked() {
 	// 早先只在内存里记一个 watchdog 标志、never 记 PID，于是每次「放锁→再持锁」
 	// 都会多拉一个 sh 循环；真机上跑了两小时就攒了三个。改成让脚本把自己的
 	// PID 写进 wake.pid，靠「PID 活着 + owner 仍指向本进程」判断能不能复用。
-	if wp := readPIDFile(h.pidPath()); wp > 0 && processAlive(wp) && readTextFile(owner) == strconv.Itoa(pid) {
+	//
+	// 判据只看 wake.pid 里那个 PID 还活不活，不看 owner：放锁时 owner 会被写成 "0"（上保险），
+	// 如果这时候拿 owner 当判据，就会认不出自己是同一个看门狗、再拉一个，来回抖几次又攒一堆。
+	// 复用的时候把 owner 重新写回本进程 PID，等于重新上膛。
+	if wp := readPIDFile(h.pidPath()); wp > 0 && processAlive(wp) {
+		_ = os.WriteFile(owner, []byte(strconv.Itoa(pid)), 0o600)
 		h.watchdogPID, h.watchdog = wp, true
 		return
 	}
@@ -360,9 +365,9 @@ func (h *WakeLockHub) startWatchdogLocked() {
 	logPath := filepath.Join(h.dir, "wakelock.log")
 	script := fmt.Sprintf(
 		`echo $$ > %s; while kill -0 %d 2>/dev/null; do sleep 20; done; `+
-			`if [ "$(cat %s 2>/dev/null)" = "%d" ]; then echo %s > %s; rm -f %s; echo "%s" >> %s; fi`,
-		h.pidPath(), pid, owner, pid, wakeLockName, wakeSysUnlock, owner,
-		time.Now().Format("2006-01-02 15:04:05"), logPath)
+			`if [ "$(cat %s 2>/dev/null)" = "%d" ]; then echo %s > %s; echo 0 > %s; `+
+			`echo "$(date '+%%Y-%%m-%%d %%H:%%M:%%S') 看门狗解锁：进程 %d 已消失，已清掉残留锁" >> %s; fi`,
+		h.pidPath(), pid, owner, pid, wakeLockName, wakeSysUnlock, owner, pid, logPath)
 	// setsid 让它脱离当前会话：面板重启（pkill）时不会把看门狗一起带走。
 	out := runCmd(fmt.Sprintf("setsid sh -c %s >/dev/null 2>&1 &", shellQuote(script)), 3*time.Second)
 	if out.TimedOut {
@@ -423,9 +428,13 @@ func (h *WakeLockHub) ownerPath() string {
 	return filepath.Join(h.dir, "wake.owner")
 }
 
+// dropOwner 放锁时给看门狗「上保险」：把 owner 写成 0 而不是删掉。
+//
+// 判据是 owner == 本进程 PID，写 0 之后看门狗即使醒来也不会去解锁；
+// 而删掉文件会让「复用同一个看门狗」的判断失效，反复放锁/持锁就会堆出一串 sh 进程。
 func (h *WakeLockHub) dropOwner() {
 	if p := h.ownerPath(); p != "" {
-		_ = os.Remove(p)
+		_ = os.WriteFile(p, []byte("0"), 0o600)
 	}
 }
 
