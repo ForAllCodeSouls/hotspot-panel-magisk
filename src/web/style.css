@@ -297,6 +297,8 @@ body {
     grid-template-columns: repeat(12, minmax(0, 1fr));
     gap: 16px;
     margin-top: 16px;
+    /* 不让同一行的短卡片被长卡片拉高，否则里面全是空白 */
+    align-items: start;
 }
 
 .card {
@@ -545,6 +547,7 @@ body {
 .seg button {
     flex: 1;
     height: 30px;
+    white-space: nowrap;
     border: none;
     border-radius: 7px;
     background: transparent;
@@ -1348,6 +1351,7 @@ canvas {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 14px;
+    align-items: start;
 }
 
 .phone-block {

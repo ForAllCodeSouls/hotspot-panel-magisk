@@ -580,7 +580,7 @@
         renderCaps(capsObj);
         $('caps-note').textContent = backend.error
             ? `采样异常：${backend.error}`
-            : `后端 ${backend.name} · uid ${capsObj.uid != null ? capsObj.uid : '?'} · ${capsObj.iface || '未识别接口'}`;
+            : `后端 ${backend.name} · uid ${capsObj.uid != null ? capsObj.uid : '?'} · ${capsObj.iface || '热点接口未开'}`;
 
         chartCache = s.chart || { rx: [], tx: [] };
         drawChart();
@@ -3746,6 +3746,38 @@
                 ctx.fillStyle = '#4cd964';
                 ctx.beginPath(); ctx.arc(x(p.t), yPct(p.level), 3, 0, Math.PI * 2); ctx.fill();
             });
+        }
+
+        // 坐标轴：没有刻度的曲线等于没画，横轴标时间、纵轴标百分比
+        const hhmm = (sec) => {
+            const dt = new Date(sec * 1000);
+            return String(dt.getHours()).padStart(2, '0') + ':' + String(dt.getMinutes()).padStart(2, '0');
+        };
+        const axisLabel = (txt, px, py, align) => {
+            ctx.save();
+            ctx.font = '10px system-ui, sans-serif';
+            ctx.textAlign = align || 'center';
+            ctx.fillStyle = 'rgba(255,255,255,.42)';
+            ctx.fillText(txt, px, py);
+            ctx.restore();
+        };
+        for (let i = 0; i <= 4; i++) {
+            const tt = start + (span * i) / 4;
+            const px = x(tt);
+            ctx.strokeStyle = 'rgba(255,255,255,.05)';
+            ctx.lineWidth = 1;
+            ctx.beginPath(); ctx.moveTo(px, pad); ctx.lineTo(px, cssH - 16); ctx.stroke();
+            axisLabel(hhmm(tt), Math.min(cssW - 18, Math.max(18, px)), cssH - 3);
+        }
+        [0, 50, 100].forEach((v) => {
+            axisLabel(v + '%', pad + 2, Math.max(9, Math.min(cssH - 20, yPct(v) + 3)), 'left');
+        });
+        if (pts.length < 3) {
+            ctx.save();
+            ctx.font = '11px system-ui, sans-serif';
+            ctx.fillStyle = 'rgba(255,255,255,.5)';
+            ctx.fillText('采样还不够（每分钟 1 点），5 分钟后就能连成线', pad + 4, pad + 14);
+            ctx.restore();
         }
 
         const minLv = d.min_level, maxT = d.max_temp;
