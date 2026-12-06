@@ -487,6 +487,14 @@
                 </div>
                 <div class="screen-side">
                     <div class="kv" id="screen-kv">—</div>
+                    <div class="field">
+                        <label>截图画质（MJPEG 用）</label>
+                        <div class="seg" id="frame-quality">
+                            <button data-q="high">高清 720</button>
+                            <button data-q="medium" class="on">标准 540</button>
+                            <button data-q="low">省流 360</button>
+                        </div>
+                    </div>
                     <div class="row">
                         <button class="btn" id="btn-screen-live">实时画面</button>
                         <button class="btn" id="btn-screen-refresh">刷新一帧</button>
@@ -659,6 +667,14 @@
 
                 <div class="phone-block">
                     <div class="phone-block-title">今日流量 <span class="dim" id="flow-total">—</span></div>
+                    <div class="hist-wrap">
+                        <canvas id="flow-chart" width="600" height="140"></canvas>
+                        <div class="hist-legend">
+                            <span class="lg lg-down">下行</span>
+                            <span class="lg lg-up">上行</span>
+                            <span class="dim" id="flow-chart-note">最近 3 小时</span>
+                        </div>
+                    </div>
                     <div class="flow-list" id="flow-list">—</div>
                     <div class="row">
                         <button class="btn" id="btn-flow-reset">清空流量账</button>
@@ -735,6 +751,9 @@
                 <button class="btn" id="btn-view-log">查看日志</button>
                 <button class="btn" id="btn-diag">导出诊断</button>
                 <button class="btn" id="btn-csv">导出设备 CSV</button>
+                <button class="btn" id="btn-config-export">导出配置</button>
+                <button class="btn" id="btn-config-import">导入配置</button>
+                <input type="file" id="config-file" accept=".json,application/json" hidden>
                 <button class="btn" id="btn-restart-panel">重启面板进程</button>
             </div>
         </article>
@@ -799,6 +818,16 @@
                 <p id="log-sub">hotspotd.log</p>
             </div>
             <button class="modal-close" id="log-close">×</button>
+        </div>
+        <div class="log-tools">
+            <input id="log-q" placeholder="关键字，如 播报 / APN / error" spellcheck="false">
+            <select id="log-level">
+                <option value="">全部</option>
+                <option value="err">只看错误</option>
+                <option value="warn">只看警告</option>
+                <option value="speak">播报相关</option>
+            </select>
+            <button class="btn" id="log-search">搜索</button>
         </div>
         <pre class="logbox" id="log-box">加载中…</pre>
     </div>

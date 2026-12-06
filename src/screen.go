@@ -44,17 +44,28 @@ import (
 
 const (
 	screenFPS = 6
-	// 单帧输出宽度。1080 宽按 2 倍下采样 → 540，字还看得清，
-	// 但 JPEG 只有几十 KB，弱网也拖得动。
-	screenFrameWidth   = 540
-	screenJPEGQuality  = 72
+	// 默认档位（中）：1080 宽按 2 倍下采样 → 540，字还看得清，
+	// 但 JPEG 只有几十 KB，弱网也拖得动。具体値见 screenQualities。
 	screenGrabTimeout  = 4 * time.Second
 	screenBlackoutTick = 2 * time.Second
 	// 黑屏最多开这么久，到点自动恢复亮屏（防止进程被硬杀后一直不熄屏）
 	screenBlackoutMax = 30 * time.Minute
 	screenMaxViewers  = 4
 	blackoutStateFile = "screen_blackout.json"
+	qualityStateFile  = "screen_quality.json"
 )
+
+// 投屏画质三档。宽度决定下采样倍数（1080 → 720 是 1.5 倍，靠 step=1 输出
+// 还是 1080 宽再缩放太亏），质量档只动 JPEG quant，不动分辨率。
+// 弱网/远程看用 low，局域网看细节用 high。
+var screenQualities = map[string]struct {
+	Width int
+	Q     int
+}{
+	"high":   {720, 80},
+	"medium": {540, 72},
+	"low":    {360, 62},
+}
 
 // 1×1 透明 PNG：mock 模式下当占位帧，e2e 靠它的头两个字节判断是 PNG。
 var mockFramePNG, _ = base64.StdEncoding.DecodeString(
@@ -95,6 +106,9 @@ type ScreenHub struct {
 	nodeProbeAt  time.Time
 	tickStop     chan struct{}
 
+	qMu    sync.Mutex
+	qLevel string
+
 	frameMu    sync.Mutex
 	frame      []byte
 	pixW, pixH int
@@ -110,8 +124,10 @@ func NewScreenHub(dir string, mock bool) *ScreenHub {
 	h := &ScreenHub{
 		mock:     mock,
 		dir:      dir,
+		qLevel:   "medium",
 		stopLoop: make(chan struct{}),
 	}
+	h.loadQuality()
 	go h.loop()
 	// 上次是黑屏状态就说明进程没善终，先把背光还原再谈别的。
 	h.RestoreFromDisk()
@@ -191,7 +207,8 @@ func (h *ScreenHub) grab() ([]byte, error) {
 	if h.mock {
 		return mockFramePNG, nil
 	}
-	data, w, ht, err := screenCapJPEG(screenFrameWidth)
+	_, width, quality := h.qualityPx()
+	data, w, ht, err := screenCapJPEG(width, quality)
 	if err != nil {
 		return nil, err
 	}
@@ -208,7 +225,7 @@ func (h *ScreenHub) grab() ([]byte, error) {
 // 系统只做一次内存拷贝，PNG 的压缩完全跳过。代价是 10MB 原始数据要从
 // socket 传回来，但那是局域网内存带宽，比 CPU 压缩便宜得多。
 // 拿到 RGBA 后自己在 Go 里下采样 2 倍再压 JPEG：几十毫秒，一帧总共 150ms 左右。
-func screenCapJPEG(maxW int) ([]byte, int, int, error) {
+func screenCapJPEG(maxW, quality int) ([]byte, int, int, error) {
 	var out, errOut bytes.Buffer
 	ctx, cancel := context.WithTimeout(context.Background(), screenGrabTimeout)
 	defer cancel()
@@ -248,7 +265,7 @@ func screenCapJPEG(maxW int) ([]byte, int, int, error) {
 		return nil, 0, 0, fmt.Errorf("截屏数据不足：%d < %d", len(raw), need)
 	}
 	pix := raw[12:need]
-	return rgbaToJPEG(pix, w, ht, maxW, screenJPEGQuality)
+	return rgbaToJPEG(pix, w, ht, maxW, quality)
 }
 
 var jpegBufPool = sync.Pool{New: func() any { return new(bytes.Buffer) }}
@@ -901,6 +918,7 @@ func (h *ScreenHub) Snapshot() map[string]any {
 		leftover = !blackout && stayOn != 0
 	}
 
+	qLevel, qWidth, _ := h.qualityPx()
 	out := map[string]any{
 		"ok":               true,
 		"stay_on":          stayOn,
@@ -916,6 +934,9 @@ func (h *ScreenHub) Snapshot() map[string]any {
 		"saved_brightness": saved,
 		"node":             node,
 		"error":            errText,
+		"quality":          qLevel,
+		"quality_cn":       qualityCN(qLevel),
+		"frame_width":      qWidth,
 		"fps":              screenFPS,
 		"frame_age_s":      0,
 		"frame_error":      frameErr,
@@ -924,6 +945,75 @@ func (h *ScreenHub) Snapshot() map[string]any {
 		out["frame_age_s"] = int(time.Since(frameAt).Seconds())
 	}
 	return out
+}
+
+// ---------------------------------------------------------------- 画质档位
+
+// loadQuality 读上次选的档位；文件坏了就当没选过，用默认中档。
+func (h *ScreenHub) loadQuality() {
+	data, err := os.ReadFile(filepath.Join(h.dir, qualityStateFile))
+	if err != nil {
+		return
+	}
+	var v struct {
+		Level string `json:"level"`
+	}
+	if json.Unmarshal(data, &v) != nil {
+		return
+	}
+	if _, ok := screenQualities[v.Level]; ok {
+		h.qLevel = v.Level
+	}
+}
+
+// qualityPx 返回当前档位名与对应宽度、JPEG 质量。
+func (h *ScreenHub) qualityPx() (string, int, int) {
+	h.qMu.Lock()
+	level := h.qLevel
+	h.qMu.Unlock()
+	q, ok := screenQualities[level]
+	if !ok {
+		level, q = "medium", screenQualities["medium"]
+	}
+	return level, q.Width, q.Q
+}
+
+// SetQuality 换画质档位。换完立刻丢掉缓存帧，否则面板还会先看到旧画质那一帧。
+func (h *ScreenHub) SetQuality(level string) (string, error) {
+	level = strings.ToLower(strings.TrimSpace(level))
+	if level == "" {
+		level = "medium"
+	}
+	q, ok := screenQualities[level]
+	if !ok {
+		return "", fmt.Errorf("画质只支持 high（720 宽）/ medium（540 宽）/ low（360 宽）")
+	}
+	h.qMu.Lock()
+	h.qLevel = level
+	h.qMu.Unlock()
+
+	h.frameMu.Lock()
+	h.frame, h.frameAt, h.frameErr = nil, time.Time{}, ""
+	h.frameMu.Unlock()
+
+	_ = os.MkdirAll(h.dir, 0o755)
+	data, _ := json.Marshal(map[string]string{"level": level})
+	tmp := filepath.Join(h.dir, qualityStateFile+".tmp")
+	if err := os.WriteFile(tmp, data, 0o600); err == nil {
+		_ = os.Rename(tmp, filepath.Join(h.dir, qualityStateFile))
+	}
+	return fmt.Sprintf("投屏画质已切到 %s（%d 宽，JPEG 质量 %d）", qualityCN(level), q.Width, q.Q), nil
+}
+
+func qualityCN(level string) string {
+	switch level {
+	case "high":
+		return "高清"
+	case "low":
+		return "省流"
+	default:
+		return "标准"
+	}
 }
 
 func (h *ScreenHub) Close() {
@@ -976,6 +1066,36 @@ func (a *API) handleScreenRestorePower(w http.ResponseWriter, r *http.Request) {
 		"stay_on":    getSettingInt("global", "stay_on_while_plugged_in"),
 		"timeout_ms": getSettingInt("system", "screen_off_timeout"),
 	})
+}
+
+// handleScreenQuality：GET 查当前画质档位，POST {"level":"high|medium|low"} 切换。
+func (a *API) handleScreenQuality(w http.ResponseWriter, r *http.Request) {
+	if a.svc.screen == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "屏幕模块还没就绪"})
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		level, width, q := a.svc.screen.qualityPx()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "level": level, "level_cn": qualityCN(level), "width": width, "jpeg_quality": q})
+	case http.MethodPost:
+		var body struct {
+			Level string `json:"level"`
+		}
+		if err := decodeBody(r, &body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体解析失败"})
+			return
+		}
+		msg, err := a.svc.screen.SetQuality(body.Level)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		level, width, q := a.svc.screen.qualityPx()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": msg, "level": level, "width": width, "jpeg_quality": q})
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 GET / POST"})
+	}
 }
 
 // handleScreenFrame：单帧画面（真机 JPEG，mock 下 PNG）。

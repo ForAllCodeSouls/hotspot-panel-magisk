@@ -216,6 +216,8 @@
         if (id !== 'screen' && typeof screenUI !== 'undefined' && screenUI.live) {
             screenLive(false);
         }
+        if (id !== 'router') stopHistory();
+        if (id === 'router') startHistory();
         if (id === 'screen') {
             loadScreen();
             // 没在看实时流的时候，进来就换一张最新的常显帧（一次 screencap，
@@ -380,11 +382,28 @@
     async function loadLog() {
         $('log-box').textContent = '加载中…';
         $('log-modal').classList.remove('hidden');
+        await fetchLog();
+    }
+
+    // fetchLog 按 关键字 + 级别 取日志。后端先筛再截断，所以搜老问题时
+    // 不会因为没有"最近 150 行里没有"而白跑一趟。
+    async function fetchLog() {
+        const q = ($('log-q') && $('log-q').value.trim()) || '';
+        const level = ($('log-level') && $('log-level').value) || '';
+        const params = new URLSearchParams({ lines: '300' });
+        if (q) params.set('q', q);
+        if (level) params.set('level', level);
+        $('log-box').textContent = '加载中…';
         try {
-            const res = await api('/api/log?lines=150');
-            $('log-box').textContent = (res.lines || []).join('\n') || '（空日志）';
+            const res = await api('/api/log?' + params.toString());
+            const lines = res.lines || [];
+            $('log-box').textContent = lines.join('\n') || '（没有匹配的日志）';
             $('log-box').scrollTop = $('log-box').scrollHeight;
-            if (moduleInfo) $('log-sub').textContent = moduleInfo.log_path;
+            const parts = [];
+            if (q || level) parts.push(`匹配 ${res.matched || 0} / 扫描 ${res.scanned || 0} 行`);
+            if (res.trimmed) parts.push('只显示最后 300 行');
+            if (moduleInfo) parts.push(moduleInfo.log_path);
+            $('log-sub').textContent = parts.join(' · ') || 'hotspotd.log';
         } catch (err) {
             $('log-box').textContent = `读取失败：${err.message}`;
         }
@@ -648,6 +667,111 @@
             : (t.installed === false && items.length
                 ? '计数链未安装（可能不是 root），下面的数字来自上一次成功采样'
                 : '按客户端 IP 在 iptables 上双向计数，只统计经过热点转发的真实流量，不包含手机自己的上网。');
+        if (activeTab === 'router') drawHistory();
+    }
+
+    // ------------------------------------------------------------ 流量曲线
+    //
+    // 后端每分钟结一个桶（24 小时最多 1440 个点），前端画成面积图。
+    // 只在"网络策略"栏可见时每 30 秒拉一次；切走就停，别让后台空转。
+    const histUI = { timer: 0, data: null };
+
+    async function loadHistory() {
+        try {
+            histUI.data = await api('/api/router/history?minutes=180');
+            drawHistory();
+        } catch (err) {
+            // 曲线只是锦上添花，断了不弹错
+        }
+    }
+
+    function startHistory() {
+        stopHistory();
+        loadHistory();
+        histUI.timer = setInterval(loadHistory, 30000);
+    }
+
+    function stopHistory() {
+        if (histUI.timer) {
+            clearInterval(histUI.timer);
+            histUI.timer = 0;
+        }
+    }
+
+    function drawHistory() {
+        const canvas = $('flow-chart');
+        if (!canvas || !canvas.getContext) return;
+        const d = histUI.data || {};
+        const pts = (d.points || []).slice().sort((a, b) => a.t - b.t);
+
+        const dpr = window.devicePixelRatio || 1;
+        const cssW = Math.max(240, canvas.clientWidth || 600);
+        const cssH = 120;
+        if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
+            canvas.width = Math.round(cssW * dpr);
+            canvas.height = Math.round(cssH * dpr);
+        }
+        const ctx = canvas.getContext('2d');
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, cssW, cssH);
+
+        const minutes = d.minutes || 180;
+        const span = minutes * 60;
+        const end = Date.now() / 1000;
+        const start = end - span;
+        const padT = 6, padB = 4;
+        const plotH = cssH - padT - padB;
+
+        // 三条横线做背景刻度，读得出量级又不喧宾夺主
+        ctx.strokeStyle = 'rgba(255,255,255,0.07)';
+        ctx.lineWidth = 1;
+        for (let i = 1; i <= 3; i++) {
+            const y = padT + (plotH * i) / 4;
+            ctx.beginPath();
+            ctx.moveTo(0, y);
+            ctx.lineTo(cssW, y);
+            ctx.stroke();
+        }
+
+        if (!pts.length) {
+            ctx.fillStyle = 'rgba(255,255,255,0.35)';
+            ctx.font = '12px system-ui, sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillText('还没有足够的采样，等几分钟再看', cssW / 2, cssH / 2);
+            $('flow-chart-note').textContent = `最近 ${Math.round(minutes / 60)} 小时`;
+            return;
+        }
+
+        const peak = Math.max(1, d.peak_down || 0, d.peak_up || 0);
+        const X = (t) => Math.max(0, Math.min(cssW, ((t - start) / span) * cssW));
+        const Y = (v) => padT + plotH - (Math.min(v, peak) / peak) * plotH;
+
+        const area = (key, stroke, fill) => {
+            ctx.beginPath();
+            ctx.moveTo(X(pts[0].t), cssH - padB);
+            pts.forEach((p) => ctx.lineTo(X(p.t), Y(p[key] || 0)));
+            ctx.lineTo(X(pts[pts.length - 1].t), cssH - padB);
+            ctx.closePath();
+            ctx.fillStyle = fill;
+            ctx.fill();
+
+            ctx.beginPath();
+            pts.forEach((p, i) => {
+                const x = X(p.t), y = Y(p[key] || 0);
+                if (i === 0) ctx.moveTo(x, y);
+                else ctx.lineTo(x, y);
+            });
+            ctx.strokeStyle = stroke;
+            ctx.lineWidth = 1.5;
+            ctx.stroke();
+        };
+
+        area('down', 'rgba(79,156,249,0.95)', 'rgba(79,156,249,0.18)');
+        area('up', 'rgba(55,201,138,0.95)', 'rgba(55,201,138,0.12)');
+
+        // 峰值标注：单位换成人看的 B/s
+        const peakDown = Math.round((d.peak_down || 0) / 60);
+        $('flow-chart-note').textContent = `最近 ${Math.round(minutes / 60)} 小时 · 峰值 ↓${bytes(peakDown)}/s`;
     }
 
     function daysLabel(days) {
@@ -1786,6 +1910,55 @@
             window.location.href = '/api/export/clients.csv';
         });
         $('log-close').addEventListener('click', () => $('log-modal').classList.add('hidden'));
+        $('log-search').addEventListener('click', fetchLog);
+        $('log-q').addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') fetchLog();
+        });
+        $('log-level').addEventListener('change', () => {
+            if (!$('log-modal').classList.contains('hidden')) fetchLog();
+        });
+
+        // 截图（MJPEG）画质三档
+        $('frame-quality').addEventListener('click', async (e) => {
+            const btn = e.target.closest('button');
+            if (!btn || btn.disabled) return;
+            try {
+                const r = await postMust('/api/screen/quality', { level: btn.dataset.q });
+                toast('', r.output || '画质已切换');
+                await loadScreen();
+                if (!screenUI.live) {
+                    $('screen-frame').src = `/api/screen/frame?ts=${Date.now()}`;
+                }
+            } catch (err) {
+                toast('err', err.message);
+            }
+        });
+
+        // 配置导出 / 导入
+        $('btn-config-export').addEventListener('click', () => {
+            window.location.href = '/api/config/export';
+        });
+        $('btn-config-import').addEventListener('click', () => $('config-file').click());
+        $('config-file').addEventListener('change', async (e) => {
+            const file = e.target.files && e.target.files[0];
+            e.target.value = '';
+            if (!file) return;
+            if (!window.confirm(`导入「${file.name}」会覆盖同名配置项（热点参数、白名单、场景规则、推送通道等），继续吗？`)) return;
+            try {
+                const text = await file.text();
+                let parsed;
+                try {
+                    parsed = JSON.parse(text);
+                } catch (err) {
+                    throw new Error('这不是合法的 JSON 文件');
+                }
+                const r = await postMust('/api/config/import', parsed);
+                toast('', r.output || '配置已导入');
+                setTimeout(() => window.location.reload(), 1200);
+            } catch (err) {
+                toast('err', '导入失败：' + err.message);
+            }
+        });
 
         $('btn-copy-password').addEventListener('click', async () => {
             const value = $('in-panel-password').value;
@@ -2645,6 +2818,12 @@
         if (d.frame_error) row('取帧', d.frame_error);
         $('screen-kv').innerHTML = kv.join('');
         $('btn-screen-blackout').textContent = d.blackout ? '恢复亮屏' : '黑屏（画面保留）';
+        const qSeg = $('frame-quality');
+        if (qSeg && d.quality) {
+            qSeg.querySelectorAll('button').forEach((b) => {
+                b.classList.toggle('on', b.dataset.q === d.quality);
+            });
+        }
         const stayHint = $('screen-stayon-hint');
         if (stayHint) stayHint.hidden = !d.leftover_stay_on;
 

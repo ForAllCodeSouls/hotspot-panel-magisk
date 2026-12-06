@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -78,6 +79,8 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("/api/clients", a.auth(a.handleClientsList))
 	mux.HandleFunc("/api/module", a.auth(a.handleModule))
 	mux.HandleFunc("/api/module/restart", a.auth(a.handleModuleRestart))
+	mux.HandleFunc("/api/config/export", a.auth(a.handleConfigExport))
+	mux.HandleFunc("/api/config/import", a.auth(a.handleConfigImport))
 	mux.HandleFunc("/api/log", a.auth(a.handleLog))
 	mux.HandleFunc("/api/phone", a.auth(a.handlePhone))
 	mux.HandleFunc("/api/phone/apn", a.auth(a.handlePhoneAPN))
@@ -100,6 +103,7 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("/api/router/notify", a.auth(a.handleRouterNotify))
 	mux.HandleFunc("/api/router/schedule", a.auth(a.handleRouterSchedule))
 	mux.HandleFunc("/api/router/traffic", a.auth(a.handleRouterTraffic))
+	mux.HandleFunc("/api/router/history", a.auth(a.handleRouterHistory))
 	mux.HandleFunc("/api/scene", a.auth(a.handleScene))
 	mux.HandleFunc("/api/scene/rule", a.auth(a.handleSceneRule))
 	mux.HandleFunc("/api/scene/loc", a.auth(a.handleSceneLoc))
@@ -112,6 +116,7 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("/api/sound/test", a.auth(a.handleSoundTest))
 	mux.HandleFunc("/api/sound/speak", a.auth(a.handleSoundSpeak))
 	mux.HandleFunc("/api/screen", a.auth(a.handleScreen))
+	mux.HandleFunc("/api/screen/quality", a.auth(a.handleScreenQuality))
 	mux.HandleFunc("/api/screen/frame", a.auth(a.handleScreenFrame))
 	mux.HandleFunc("/api/screen/stream", a.auth(a.handleScreenStream))
 	mux.HandleFunc("/api/screen/video", a.auth(a.handleScreenVideo))
@@ -680,19 +685,221 @@ func (a *API) handleLog(w http.ResponseWriter, r *http.Request) {
 	if value, err := strconv.Atoi(r.URL.Query().Get("lines")); err == nil && value > 0 && value <= 500 {
 		lines = value
 	}
+	query := strings.TrimSpace(r.URL.Query().Get("q"))
+	level := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("level")))
+
 	data, err := os.ReadFile(filepath.Join(DataDir, "hotspotd.log"))
 	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "lines": []string{"日志文件暂不可用：" + err.Error()}})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "lines": []string{"日志文件暂不可用：" + err.Error()}, "total": 0, "matched": 0})
 		return
 	}
-	split := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
-	if len(split) > lines {
-		split = split[len(split)-lines:]
+	// 只留最近 8000 行再过滤：日志长期跑能到几十 MB，全量 split 一遍
+	// 在手机上要几百毫秒，而用户要找的问题基本都在尾部。
+	all := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	const scanMax = 8000
+	if len(all) > scanMax {
+		all = all[len(all)-scanMax:]
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "lines": split})
+
+	var matched []string
+	if query != "" || level != "" {
+		lq := strings.ToLower(query)
+		for _, line := range all {
+			if lq != "" && !strings.Contains(strings.ToLower(line), lq) {
+				continue
+			}
+			if !logLevelMatch(line, level) {
+				continue
+			}
+			matched = append(matched, line)
+		}
+	} else {
+		matched = all
+	}
+	total := len(matched)
+	if len(matched) > lines {
+		matched = matched[len(matched)-lines:]
+	}
+	if matched == nil {
+		matched = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"lines":   matched,
+		"total":   len(all),
+		"matched": total,
+		"scanned": len(all),
+		"trimmed": total > len(matched),
+	})
 }
 
-// ---------------------------------------------------------------- phone
+// logLevelMatch 按关键字粗分级别。Go 标准库日志没有级别，这里能给的
+// 只能是"这行看着像错误 / 像警告"，够用来把几百行噪音筛掉。
+func logLevelMatch(line, level string) bool {
+	switch level {
+	case "err", "error":
+		return containsAnyFold(line, "error", "failed", "失败", "报错", "拒绝", "panic", "fatal")
+	case "warn", "warning":
+		return containsAnyFold(line, "warn", "warning", "警告", "超时", "timeout", "退避", "重试")
+	case "speak", "chime":
+		return containsAnyFold(line, "播报", "报时", "speak", "chime", "announce")
+	}
+	return true
+}
+
+func containsAnyFold(line string, words ...string) bool {
+	lower := strings.ToLower(line)
+	for _, word := range words {
+		if strings.Contains(lower, strings.ToLower(word)) {
+			return true
+		}
+	}
+	return false
+}
+
+// ---------------------------------------------------------------- 配置导入导出
+
+// configMutableKeys 是允许通过导入改的顶层键。白名单而不是黑名单：
+// path 这类内部字段、以及将来新加的、不该被外部覆盖的字段，默认就进不来。
+var configMutableKeys = map[string]bool{
+	"auto_start_hotspot": true,
+	"port":               true,
+	"listen":             true,
+	"poll_seconds":       true,
+	"hotspot":            true,
+	"limits":             true,
+	"global_limit":       true,
+	"names":              true,
+	"blocked":            true,
+	"phone_alerts":       true,
+	"notify_channels":    true,
+	"charge_guard":       true,
+	"temp_guard":         true,
+	"smart_charge":       true,
+	"router":             true,
+	"chime":              true,
+	"scene":              true,
+	"power":              true,
+	"apn_original":       true,
+}
+
+// handleConfigExport 把整份配置当文件下载。
+// 口令和签名密钥也在里面——这是用户自己的备份，漏了就换口令，但不给
+// 就没法做到"刷完机一键恢复"。
+func (a *API) handleConfigExport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 GET"})
+		return
+	}
+	data, err := json.MarshalIndent(a.cfg, "", "  ")
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "导出失败：" + err.Error()})
+		return
+	}
+	name := fmt.Sprintf("hotspot-panel-config-%s.json", time.Now().Format("20060102-1504"))
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+// handleConfigImport 合并导入：请求体里出现的键才覆盖，没出现的保持原样。
+//
+// 用"当前配置解成 map → 覆盖键 → 再反序列化回 a.cfg"这条路，而不是新建
+// 一个 Config 再整体替换：Config 里有 sync.Mutex 和 path/rev，整体替换
+// 既要拷锁（go vet 直接报 copylocks），又会把正在用的 rev 归零，
+// 面板会以为自己读到了"新配置"从而丢掉缓存。
+func (a *API) handleConfigImport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 POST"})
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<20))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "读取请求体失败"})
+		return
+	}
+	var patch map[string]json.RawMessage
+	if err := json.Unmarshal(body, &patch); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "不是合法的配置 JSON：" + err.Error()})
+		return
+	}
+	if len(patch) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "配置是空的，没有可导入的内容"})
+		return
+	}
+
+	curData, err := json.Marshal(a.cfg)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "读取当前配置失败"})
+		return
+	}
+	merged := map[string]json.RawMessage{}
+	if err := json.Unmarshal(curData, &merged); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "当前配置解析失败"})
+		return
+	}
+
+	var applied, skipped []string
+	for key, value := range patch {
+		if !configMutableKeys[key] {
+			skipped = append(skipped, key)
+			continue
+		}
+		merged[key] = value
+		applied = append(applied, key)
+	}
+	if len(applied) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"ok":      false,
+			"error":   "请求体里没有可导入的配置项",
+			"skipped": skipped,
+		})
+		return
+	}
+
+	final, err := json.Marshal(merged)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "合并配置失败"})
+		return
+	}
+	if err := json.Unmarshal(final, a.cfg); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "配置字段类型不对：" + err.Error()})
+		return
+	}
+	// 兜底：导入的配置把口令/端口写空时，别让面板再也打不开。
+	if strings.TrimSpace(a.cfg.PanelPassword) == "" {
+		a.cfg.PanelPassword = randomPassword(10)
+	}
+	if a.cfg.PanelSecret == "" {
+		a.cfg.PanelSecret = randomHex(24)
+	}
+	if a.cfg.Port <= 0 || a.cfg.Port > 65535 {
+		a.cfg.Port = 8080
+	}
+	if a.cfg.PollSeconds < 1 {
+		a.cfg.PollSeconds = 2
+	}
+	if err := a.cfg.Save(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "保存配置失败：" + err.Error()})
+		return
+	}
+	a.svc.invalidateSnapshot()
+
+	output := fmt.Sprintf("已导入 %d 项配置并保存（%s）", len(applied), strings.Join(applied, "、"))
+	if len(skipped) > 0 {
+		output += "；忽略了不可导入的键：" + strings.Join(skipped, "、")
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"output":  output,
+		"applied": applied,
+		"skipped": skipped,
+	})
+}
+
+// ---------------------------------------------------------------- phone// ---------------------------------------------------------------- phone
 
 func (a *API) handlePhone(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
@@ -1315,6 +1522,23 @@ func (a *API) handleRouterTraffic(w http.ResponseWriter, r *http.Request) {
 	}
 	a.svc.invalidateSnapshot()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": "流量账已清零"})
+}
+
+// handleRouterHistory 返回分钟级流量曲线（24 小时内）。
+func (a *API) handleRouterHistory(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 GET"})
+		return
+	}
+	if a.svc.traffic == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "points": []any{}, "minutes": 180})
+		return
+	}
+	minutes := 180
+	if v, err := strconv.Atoi(r.URL.Query().Get("minutes")); err == nil && v > 0 {
+		minutes = v
+	}
+	writeJSON(w, http.StatusOK, a.svc.traffic.History(minutes))
 }
 
 // handleRouterSchedule 定时断网：add / remove / toggle。

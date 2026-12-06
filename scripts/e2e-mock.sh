@@ -358,6 +358,18 @@ case "$stream_ct" in
   *) bad "画面流类型不对：$stream_ct" ;;
 esac
 check "唤醒接口" "$(code 200 -b "$COOKIE" -X POST "$BASE/api/screen/wake")" "200"
+
+echo
+echo "[截图画质]"
+check "默认画质是中档" "$(curl -s -b "$COOKIE" "$BASE/api/screen/quality" | jget 'd["level"]')" "medium"
+check "中档宽度 540" "$(curl -s -b "$COOKIE" "$BASE/api/screen/quality" | jget 'd["width"]')" "540"
+check "切到省流档" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"level":"low"}' "$BASE/api/screen/quality")" "200"
+check "省流档宽度 360" "$(curl -s -b "$COOKIE" "$BASE/api/screen/quality" | jget 'd["width"]')" "360"
+check "画质落进屏幕概览" "$(SC quality)" "low"
+check "非法画质被拒" "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"level":"ultra"}' "$BASE/api/screen/quality")" "400"
+check "切回高清档" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"level":"high"}' "$BASE/api/screen/quality")" "200"
+check "高清档宽度 720" "$(curl -s -b "$COOKIE" "$BASE/api/screen/quality" | jget 'd["width"]')" "720"
+check "画质 GET 之外的方法被拒" "$(code 405 -b "$COOKIE" -X PUT "$BASE/api/screen/quality")" "405"
 check "视频探测接口" "$(code 200 -b "$COOKIE" "$BASE/api/screen/video/info")" "200"
 # mock 环境没有 screenrecord，编码器必然起不来，接口应当明确拒绝而不是干等
 VIDOK() { curl -s -b "$COOKIE" "$BASE/api/screen/video/info" | python3 -c "import sys,json;d=json.load(sys.stdin);print(d['video']['ready'] if 'video' in d else 'x')"; }
@@ -446,6 +458,38 @@ check "耗电诊断有结论" "$(curl -s -b "$COOKIE" "$BASE/api/power/drain" | 
 check "耗电条目带头部" "$(curl -s -b "$COOKIE" "$BASE/api/power/drain" | jget 'd["drain"]["items"][0]["label"]')" "Uid 0（root / 热点转发）"
 check "耗电条目带占比" "$(curl -s -b "$COOKIE" "$BASE/api/power/drain" | jget 'd["drain"]["items"][0]["share"] > 0')" "True"
 check "强制刷新可用" "$(code 200 -b "$COOKIE" "$BASE/api/power/drain?force=1")" "200"
+
+echo
+echo "[流量历史]"
+check "历史接口可用" "$(code 200 -b "$COOKIE" "$BASE/api/router/history")" "200"
+check "历史返回点数组" "$(curl -s -b "$COOKIE" "$BASE/api/router/history" | jget 'type(d["points"]).__name__')" "list"
+check "历史默认 180 分钟" "$(curl -s -b "$COOKIE" "$BASE/api/router/history" | jget 'd["minutes"]')" "180"
+check "自定义时长生效" "$(curl -s -b "$COOKIE" "$BASE/api/router/history?minutes=60" | jget 'd["minutes"]')" "60"
+check "时长超上限被夹到 1440" "$(curl -s -b "$COOKIE" "$BASE/api/router/history?minutes=99999" | jget 'd["minutes"]')" "1440"
+check "历史 POST 被拒" "$(code 405 -b "$COOKIE" -X POST "$BASE/api/router/history")" "405"
+
+echo
+echo "[日志检索]"
+check "日志接口可用" "$(code 200 -b "$COOKIE" "$BASE/api/log?lines=10")" "200"
+check "日志带扫描行数" "$(curl -s -b "$COOKIE" "$BASE/api/log?lines=10" | jget 'isinstance(d["scanned"], int)')" "True"
+check "关键字过滤可用" "$(code 200 -b "$COOKIE" "$BASE/api/log?q=listen")" "200"
+check "不存在的关键字匹配为 0" "$(curl -s -b "$COOKIE" "$BASE/api/log?q=zzz_no_such_word_zzz" | jget 'd["matched"]')" "0"
+check "错误级别过滤可用" "$(code 200 -b "$COOKIE" "$BASE/api/log?level=err")" "200"
+
+echo
+echo "[配置导入导出]"
+check "导出可用" "$(code 200 -b "$COOKIE" "$BASE/api/config/export")" "200"
+check "导出带口令字段" "$(curl -s -b "$COOKIE" "$BASE/api/config/export" | jget '"panel_password" in d')" "True"
+check "导出带版本字段" "$(curl -s -b "$COOKIE" "$BASE/api/config/export" | jget '"version" in d')" "True"
+check "导入分支设置" "$(code 200 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"poll_seconds":3}' "$BASE/api/config/import")" "200"
+check "导入后采样间隔落盘" "$(cfg 'c["poll_seconds"]')" "3"
+check "导入不可导入的键被忽略" "$(curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"path":"/etc/passwd"}' "$BASE/api/config/import" | jget 'd["ok"]')" "False"
+check "导入空对象被拒" "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{}' "$BASE/api/config/import")" "400"
+check "导入非法 JSON 被拒" "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d 'not json' "$BASE/api/config/import")" "400"
+check "导入 GET 被拒" "$(code 405 -b "$COOKIE" "$BASE/api/config/import")" "405"
+check "导入错误字段类型被拒" "$(code 400 -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"poll_seconds":"abc"}' "$BASE/api/config/import")" "400"
+# 还原，别把后面的断言带偏
+curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' -d '{"poll_seconds":2}' "$BASE/api/config/import" > /dev/null
 
 echo
 echo "[兜底路由]"

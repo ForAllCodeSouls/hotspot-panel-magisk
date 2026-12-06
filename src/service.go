@@ -210,6 +210,7 @@ func (s *Service) build() map[string]any {
 			s.SetErr(strings.Join(errs, "; "))
 		}
 		s.traffic.Sample(hot.Iface)
+		s.traffic.FlushMinute(now)
 		online := map[string]bool{}
 		for _, c := range clients {
 			if c.State == "online" {

@@ -253,9 +253,20 @@ type TrafficItem struct {
 	LastAt    int64  `json:"last_at"`
 }
 
+// HistPoint 是「这一分钟内」的流量总量，面板拿它画曲线。
+// 存分钟桶而不是每秒点：24 小时只有 1440 个点，JSON 才几十 KB，
+// 但足够看出「几点开始有人下载」。
+type HistPoint struct {
+	T    int64 `json:"t"`
+	Up   int64 `json:"up"`
+	Down int64 `json:"down"`
+	N    int   `json:"n"`
+}
+
 type trafficFile struct {
 	Date  string                  `json:"date"`
 	Items map[string]*TrafficItem `json:"items"`
+	Hist  []HistPoint             `json:"hist,omitempty"`
 }
 
 // TrafficStore 把 iptables 的累计计数采成「今天/累计」两套账。
@@ -281,14 +292,23 @@ type TrafficStore struct {
 	dbgText  string
 	dbgBytes int
 	dbgKeys  int
+
+	// 分钟级历史：histMin 是当前桶的分钟起点，histUp/histDown 是桶内累计，
+	// histMAC 记录这一分钟里有哪些设备活动过（算"并发数"用）。
+	hist     []HistPoint
+	histMin  int64
+	histUp   int64
+	histDown int64
+	histMAC  map[string]bool
 }
 
 func NewTrafficStore(dir string) *TrafficStore {
 	t := &TrafficStore{
-		path:  filepath.Join(dir, "traffic.json"),
-		items: map[string]*TrafficItem{},
-		last:  map[string]int64{},
-		date:  time.Now().Format("2006-01-02"),
+		path:    filepath.Join(dir, "traffic.json"),
+		items:   map[string]*TrafficItem{},
+		last:    map[string]int64{},
+		histMAC: map[string]bool{},
+		date:    time.Now().Format("2006-01-02"),
 	}
 	t.load()
 	return t
@@ -307,6 +327,7 @@ func (t *TrafficStore) load() {
 		return
 	}
 	t.items = f.Items
+	t.hist = f.Hist
 	if f.Date != "" {
 		t.date = f.Date
 	}
@@ -322,7 +343,7 @@ func (t *TrafficStore) saveLocked() {
 	if err := os.MkdirAll(filepath.Dir(t.path), 0o755); err != nil {
 		return
 	}
-	data, err := json.MarshalIndent(trafficFile{Date: t.date, Items: t.items}, "", "  ")
+	data, err := json.MarshalIndent(trafficFile{Date: t.date, Items: t.items, Hist: t.hist}, "", "  ")
 	if err != nil {
 		return
 	}
@@ -343,6 +364,10 @@ func (t *TrafficStore) rollDate(now time.Time) {
 		item.DownToday = 0
 	}
 	t.date = today
+	// 曲线也是"今天"的，跨零点一起清；不清的话昨天的峰会把今天压平。
+	t.hist = nil
+	t.histMin, t.histUp, t.histDown = 0, 0, 0
+	t.histMAC = map[string]bool{}
 	t.lastSave = time.Time{} // 强制立刻落盘
 	t.saveLocked()
 	log.Printf("流量账跨日，今日用量已清零（%s）", today)
@@ -540,8 +565,17 @@ func (t *TrafficStore) ingestLocked(out string, now time.Time) {
 	t.baseline = false
 	t.lastAt = now
 
+	if t.histMin == 0 {
+		t.histMin = now.Truncate(time.Minute).Unix()
+	}
+	if t.histMAC == nil {
+		t.histMAC = map[string]bool{}
+	}
+
 	for mac, delta := range upDelta {
 		it := t.item(mac)
+		t.histUp += delta
+		t.histMAC[mac] = true
 		it.UpToday += delta
 		it.UpTotal += delta
 		it.LastAt = now.Unix()
@@ -551,6 +585,8 @@ func (t *TrafficStore) ingestLocked(out string, now time.Time) {
 	}
 	for mac, delta := range downDelta {
 		it := t.item(mac)
+		t.histDown += delta
+		t.histMAC[mac] = true
 		it.DownToday += delta
 		it.DownTotal += delta
 		it.LastAt = now.Unix()
@@ -559,6 +595,82 @@ func (t *TrafficStore) ingestLocked(out string, now time.Time) {
 		}
 	}
 	t.saveLocked()
+}
+
+// FlushMinute 把攒够一分钟的流量结成一个点。由采集循环每轮调用，
+// 只有跨过分钟边界才真的落点，所以调用频率无所谓。
+func (t *TrafficStore) FlushMinute(now time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.histMin == 0 || now.Unix() < t.histMin+60 {
+		return
+	}
+	t.hist = append(t.hist, HistPoint{T: t.histMin, Up: t.histUp, Down: t.histDown, N: len(t.histMAC)})
+	t.histUp, t.histDown = 0, 0
+	t.histMAC = map[string]bool{}
+	t.histMin = now.Truncate(time.Minute).Unix()
+	// 只留最近 24 小时
+	cut := now.Add(-24 * time.Hour).Unix()
+	drop := 0
+	for drop < len(t.hist) && t.hist[drop].T < cut {
+		drop++
+	}
+	if drop > 0 {
+		t.hist = append([]HistPoint(nil), t.hist[drop:]...)
+	}
+}
+
+// History 返回最近 minutes 分钟的分钟桶，外加这段时间的合计与峰值。
+func (t *TrafficStore) History(minutes int) map[string]any {
+	if minutes <= 0 {
+		minutes = 180
+	}
+	if minutes > 1440 {
+		minutes = 1440
+	}
+	now := time.Now()
+	cut := now.Add(-time.Duration(minutes) * time.Minute).Unix()
+
+	t.mu.Lock()
+	points := make([]HistPoint, 0, len(t.hist)+1)
+	var up, down, peakUp, peakDown int64
+	for _, p := range t.hist {
+		if p.T < cut {
+			continue
+		}
+		points = append(points, p)
+		up += p.Up
+		down += p.Down
+		if p.Up > peakUp {
+			peakUp = p.Up
+		}
+		if p.Down > peakDown {
+			peakDown = p.Down
+		}
+	}
+	// 把还没结算的当前分钟也带上，曲线尾巴才不会永远是空的
+	if t.histMin >= cut && (t.histUp > 0 || t.histDown > 0) {
+		points = append(points, HistPoint{T: t.histMin, Up: t.histUp, Down: t.histDown, N: len(t.histMAC)})
+		up += t.histUp
+		down += t.histDown
+		if t.histUp > peakUp {
+			peakUp = t.histUp
+		}
+		if t.histDown > peakDown {
+			peakDown = t.histDown
+		}
+	}
+	t.mu.Unlock()
+
+	return map[string]any{
+		"ok":        true,
+		"minutes":   minutes,
+		"points":    points,
+		"up":        up,
+		"down":      down,
+		"peak_up":   peakUp,
+		"peak_down": peakDown,
+	}
 }
 
 // Decay 把不在线设备的瞬时速率归零，否则断开后还显示最后一次的速率。
