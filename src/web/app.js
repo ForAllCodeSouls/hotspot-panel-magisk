@@ -2432,11 +2432,58 @@
 
     const notifyState = { channels: [], types: [] };
 
-    const NOTIFY_URL_HINT = {
-        ntfy: '服务器，留空即 ntfy.sh',
-        bark: '服务器，留空即 api.day.app',
-        wecom: '群机器人 webhook 完整地址',
-        webhook: '接收端地址',
+    // 每种通道要填哪几个格子，统一成一张表，加通道只需要在这里加一行。
+    const NOTIFY_FIELDS = {
+        system: [],
+        ntfy: [
+            { f: 'url', label: '服务器', ph: '留空即 ntfy.sh' },
+            { f: 'topic', label: '主题' },
+            { f: 'token', label: '访问令牌（可选）' },
+        ],
+        bark: [
+            { f: 'url', label: '服务器', ph: '留空即 api.day.app' },
+            { f: 'token', label: '设备 key' },
+        ],
+        serverchan: [{ f: 'token', label: 'SendKey' }],
+        telegram: [
+            { f: 'token', label: 'bot token' },
+            { f: 'chat_id', label: 'chat_id' },
+        ],
+        wecom: [{ f: 'url', label: '群机器人 webhook 完整地址' }],
+        gotify: [
+            { f: 'url', label: '服务器地址', ph: 'https://gotify.example.com' },
+            { f: 'token', label: '应用 token' },
+        ],
+        dingtalk: [
+            { f: 'url', label: '群机器人 webhook' },
+            { f: 'token', label: '加签 secret（可选）' },
+        ],
+        feishu: [
+            { f: 'url', label: '群机器人 webhook' },
+            { f: 'token', label: '签名密钥（可选）' },
+        ],
+        pushplus: [
+            { f: 'token', label: 'token' },
+            { f: 'url', label: '服务器（可选）', ph: '留空即官方' },
+        ],
+        wxpusher: [
+            { f: 'token', label: 'appToken' },
+            { f: 'chat_id', label: 'UID（可选，逗号分隔）' },
+        ],
+        pushdeer: [
+            { f: 'token', label: 'pushkey' },
+            { f: 'url', label: '服务器（可选）', ph: '留空即 api2.pushdeer.com' },
+        ],
+        discord: [{ f: 'url', label: '频道 webhook 地址' }],
+        slack: [{ f: 'url', label: '频道 webhook 地址' }],
+        pushover: [
+            { f: 'token', label: '应用 token' },
+            { f: 'chat_id', label: '用户 key' },
+        ],
+        webhook: [
+            { f: 'url', label: '接收端地址' },
+            { f: 'token', label: '令牌（可选）' },
+        ],
     };
 
     async function loadNotify() {
@@ -2472,22 +2519,12 @@
         }
         notifyState.channels.forEach((ch, i) => {
             const info = notifyTypeInfo(ch.type);
-            const fields = [];
-            if (ch.type !== 'system') {
-                if (ch.type === 'ntfy' || ch.type === 'bark' || ch.type === 'wecom' || ch.type === 'webhook') {
-                    fields.push(`<div class="field grow"><label>地址</label><input data-f="url" value="${esc(ch.url)}" placeholder="${esc(NOTIFY_URL_HINT[ch.type] || '')}"></div>`);
-                }
-                if (ch.type === 'ntfy' || ch.type === 'bark' || ch.type === 'serverchan' || ch.type === 'telegram' || ch.type === 'webhook') {
-                    const label = ch.type === 'serverchan' ? 'SendKey' : ch.type === 'bark' ? '设备 key' : ch.type === 'telegram' ? 'bot token' : '令牌（可选）';
-                    fields.push(`<div class="field grow"><label>${label}</label><input data-f="token" value="${esc(ch.token)}"></div>`);
-                }
-                if (ch.type === 'ntfy') {
-                    fields.push(`<div class="field"><label>主题</label><input data-f="topic" value="${esc(ch.topic)}"></div>`);
-                }
-                if (ch.type === 'telegram') {
-                    fields.push(`<div class="field"><label>chat_id</label><input data-f="chat_id" value="${esc(ch.chat_id)}"></div>`);
-                }
-            }
+            const fields = (NOTIFY_FIELDS[ch.type] || []).map((spec) => {
+                const val = esc(ch[spec.f] || '');
+                const ph = esc(spec.ph || '');
+                const cls = spec.f === 'topic' || spec.f === 'chat_id' || spec.ph ? 'field' : 'field grow';
+                return `<div class="${cls}"><label>${esc(spec.label)}</label><input data-f="${spec.f}" value="${val}" placeholder="${ph}"></div>`;
+            });
             const row = document.createElement('div');
             row.className = 'notify-row';
             row.innerHTML = `

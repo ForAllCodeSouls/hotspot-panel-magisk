@@ -27,13 +27,13 @@ func TestNormalizeNotifyChannels(t *testing.T) {
 		t.Fatalf("ntfy 应被规整成小写并把主题去空格，实际 %+v", got[1])
 	}
 
-	// 超过 8 条要截断
+	// 超过 12 条要截断
 	many := []NotifyChannel{}
-	for i := 0; i < 12; i++ {
+	for i := 0; i < 20; i++ {
 		many = append(many, NotifyChannel{Type: "webhook", URL: "http://x"})
 	}
-	if n := len(normalizeNotifyChannels(many)); n != 8 {
-		t.Fatalf("通道上限应为 8，实际 %d", n)
+	if n := len(normalizeNotifyChannels(many)); n != 12 {
+		t.Fatalf("通道上限应为 12，实际 %d", n)
 	}
 }
 
@@ -117,5 +117,75 @@ func TestSendNotificationsSkipsDisabled(t *testing.T) {
 	}
 	if hits != 1 {
 		t.Fatalf("停用的通道不该被请求，实际请求 %d 次", hits)
+	}
+}
+
+// 每种新通道都要能真的组出请求：地址、方法、关键字段缺一不可。
+func TestNewChannelSenders(t *testing.T) {
+	type probe struct {
+		path   string
+		method string
+		body   string
+		query  string
+	}
+	got := make(chan probe, 32)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		buf := make([]byte, 4096)
+		n, _ := r.Body.Read(buf)
+		got <- probe{path: r.URL.Path, method: r.Method, body: string(buf[:n]), query: r.URL.RawQuery}
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(`{"code":0}`))
+	}))
+	defer srv.Close()
+
+	cases := []struct {
+		name string
+		ch   NotifyChannel
+		want string // body 里必须出现的片段
+	}{
+		{"gotify", NotifyChannel{Type: "gotify", URL: srv.URL, Token: "apptok"}, `"message"`},
+		{"dingtalk", NotifyChannel{Type: "dingtalk", URL: srv.URL}, `"msgtype":"text"`},
+		{"dingtalk-sign", NotifyChannel{Type: "dingtalk", URL: srv.URL, Token: "sec"}, `"msgtype":"text"`},
+		{"feishu", NotifyChannel{Type: "feishu", URL: srv.URL, Token: "sec"}, `"msg_type":"text"`},
+		{"pushplus", NotifyChannel{Type: "pushplus", URL: srv.URL, Token: "tok"}, `"template":"txt"`},
+		{"wxpusher", NotifyChannel{Type: "wxpusher", URL: srv.URL, Token: "app", ChatID: "u1, u2"}, `"uids":["u1","u2"]`},
+		{"pushdeer", NotifyChannel{Type: "pushdeer", URL: srv.URL, Token: "pk"}, `pushkey=pk`},
+		{"discord", NotifyChannel{Type: "discord", URL: srv.URL}, `"content"`},
+		{"slack", NotifyChannel{Type: "slack", URL: srv.URL}, `"text"`},
+		{"pushover", NotifyChannel{Type: "pushover", URL: srv.URL, Token: "t", ChatID: "u"}, `user=u`},
+	}
+	for _, c := range cases {
+		if err := c.ch.Send("标题", "正文"); err != nil {
+			t.Fatalf("%s 发送失败: %v", c.name, err)
+		}
+		p := <-got
+
+		if p.method != http.MethodPost {
+			t.Fatalf("%s 应该用 POST，实际 %s", c.name, p.method)
+		}
+		if !strings.Contains(p.body, c.want) && !strings.Contains(p.query, c.want) {
+			t.Fatalf("%s 请求里缺少 %q，body=%s query=%s", c.name, c.want, p.body, p.query)
+		}
+		if c.name == "gotify" && !strings.Contains(p.query, "token=apptok") {
+			t.Fatalf("gotify 的 token 应该在 query 里，实际 %s", p.query)
+		}
+		if c.name == "dingtalk-sign" && (!strings.Contains(p.query, "sign=") || !strings.Contains(p.query, "timestamp=")) {
+			t.Fatalf("钉钉加签应带上 sign 与 timestamp，实际 %s", p.query)
+		}
+	}
+
+	// 缺参数时要给出人话，而不是空指针或 500
+	if err := (NotifyChannel{Type: "gotify", URL: srv.URL}).Send("t", "b"); err == nil {
+		t.Fatal("gotify 缺 token 应该报错")
+	}
+	if err := (NotifyChannel{Type: "pushover", Token: "t"}).Send("t", "b"); err == nil {
+		t.Fatal("pushover 缺 user 应该报错")
+	}
+}
+
+// wxpusher 用官方域名，不该真的发出去：只验证参数缺失时报错。
+func TestWxPusherNeedsToken(t *testing.T) {
+	if err := (NotifyChannel{Type: "wxpusher"}).Send("t", "b"); err == nil {
+		t.Fatal("wxpusher 缺 appToken 应该报错")
 	}
 }

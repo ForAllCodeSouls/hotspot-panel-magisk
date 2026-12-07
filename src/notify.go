@@ -2,6 +2,9 @@ package main
 
 import (
 	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -24,6 +27,15 @@ import (
 //	telegram  Token=bot token  ChatID=会话 id
 //	wecom     URL=群机器人 webhook 完整地址
 //	webhook   URL=任意接收端，Token 会作为 Bearer 放进 Authorization
+//	gotify    URL=服务器地址 Token=应用 token
+//	dingtalk  URL=群机器人 webhook Token=加签 secret（可选）
+//	feishu    URL=机器人 webhook Token=签名密钥（可选）
+//	pushplus  Token=token URL=服务器（可选）
+//	wxpusher  Token=appToken ChatID=UID（可选，逗号分隔）
+//	pushdeer  Token=pushkey URL=服务器（可选）
+//	discord   URL=频道 webhook
+//	slack     URL=频道 webhook
+//	pushover  Token=应用 token ChatID=用户 key URL=服务器（可选）
 type NotifyChannel struct {
 	Type    string `json:"type"`
 	Enabled bool   `json:"enabled"`
@@ -35,6 +47,15 @@ type NotifyChannel struct {
 
 var notifyTypes = map[string]string{
 	"system":     "手机通知栏",
+	"gotify":     "Gotify",
+	"dingtalk":   "钉钉机器人",
+	"feishu":     "飞书机器人",
+	"pushplus":   "PushPlus",
+	"wxpusher":   "WxPusher",
+	"pushdeer":   "PushDeer",
+	"discord":    "Discord",
+	"slack":      "Slack",
+	"pushover":   "Pushover",
 	"ntfy":       "ntfy",
 	"bark":       "Bark",
 	"serverchan": "Server酱",
@@ -58,7 +79,7 @@ func (c NotifyChannel) Label() string {
 		if id := strings.TrimSpace(c.ChatID); id != "" {
 			return name + " · " + id
 		}
-	case "serverchan", "bark":
+	case "serverchan", "bark", "gotify", "pushplus", "wxpusher", "pushdeer", "pushover":
 		if k := strings.TrimSpace(c.Token); len(k) > 6 {
 			return name + " · …" + k[len(k)-4:]
 		}
@@ -134,6 +155,131 @@ func (c NotifyChannel) Send(title, body string) error {
 		}
 		return postJSON(hook, payload, "")
 
+	case "gotify":
+		base := strings.TrimRight(strings.TrimSpace(c.URL), "/")
+		token := strings.TrimSpace(c.Token)
+		if base == "" || token == "" {
+			return fmt.Errorf("Gotify 需要服务器地址和应用 token")
+		}
+		q := url.Values{"token": {token}}
+		payload := map[string]any{"title": title, "message": body, "priority": 5}
+		return postJSON(base+"/message?"+q.Encode(), payload, "")
+
+	case "dingtalk":
+		hook := strings.TrimSpace(c.URL)
+		if hook == "" {
+			return fmt.Errorf("钉钉没填 webhook 地址")
+		}
+		if secret := strings.TrimSpace(c.Token); secret != "" {
+			ts := fmt.Sprintf("%d", time.Now().UnixMilli())
+			mac := hmac.New(sha256.New, []byte(secret))
+			mac.Write([]byte(ts + "\n" + secret))
+			sep := "?"
+			if strings.Contains(hook, "?") {
+				sep = "&"
+			}
+			hook += sep + url.Values{"timestamp": {ts}, "sign": {base64.StdEncoding.EncodeToString(mac.Sum(nil))}}.Encode()
+		}
+		payload := map[string]any{
+			"msgtype": "text",
+			"text":    map[string]string{"content": title + "\n" + body},
+		}
+		return postJSON(hook, payload, "")
+
+	case "feishu":
+		hook := strings.TrimSpace(c.URL)
+		if hook == "" {
+			return fmt.Errorf("飞书没填 webhook 地址")
+		}
+		payload := map[string]any{
+			"msg_type": "text",
+			"content":  map[string]string{"text": title + "\n" + body},
+		}
+		if secret := strings.TrimSpace(c.Token); secret != "" {
+			ts := fmt.Sprintf("%d", time.Now().Unix())
+			mac := hmac.New(sha256.New, []byte(ts+"\n"+secret))
+			mac.Write([]byte{})
+			payload["timestamp"] = ts
+			payload["sign"] = base64.StdEncoding.EncodeToString(mac.Sum(nil))
+		}
+		return postJSON(hook, payload, "")
+
+	case "pushplus":
+		base := strings.TrimRight(strings.TrimSpace(c.URL), "/")
+		if base == "" {
+			base = "https://www.pushplus.plus"
+		}
+		token := strings.TrimSpace(c.Token)
+		if token == "" {
+			return fmt.Errorf("PushPlus 没填 token")
+		}
+		payload := map[string]any{
+			"token":    token,
+			"title":    title,
+			"content":  body,
+			"template": "txt",
+		}
+		return postJSON(base+"/send", payload, "")
+
+	case "wxpusher":
+		base := strings.TrimRight(strings.TrimSpace(c.URL), "/")
+		if base == "" {
+			base = "https://wxpusher.zjiecode.com"
+		}
+		token := strings.TrimSpace(c.Token)
+		if token == "" {
+			return fmt.Errorf("WxPusher 没填 appToken")
+		}
+		payload := map[string]any{
+			"appToken":    token,
+			"content":     title + "\n" + body,
+			"summary":     title,
+			"contentType": 1,
+		}
+		if uids := splitTrim(c.ChatID); len(uids) > 0 {
+			payload["uids"] = uids
+		}
+		return postJSON(base+"/api/send/message", payload, "")
+
+	case "pushdeer":
+		base := strings.TrimRight(strings.TrimSpace(c.URL), "/")
+		if base == "" {
+			base = "https://api2.pushdeer.com"
+		}
+		key := strings.TrimSpace(c.Token)
+		if key == "" {
+			return fmt.Errorf("PushDeer 没填 pushkey")
+		}
+		form := url.Values{"pushkey": {key}, "text": {title}, "desp": {body}, "type": {"text"}}
+		return postForm(base+"/message/push", form, "")
+
+	case "discord":
+		hook := strings.TrimSpace(c.URL)
+		if hook == "" {
+			return fmt.Errorf("Discord 没填 webhook 地址")
+		}
+		return postJSON(hook, map[string]any{"content": "**" + title + "**\n" + body}, "")
+
+	case "slack":
+		hook := strings.TrimSpace(c.URL)
+		if hook == "" {
+			return fmt.Errorf("Slack 没填 webhook 地址")
+		}
+		return postJSON(hook, map[string]any{"text": "*" + title + "*\n" + body}, "")
+
+	case "pushover":
+		base := strings.TrimRight(strings.TrimSpace(c.URL), "/")
+		if base == "" {
+			base = "https://api.pushover.net/1"
+		}
+		token := strings.TrimSpace(c.Token)
+		user := strings.TrimSpace(c.ChatID)
+		if token == "" || user == "" {
+			return fmt.Errorf("Pushover 需要应用 token 和用户 key")
+		}
+		form := url.Values{"token": {token}, "user": {user}, "title": {title}, "message": {body}}
+		return postForm(base+"/messages.json", form, "")
+
 	case "webhook":
 		hook := strings.TrimSpace(c.URL)
 		if hook == "" {
@@ -148,6 +294,17 @@ func (c NotifyChannel) Send(title, body string) error {
 		return postJSON(hook, payload, strings.TrimSpace(c.Token))
 	}
 	return fmt.Errorf("不认识的通道类型 %q", c.Type)
+}
+
+// splitTrim 把 "a, b ,c" 这类逗号串拆成去掉空白的切片。
+func splitTrim(s string) []string {
+	out := []string{}
+	for _, part := range strings.Split(s, ",") {
+		if v := strings.TrimSpace(part); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 func postJSON(u string, payload any, bearer string) error {
@@ -258,7 +415,7 @@ func notifySummary(res []NotifyResult) string {
 }
 
 // normalizeNotifyChannels 清洗用户提交的通道列表。
-// 规则：类型不在白名单就丢；system 最多一条；总量封顶 8 条；
+// 规则：类型不在白名单就丢；system 最多一条；总量封顶 12 条；
 // 全被丢光时退回一条 system，保证通知链路永远有出口。
 func normalizeNotifyChannels(in []NotifyChannel) []NotifyChannel {
 	out := make([]NotifyChannel, 0, len(in))
@@ -280,7 +437,7 @@ func normalizeNotifyChannels(in []NotifyChannel) []NotifyChannel {
 		c.Topic = strings.TrimSpace(c.Topic)
 		c.ChatID = strings.TrimSpace(c.ChatID)
 		out = append(out, c)
-		if len(out) >= 8 {
+		if len(out) >= 12 {
 			break
 		}
 	}
@@ -300,5 +457,14 @@ func notifyTypeList() []map[string]string {
 		{"type": "telegram", "name": "Telegram", "hint": "填 bot token 与 chat_id"},
 		{"type": "wecom", "name": "企业微信机器人", "hint": "填群机器人 webhook 完整地址"},
 		{"type": "webhook", "name": "自定义 Webhook", "hint": "填地址即可；令牌会以 Bearer 放进 Authorization"},
+		{"type": "gotify", "name": "Gotify", "hint": "填服务器地址（https://gotify.xxx）和应用 token"},
+		{"type": "dingtalk", "name": "钉钉机器人", "hint": "填群机器人 webhook；开了加签就再填 secret"},
+		{"type": "feishu", "name": "飞书机器人", "hint": "填群机器人 webhook；开了签名校验就再填密钥"},
+		{"type": "pushplus", "name": "PushPlus", "hint": "填 token，推到微信；服务器留空即官方"},
+		{"type": "wxpusher", "name": "WxPusher", "hint": "填 appToken；UID 可选，多个用逗号，留空则发全部订阅用户"},
+		{"type": "pushdeer", "name": "PushDeer", "hint": "填 pushkey；服务器留空即 api2.pushdeer.com"},
+		{"type": "discord", "name": "Discord", "hint": "填频道 webhook 地址"},
+		{"type": "slack", "name": "Slack", "hint": "填频道 webhook 地址"},
+		{"type": "pushover", "name": "Pushover", "hint": "填应用 token 和用户 key"},
 	}
 }

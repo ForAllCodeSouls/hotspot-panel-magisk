@@ -388,6 +388,11 @@ check "ntfy 主题被保留" "$(NT | jget 'd["channels"][1]["topic"]')" "hotspot
 check "重复 system 被压成一条" "$(NPOST '{"channels":[{"type":"system","enabled":true},{"type":"system","enabled":true}]}' | jget 'len(d["channels"])')" "1"
 check "非法类型被丢弃并回退 system" "$(NPOST '{"channels":[{"type":"sms","enabled":true}]}' | jget 'd["channels"][0]["type"]')" "system"
 check "空列表回退 system" "$(NPOST '{"channels":[]}' | jget 'len(d["channels"])')" "1"
+check "新通道类型齐了" "$(NT | jget '"gotify" in [t["type"] for t in d["types"]] and "feishu" in [t["type"] for t in d["types"]] and "wxpusher" in [t["type"] for t in d["types"]]')" "True"
+check "新通道能存下来" "$(NPOST '{"channels":[{"type":"system","enabled":true},{"type":"gotify","enabled":true,"url":"http://x","token":"apptok","topic":"","chat_id":""},{"type":"feishu","enabled":true,"url":"http://x"},{"type":"wxpusher","enabled":true,"token":"app","chat_id":"u1,u2"}]}' | jget 'len(d["channels"])')" "4"
+check "gotify token 保留" "$(NT | jget 'd["channels"][1]["token"]')" "apptok"
+check "通道上限 12 条" "$(python3 -c 'import json;print(json.dumps({"channels":[{"type":"webhook","enabled":True,"url":"http://x"}]*20}))' | curl -s -b "$COOKIE" -X POST -H 'Content-Type: application/json' --data-binary @- "$BASE/api/notify/channels" | jget 'len(d["channels"])')" "12"
+NPOST '{"channels":[{"type":"system","enabled":true}]}' > /dev/null
 check "测试通知接口可用" "$(code 200 -b "$COOKIE" -X POST -d '{}' "$BASE/api/notify/test")" "200"
 check "测试结果带逐条状态" "$(curl -s -b "$COOKIE" -X POST -d '{}' "$BASE/api/notify/test" | jget 'len(d["results"])')" "1"
 # 恢复成默认单条，别让后续断言看到 ntfy
