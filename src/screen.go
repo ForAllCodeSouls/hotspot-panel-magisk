@@ -758,12 +758,17 @@ func (h *ScreenHub) Tap(x, y int) (string, error) {
 	if h.mock {
 		return fmt.Sprintf("mock 点击 %d,%d", x, y), nil
 	}
+	woke := h.ensureAwake("投屏点击")
 	res := runCmd(fmt.Sprintf("input tap %d %d", x, y), 3*time.Second)
 	if res.Code != 0 {
 		return "", fmt.Errorf("点击失败：%s", res.Fail())
 	}
 	log.Printf("投屏点击 %d,%d", x, y)
-	return fmt.Sprintf("已点击 %d,%d", x, y), nil
+	msg := fmt.Sprintf("已点击 %d,%d", x, y)
+	if woke {
+		msg += "（屏幕本来熄着，已先唤醒再点）"
+	}
+	return msg, nil
 }
 
 func (h *ScreenHub) Swipe(x1, y1, x2, y2, ms int) (string, error) {
@@ -783,11 +788,16 @@ func (h *ScreenHub) Swipe(x1, y1, x2, y2, ms int) (string, error) {
 		return fmt.Sprintf("mock 滑动 %d,%d→%d,%d %dms", x1, y1, x2, y2, ms), nil
 	}
 	log.Printf("投屏滑动 %d,%d→%d,%d %dms", x1, y1, x2, y2, ms)
+	woke := h.ensureAwake("投屏滑动")
 	res := runCmd(fmt.Sprintf("input swipe %d %d %d %d %d", x1, y1, x2, y2, ms), 4*time.Second)
 	if res.Code != 0 {
 		return "", fmt.Errorf("滑动失败：%s", res.Fail())
 	}
-	return fmt.Sprintf("已滑动 %d,%d→%d,%d", x1, y1, x2, y2), nil
+	msg := fmt.Sprintf("已滑动 %d,%d→%d,%d", x1, y1, x2, y2)
+	if woke {
+		msg += "（屏幕本来熄着，已先唤醒再滑）"
+	}
+	return msg, nil
 }
 
 // keyMap 只放行这几个键。放开任意 keycode 等于把手机变成玩具，
@@ -824,11 +834,16 @@ func (h *ScreenHub) Key(key string) (string, error) {
 	if h.mock {
 		return fmt.Sprintf("mock 按键 %d", code), nil
 	}
+	woke := h.ensureAwake("投屏按键")
 	res := runCmd(fmt.Sprintf("input keyevent %d", code), 3*time.Second)
 	if res.Code != 0 {
 		return "", fmt.Errorf("按键失败：%s", res.Fail())
 	}
-	return fmt.Sprintf("已按键 %s(%d)", low, code), nil
+	msg := fmt.Sprintf("已按键 %s(%d)", low, code)
+	if woke {
+		msg += "（屏幕本来熄着，已先唤醒）"
+	}
+	return msg, nil
 }
 
 // TypeText 输入文字。`input text` 用 %s 表示空格，且不认引号里的特殊字符，
@@ -841,11 +856,16 @@ func (h *ScreenHub) TypeText(text string) (string, error) {
 	if h.mock {
 		return "mock 输入 " + cleaned, nil
 	}
+	woke := h.ensureAwake("投屏输入")
 	res := runCmd("input text "+shellQuote(cleaned), 4*time.Second)
 	if res.Code != 0 {
 		return "", fmt.Errorf("输入失败：%s", res.Fail())
 	}
-	return "已输入：" + strings.ReplaceAll(cleaned, "%s", " "), nil
+	msg := "已输入：" + strings.ReplaceAll(cleaned, "%s", " ")
+	if woke {
+		msg += "（屏幕本来熄着，已先唤醒）"
+	}
+	return msg, nil
 }
 
 func sanitizeInputText(text string) string {
@@ -1312,6 +1332,28 @@ func (a *API) handleScreenBlackout(w http.ResponseWriter, r *http.Request) {
 func wakeScreen(tag string) {
 	log.Printf("点亮屏幕[%s]", tag)
 	runText("input keyevent 224", 2*time.Second)
+}
+
+// ensureAwake 在注入输入前确认显示器是亮的，返回是否补了唤醒。
+//
+// 熄屏（Dozing / Display OFF）时 InputDispatcher 会直接丢弃触摸事件，
+// input tap 依然返回 0 —— 于是面板上"点了没反应"，日志里也看不到任何错误。
+// 用户碰到"鼠标点不动画面"就是这个原因，所以这里先补一次 KEYCODE_WAKEUP 再注入。
+func (h *ScreenHub) ensureAwake(tag string) bool {
+	if h.mock {
+		return false
+	}
+	if state, _ := displayPower(); state == "ON" {
+		return false
+	}
+	wakeScreen(tag)
+	for i := 0; i < 4; i++ {
+		time.Sleep(120 * time.Millisecond)
+		if state, _ := displayPower(); state == "ON" {
+			return true
+		}
+	}
+	return true
 }
 
 // handleScreenWake：把屏幕点亮，供「屏幕熄了画面是黑的」时手动唤醒。

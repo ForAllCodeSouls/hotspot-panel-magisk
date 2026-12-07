@@ -1832,6 +1832,14 @@ canvas {
     min-height: 180px;
 }
 
+/* 拖着滑动时别让页面跟着滚，手机端尤其明显 */
+#screen-frame,
+#screen-video {
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+}
+
 #screen-frame {
     display: block;
     max-width: 100%;

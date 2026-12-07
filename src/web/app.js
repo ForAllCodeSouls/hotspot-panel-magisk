@@ -2895,7 +2895,7 @@
             cover.hidden = true;
         } else if (d.display_state !== 'ON' && !d.blackout) {
             cover.hidden = false;
-            cover.textContent = '屏幕已熄灭，画面是黑的 · 点「唤醒」';
+            cover.textContent = '屏幕已熄灭，画面是黑的 · 点一下画面会自动唤醒再点';
         } else if (!screenUI.touched) {
             cover.hidden = false;
             cover.textContent = '画面未开始 · 点「实时画面」或「刷新一帧」';
@@ -2975,15 +2975,14 @@
         }, delay || 0);
     }
 
-    async function screenTapAt(ev) {
+    // 把鼠标位置换算成手机的物理坐标。
+    // video 是 object-fit:contain，比例不符时会留黑边，必须扣掉黑边再换算；
+    // img 的 rect 就是图本身，这套公式对两者都成立。
+    function screenPoint(ev, el) {
         const d = screenUI.info;
-        if (!d) { screenMsg('还没读到屏幕尺寸，稍等一下再点', 'err'); return; }
-        const el = ev.currentTarget;
+        if (!d || !el) return null;
         const rect = el.getBoundingClientRect();
-        if (!rect.width || !rect.height) return;
-
-        // video 是 object-fit:contain，比例不符时会留黑边，必须扣掉黑边再换算；
-        // img 的 rect 就是图本身，这套公式对两者都成立。
+        if (!rect.width || !rect.height) return null;
         const vw = el.videoWidth || rect.width;
         const vh = el.videoHeight || rect.height;
         const scale = Math.min(rect.width / vw, rect.height / vh);
@@ -2992,19 +2991,70 @@
         const oy = rect.top + (rect.height - dh) / 2;
         const x = Math.round(((ev.clientX - ox) / dw) * d.width);
         const y = Math.round(((ev.clientY - oy) / dh) * d.height);
-        if (x < 0 || y < 0 || x > d.width || y > d.height) return;
+        if (x < 0 || y < 0 || x > d.width || y > d.height) return null;
+        return { x, y };
+    }
 
-        // 点完先亮一下，不用等下一帧回来才知道点到了
+    function screenFlash() {
         const stage = $('screen-stage');
-        if (stage) {
-            stage.classList.add('tapped');
-            setTimeout(() => stage.classList.remove('tapped'), 160);
-        }
+        if (!stage) return;
+        stage.classList.add('tapped');
+        setTimeout(() => stage.classList.remove('tapped'), 160);
+    }
 
+    async function screenTapAtPoint(x, y) {
+        screenFlash();
         lastTapPos = { x, y };
         const r = await post('/api/screen/tap', { x, y });
-        if (!r.ok) screenMsg('点击失败：' + r.error, 'err');
+        if (!r.ok) { screenMsg('点击失败：' + r.error, 'err'); return; }
+        // 熄屏时后端会先补一次唤醒再点，这句提示能解释"屏幕为什么亮了"
+        if ((r.data && r.data.output || '').indexOf('已先唤醒') >= 0) {
+            screenMsg(r.data.output, '');
+            loadScreen();
+        }
         if (!screenVideo.on) screenRefreshFrame(350);   // 视频模式流自己会推，不用额外刷
+    }
+
+    async function screenDragTo(from, to, ms) {
+        const r = await post('/api/screen/swipe', { x1: from.x, y1: from.y, x2: to.x, y2: to.y, ms });
+        if (!r.ok) { screenMsg('滑动失败：' + r.error, 'err'); return; }
+        if ((r.data && r.data.output || '').indexOf('已先唤醒') >= 0) {
+            screenMsg(r.data.output, '');
+            loadScreen();
+        }
+        if (!screenVideo.on) screenRefreshFrame(380);
+    }
+
+    // 鼠标：点一下=点按，按住拖=滑动（跟真手机一样），松手才发。
+    const screenDrag = { from: null, el: null, at: 0 };
+    function bindScreenPointer(el) {
+        if (!el) return;
+        el.addEventListener('pointerdown', (ev) => {
+            if (ev.button !== undefined && ev.button !== 0) return;
+            const p = screenPoint(ev, el);
+            if (!p) return;
+            screenDrag.from = p;
+            screenDrag.el = el;
+            screenDrag.at = performance.now();
+            if (el.setPointerCapture) { try { el.setPointerCapture(ev.pointerId); } catch (e) { /* 老浏览器算了 */ } }
+        });
+        el.addEventListener('pointerup', async (ev) => {
+            const from = screenDrag.from;
+            screenDrag.from = null;
+            if (!from) return;
+            const p = screenPoint(ev, el);
+            const ms = Math.round(performance.now() - screenDrag.at);
+            if (!p) return;
+            const dist = Math.hypot(p.x - from.x, p.y - from.y);
+            if (dist < 16 && ms < 900) {
+                await screenTapAtPoint(from.x, from.y);
+                return;
+            }
+            // 拖动距离按屏幕比例给个时长，短拖就是快速滑，长拖就慢一点
+            const dur = Math.min(900, Math.max(120, ms));
+            await screenDragTo(from, p, dur);
+        });
+        el.addEventListener('pointercancel', () => { screenDrag.from = null; });
     }
 
     async function screenKey(key) {
@@ -3084,8 +3134,8 @@
                 $('btn-screen-send').click();
             }
         });
-        $('screen-frame').addEventListener('click', screenTapAt);
-        $('screen-video').addEventListener('click', screenTapAt);
+        bindScreenPointer($('screen-frame'));
+        bindScreenPointer($('screen-video'));
         // 切模式时如果正在播，直接按新模式重连
         $('screen-mode').addEventListener('change', () => {
             if (screenUI.live) screenLive(true, false);
