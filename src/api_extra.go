@@ -449,3 +449,26 @@ func pruneShots(dir string, keep int) {
 		_ = os.Remove(filepath.Join(dir, n))
 	}
 }
+
+// handleSelfTest 跑一遍功能自检。
+//
+// GET 或 POST 都行：面板用 POST（页面上的「开始自检」），
+// 命令行 / Home Assistant 用 GET 更顺手；?format=txt 直接拿到纯文本，
+// 方便 curl 下来贴给我看。
+//
+// 这个接口一定不能有副作用：只读探测，绝不启停热点、不发消息、不亮屏。
+func (a *API) handleSelfTest(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只支持 GET / POST"})
+		return
+	}
+	rep := a.svc.SelfTest()
+	if strings.EqualFold(r.URL.Query().Get("format"), "txt") {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Disposition", `attachment; filename="selftest-`+time.Now().Format("20060102-150405")+`.txt"`)
+		_, _ = w.Write([]byte(str(rep["text"])))
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
+}

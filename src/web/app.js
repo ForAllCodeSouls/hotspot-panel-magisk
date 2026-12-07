@@ -1996,6 +1996,8 @@
             }
         });
 
+        bindSelfTest();
+
         $('auto-seg').addEventListener('click', (event) => {
             const button = event.target.closest('button');
             if (!button) return;
@@ -3173,6 +3175,140 @@
 
     boot();
 
+
+
+    // ---------------------------------------------------------------- 功能自检
+    //
+    // 面板在局域网的 http:// 上跑，navigator.clipboard 在非安全上下文里
+    // 直接不可用（Chrome 只在 https / localhost 给）。所以复制必须带
+    // execCommand 兜底，否则用户点「复制日志」只会看到一句"浏览器不允许"。
+    const selfTest = { report: null, text: '', running: false };
+
+    function copyText(text) {
+        const fallback = () => new Promise((resolve, reject) => {
+            const ta = document.createElement('textarea');
+            ta.value = text;
+            ta.style.position = 'fixed';
+            ta.style.top = '-1000px';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.focus();
+            ta.select();
+            ta.setSelectionRange(0, ta.value.length);
+            let ok = false;
+            try {
+                ok = document.execCommand('copy');
+            } catch (err) {
+                ok = false;
+            }
+            document.body.removeChild(ta);
+            ok ? resolve() : reject(new Error('复制被浏览器拒绝'));
+        });
+        if (navigator.clipboard && window.isSecureContext) {
+            return navigator.clipboard.writeText(text).catch(fallback);
+        }
+        return fallback();
+    }
+
+    const ST_TAG = { ok: 'OK', warn: 'WARN', fail: 'FAIL', skip: 'SKIP' };
+
+    function renderSelfTest(rep) {
+        selfTest.report = rep;
+        selfTest.text = rep.text || '';
+        const s = rep.summary || {};
+        $('selftest-note').textContent = `${rep.at || ''} · 用时 ${rep.took_ms || 0}ms${rep.mock ? ' · mock' : ''}`;
+        $('selftest-summary').innerHTML = [
+            ['ok', `OK ${s.ok || 0}`],
+            ['warn', `WARN ${s.warn || 0}`],
+            ['fail', `FAIL ${s.fail || 0}`],
+            ['skip', `SKIP ${s.skip || 0}`],
+        ].map(([k, t]) => `<span class="st-chip ${k}">${t}</span>`).join('');
+
+        let html = '';
+        let last = '';
+        (rep.items || []).forEach((it) => {
+            if (it.group !== last) {
+                html += `<div class="st-group">${esc(it.group)}</div>`;
+                last = it.group;
+            }
+            html += `<div class="st-item ${esc(it.status)}">`
+                + `<span class="st-tag">${ST_TAG[it.status] || '?'}</span>`
+                + `<span class="st-name">${esc(it.name)}</span>`
+                + `<span class="st-detail">${esc(it.detail)}</span>`
+                + `<span class="st-ms">${it.ms || 0}ms</span>`
+                + '</div>';
+        });
+        $('selftest-list').innerHTML = html;
+        $('selftest-log').value = selfTest.text;
+    }
+
+    async function runSelfTest() {
+        if (selfTest.running) return;
+        selfTest.running = true;
+        const btn = $('btn-selftest');
+        const old = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = '自检中…';
+        $('selftest-note').textContent = '正在逐项探测（约 3~10 秒）…';
+        try {
+            const rep = await api('/api/selftest', { method: 'POST' });
+            renderSelfTest(rep);
+            const s = rep.summary || {};
+            if (s.fail) {
+                toast('err', `自检完成：${s.fail} 项失败、${s.warn || 0} 项警告`, '失败项已在列表里标红，可以点「复制日志」发给别人看');
+            } else if (s.warn) {
+                toast('warn', `自检完成：${s.warn} 项警告`, '没有失败项');
+            } else {
+                toast('ok', '自检全部通过');
+            }
+        } catch (err) {
+            $('selftest-note').textContent = '自检失败';
+            toast('err', '自检没跑起来', err && err.message);
+        } finally {
+            selfTest.running = false;
+            btn.disabled = false;
+            btn.textContent = old;
+        }
+    }
+
+    function bindSelfTest() {
+        if (!$('btn-selftest')) return;
+        $('btn-selftest').addEventListener('click', runSelfTest);
+
+        $('btn-selftest-copy').addEventListener('click', async () => {
+            if (!selfTest.text) {
+                toast('warn', '还没自检过', '先点「开始自检」');
+                return;
+            }
+            try {
+                await copyText(selfTest.text);
+                toast('ok', '自检日志已复制', '直接粘贴发出去就行');
+            } catch (err) {
+                // 最后兜底：把 textarea 选中，让人手动 Ctrl+C
+                const ta = $('selftest-log');
+                ta.focus();
+                ta.select();
+                toast('warn', '自动复制被拒，已帮你选中全文', '按 Ctrl+C 复制');
+            }
+        });
+
+        $('btn-selftest-txt').addEventListener('click', () => {
+            if (!selfTest.text) {
+                toast('warn', '还没自检过', '先点「开始自检」');
+                return;
+            }
+            const blob = new Blob([selfTest.text], { type: 'text/plain;charset=utf-8' });
+            const a = document.createElement('a');
+            a.href = URL.createObjectURL(blob);
+            a.download = `selftest-${(selfTest.report && selfTest.report.at ? selfTest.report.at : '').replace(/[^0-9]/g, '')}.txt`;
+            document.body.appendChild(a);
+            a.click();
+            setTimeout(() => {
+                URL.revokeObjectURL(a.href);
+                a.remove();
+            }, 1000);
+        });
+    }
 
     // ---------------------------------------------------------------- 自动场景
 

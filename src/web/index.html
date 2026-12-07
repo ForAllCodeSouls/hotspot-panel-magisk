@@ -831,6 +831,26 @@
             </div>
         </article>
 
+        <article data-tab="system" class="card span-12" id="selftest-card">
+            <div class="card-head">
+                <div class="card-title">功能自检</div>
+                <span class="card-note" id="selftest-note">还没跑过</span>
+            </div>
+            <div class="dim">
+                一键把面板所有功能面各做一次<strong>只读</strong>探测：运行环境 / 热点 / 网络策略 / 手机 / 场景 / 屏幕 / 推送 / 电源 / 开发者 / 服务。
+                不会关热点、不改配置、不发推送、不亮屏。结论分四档：OK 正常、WARN 能用但有问题、FAIL 用不了、SKIP 当前没启用或环境不适用。
+            </div>
+            <div class="btn-row">
+                <button class="btn" id="btn-selftest">开始自检</button>
+                <button class="btn btn-ghost" id="btn-selftest-copy">复制日志</button>
+                <button class="btn btn-ghost" id="btn-selftest-txt">下载 .txt</button>
+            </div>
+            <div class="st-summary" id="selftest-summary"></div>
+            <div class="st-list" id="selftest-list"></div>
+            <textarea id="selftest-log" class="st-log" rows="8" readonly spellcheck="false"
+                placeholder="自检结果会在这里显示成一段可以直接复制的日志"></textarea>
+        </article>
+
         <article data-tab="system" class="card span-6">
             <div class="card-head">
                 <div class="card-title">模块与面板</div>

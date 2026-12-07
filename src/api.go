@@ -72,6 +72,7 @@ func (a *API) Routes() http.Handler {
 	mux.HandleFunc("/api/hotspot/restart", a.auth(a.handleHotspotRestart))
 	mux.HandleFunc("/api/hotspot/auto-stop", a.auth(a.handleAutoStop))
 	mux.HandleFunc("/api/diag", a.auth(a.handleDiag))
+	mux.HandleFunc("/api/selftest", a.auth(a.handleSelfTest))
 	mux.HandleFunc("/api/export/clients.csv", a.auth(a.handleClientsCSV))
 	mux.HandleFunc("/api/clients/", a.auth(a.handleClientAction))
 	// 不带斜杠访问时 Go 的 mux 会 301 到 /api/clients/，前端 fetch 跟着跳一次

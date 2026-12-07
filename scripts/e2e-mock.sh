@@ -613,6 +613,20 @@ check "截图能取回" "$(code 200 -b "$COOKIE" "$BASE/api/screen/shot?name=$SH
 check "截图拒绝路径穿越" "$(code 400 -b "$COOKIE" "$BASE/api/screen/shot?name=../config.json")" "400"
 
 echo
+echo "[功能自检]"
+check "自检接口可用" "$(code 200 -b "$COOKIE" -X POST "$BASE/api/selftest")" "200"
+check "自检项够多" "$(curl -s -b "$COOKIE" -X POST "$BASE/api/selftest" | jget 'len(d["items"]) >= 40')" "True"
+check "自检覆盖十组" "$(curl -s -b "$COOKIE" -X POST "$BASE/api/selftest" | jget 'len(set(i["group"] for i in d["items"])) == 10')" "True"
+check "每条都有状态" "$(curl -s -b "$COOKIE" -X POST "$BASE/api/selftest" | jget 'all(i["status"] in ("ok","warn","fail","skip") for i in d["items"])')" "True"
+check "每条都有详情" "$(curl -s -b "$COOKIE" -X POST "$BASE/api/selftest" | jget 'all(i["detail"].strip() for i in d["items"])')" "True"
+check "汇总跟条目对得上" "$(curl -s -b "$COOKIE" -X POST "$BASE/api/selftest" | jget 'd["summary"]["total"] == len(d["items"])')" "True"
+check "有可复制的文本日志" "$(curl -s -b "$COOKIE" -X POST "$BASE/api/selftest" | jget '"合计" in d["text"] and "v" + d["version"] in d["text"]')" "True"
+check "自检不关热点" "$(curl -s -b "$COOKIE" -X POST "$BASE/api/selftest" >/dev/null; curl -s -b "$COOKIE" "$BASE/api/state" | jget 'd["hotspot"]["active"]')" "True"
+check "GET 也能跑" "$(code 200 -b "$COOKIE" "$BASE/api/selftest")" "200"
+check "txt 格式免解析" "$(code 200 -b "$COOKIE" "$BASE/api/selftest?format=txt")" "200"
+check "未登录被拒" "$(code 401 -X POST "$BASE/api/selftest")" "401"
+
+echo
 echo "[兜底路由]"
 check "不存在的接口回 404" "$(code 404 -b "$COOKIE" "$BASE/api/no-such-thing")" "404"
 check "不存在的接口回 JSON 而不是整页 HTML" "$(curl -s -b "$COOKIE" "$BASE/api/no-such-thing" | jget 'd["ok"]')" "False"
