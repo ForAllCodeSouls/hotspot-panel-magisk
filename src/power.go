@@ -592,6 +592,15 @@ func (p *PowerHub) readPkgUID() map[int]string {
 }
 
 // Diagnose 读一次 batterystats 并给出结论（缓存 2 分钟）。
+// CachedDrain 只返回已经跑过的诊断报告，绝不触发 dumpsys batterystats。
+// 自检 / 首页摘要用它：Diagnose(false) 的缓存只有 2 分钟，过期就会真的重跑一遍
+// （超时给了 40 秒），放在自检里会莫名其妙卡十几秒。
+func (p *PowerHub) CachedDrain() *DrainReport {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.drainCache
+}
+
 func (p *PowerHub) Diagnose(force bool) *DrainReport {
 	now := p.now()
 	p.mu.Lock()

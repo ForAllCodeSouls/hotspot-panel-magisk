@@ -321,14 +321,26 @@ var routerChecks = []selfTestCheck{
 		if !validIface(iface) {
 			return skipSt("热点接口不明，跳过")
 		}
-		out := runText("tc qdisc show dev "+shellQuote(iface)+" 2>&1 | head -n 3", 3*time.Second)
-		if strings.TrimSpace(out) == "" {
-			return warnSt("tc 没输出")
+		raw := runText("tc qdisc show dev "+shellQuote(iface)+" 2>&1 | head -n 8", 3*time.Second)
+		// 安卓的 tc 对每个队列都会先吐一句 "Android does not support qdisc 'mq'"，
+		// 真正的队列在下一行（qdisc mq 0: root）。不把这句噪声滤掉，
+		// 上一版就在这里误报了一条 WARN。
+		var lines []string
+		for _, ln := range strings.Split(raw, "\n") {
+			ln = strings.TrimSpace(ln)
+			if ln == "" || strings.Contains(ln, "does not support") {
+				continue
+			}
+			lines = append(lines, ln)
 		}
-		if !strings.Contains(out, "htb") && !strings.Contains(out, "cake") && !strings.Contains(out, "fq") {
-			return warnSt("只有默认队列：%s", firstLine(out))
+		if len(lines) == 0 {
+			return warnSt("tc 没给出队列信息（%s）", firstLine(raw))
 		}
-		return okSt("%s", firstLine(out))
+		joined := strings.Join(lines, " | ")
+		if strings.Contains(joined, "htb") || strings.Contains(joined, "cake") || strings.Contains(joined, "fq_codel") || strings.Contains(joined, "fq ") {
+			return okSt("%s", lines[0])
+		}
+		return okSt("%s（默认队列，限速会挂在 mq 的叶子上）", lines[0])
 	}},
 	{"网络策略", "客户端隔离", func(c *selfTestCtx) st {
 		r := c.cfg.RouterCopy()
@@ -447,6 +459,9 @@ var phoneChecks = []selfTestCheck{
 		list, src := c.s.phone.ListAPN()
 		if len(list) == 0 {
 			return warnSt("一条都没读到（来源 %s）", src)
+		}
+		if strings.TrimSpace(src) == "" {
+			src = "缓存"
 		}
 		return okSt("%d 条，来源 %s", len(list), src)
 	}},
@@ -601,8 +616,12 @@ var screenChecks = []selfTestCheck{
 		if c.mock {
 			return okSt("ON / Awake（mock）")
 		}
+		if state == "" {
+			return failSt("读不到 Display Power（dumpsys 不可用？）")
+		}
 		if state == "OFF" {
-			return warnSt("%s / %s（画面黑是正常，点画面会自动唤醒）", state, wake)
+			// 熄屏是省电的正常状态，不是问题；标 WARN 会天天挂在首页没人当回事。
+			return okSt("熄屏中（%s）：画面靠缓存帧，点一下会先唤醒再注入", wake)
 		}
 		return okSt("%s / %s", state, wake)
 	}},
@@ -610,7 +629,10 @@ var screenChecks = []selfTestCheck{
 		snap := c.s.screen.Snapshot()
 		node := str(snap["node"])
 		if node == "" {
-			return warnSt("未找到可写背光节点：黑屏模式用不了（亮屏后会自动重探）")
+			if str(snap["display_state"]) == "OFF" {
+				return skipSt("熄屏时 sysfs 背光目录读不出来，属正常；亮屏后会自动重探")
+			}
+			return warnSt("亮着屏却没找到可写背光节点：黑屏模式用不了")
 		}
 		return okSt("%s，当前 %d/%d", node, snap["brightness"], snap["max_brightness"])
 	}},
@@ -721,11 +743,13 @@ var notifyChecks = []selfTestCheck{
 		if c.mock {
 			return skipSt("mock 模式")
 		}
-		out := runText("cmd notification get_notification_policy 2>&1 | head -n 2", 2*time.Second)
-		if strings.TrimSpace(out) == "" {
-			return warnSt("读不到通知策略（cmd notification 不可用）")
+		// Android 11 的 cmd notification 没有查询类子命令（只有 allow_listener 那一堆），
+		// 所以这里不查策略，改查「能不能发」：post 子命令在不在。
+		out := runText("cmd notification 2>&1 | head -n 20", 3*time.Second)
+		if !strings.Contains(out, "post") {
+			return warnSt("cmd notification 不支持 post：系统通知栏通道发不出去")
 		}
-		return okSt("%s", firstLine(out))
+		return okSt("cmd notification post 可用")
 	}},
 	{"推送", "面板 App", func(c *selfTestCtx) st {
 		if c.mock {
@@ -739,7 +763,11 @@ var notifyChecks = []selfTestCheck{
 	}},
 	{"推送", "播报链路", func(c *selfTestCtx) st {
 		snap := c.s.chime.Snapshot()
-		return okSt("上次：%s（%s）", str(snap["last_text"]), str(snap["last_via"]))
+		text := str(snap["last_text"])
+		if strings.TrimSpace(text) == "" {
+			return skipSt("本次启动后还没播过（报时/场景播报共用这条链路）")
+		}
+		return okSt("上次：%s（%s）", text, str(snap["last_via"]))
 	}},
 }
 
@@ -835,10 +863,11 @@ var powerChecks = []selfTestCheck{
 		return okSt("%s，低于 %d%% 转省电，高于 %d%% 恢复，温度 %d℃ 上限", p.Profile, p.AutoSaverBelow, p.AutoRestoreAbove, p.TempLimitC)
 	}},
 	{"电源", "耗电诊断", func(c *selfTestCtx) st {
-		// Diagnose 会跑 dumpsys batterystats，很贵；只看已有报告
-		report := c.s.power.Diagnose(false)
+		// Diagnose 会跑 dumpsys batterystats（超时给了 40 秒），自检绝不能顺手触发它，
+		// 否则点一下「开始自检」就卡住十几秒。只看已有报告。
+		report := c.s.power.CachedDrain()
 		if report == nil {
-			return skipSt("还没跑过诊断")
+			return skipSt("还没跑过耗电诊断（在「手机」页有单独入口）")
 		}
 		return okSt("上次诊断：%s（%d 项嫌疑）", report.At, len(report.Items))
 	}},
@@ -860,9 +889,18 @@ var devChecks = []selfTestCheck{
 		if c.mock {
 			return okSt("%s（mock）", active)
 		}
+		adbd := strings.TrimSpace(runText("getprop init.svc.adbd", 2*time.Second))
+		if adbd != "running" {
+			return warnSt("adbd 没在跑（init.svc.adbd=%q）：无线调试连不上", adbd)
+		}
+		// Android 11 起 adb 走 TLS + mDNS，端口是随机的；service.adb.tcp.port
+		// 只是"老式"那一套，5555 不监听是正常的，不能报错。
+		if boolv(d["adb_secure"]) || active != "5555" {
+			return okSt("adbd 在跑，走 TLS/mDNS 随机端口（%s 不监听属正常）", active)
+		}
 		out := runText("ss -ltn 2>/dev/null | grep ':"+active+" ' | head -n1", 2*time.Second)
 		if strings.TrimSpace(out) == "" {
-			return warnSt("配置是 %s，但没看到监听（可能是 TLS 端口，看 adb devices 有没有 mdns 记录）", active)
+			return warnSt("adbd 在跑但 %s 没监听", active)
 		}
 		return okSt("%s 在听", active)
 	}},
